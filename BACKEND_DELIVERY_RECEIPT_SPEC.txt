@@ -1,0 +1,244 @@
+================================================================================
+BACKEND SPECIFICATION: RELIABLE MESSAGE DELIVERY RECEIPTS (DOUBLE TICK)
+Project: SecureCalc (iOS & Android)
+Base API: https://synqerp.com/calculatorchat/api
+================================================================================
+
+GOAL
+----
+Ensure the sender reliably sees "Delivered" (double grey tick) when the
+recipient's device has internet access—even if the recipient's app is in the
+background or completely closed/killed—without falsely marking messages as
+delivered when the recipient's phone is offline.
+
+IMPORTANT RULE:
+Do NOT mark a message as `delivered` solely because Firebase/APNs accepted the
+push request (`200 OK`). A message should only transition from `sent` (1 tick)
+to `delivered` (2 grey ticks) when:
+  1. The recipient device confirms receipt via `POST /chats/delivered` or
+     Socket `mark_delivered` (triggered by live socket, Android native
+     receiver/WorkManager, iOS NotificationServiceExtension, or app sync), OR
+  2. The recipient fetches/syncs messages from the server.
+
+
+--------------------------------------------------------------------------------
+1. PLATFORM-SPECIFIC FCM v1 PUSH PAYLOADS (CRITICAL)
+--------------------------------------------------------------------------------
+The mobile app registers `platform: "android"` or `platform: "ios"` on
+`POST /devices`. Send different FCM v1 payloads per platform for chat messages:
+
+(A) ANDROID (`platform === "android"`): HIGH-PRIORITY DATA-ONLY PAYLOAD
+-----------------------------------------------------------------------
+DO NOT include a top-level `notification` object for Android chat messages.
+Why: When an FCM message contains a `notification` block and the app is
+backgrounded/killed, Android OS displays the notification directly in the
+system tray and NEVER wakes the app's background service/handler to send the
+delivery ACK. Sending `data`-only with `android.priority = "high"` guarantees
+our native Android receiver + WorkManager + Flutter background handler run
+even when the app is closed.
+
+(All values inside `data` MUST be strings in FCM v1.)
+
+Example FCM v1 request for Android:
+{
+  "message": {
+    "token": "<android_fcm_token>",
+    "android": {
+      "priority": "high",
+      "ttl": "2419200s"
+    },
+    "data": {
+      "type": "new_message",
+      "chat_head_id": "123",
+      "chat_id": "123",
+      "message_id": "8431",
+      "sender_id": "45",
+      "title": "Sender Name",
+      "body": "Message preview or Encrypted message",
+      "sound": "sound_1"
+    }
+  }
+}
+
+
+(B) iOS (`platform === "ios"`): APNs ALERT WITH `mutable-content: 1`
+---------------------------------------------------------------------
+Include `"mutable-content": 1` inside `aps` for every iOS chat notification.
+Why: On iOS, when the app is suspended or force-quit, the main app is NOT woken
+by alert pushes. `"mutable-content": 1` tells iOS to launch our native
+`NotificationServiceExtension`, which sends `POST /chats/delivered` before
+presenting the notification banner.
+
+Example FCM v1 request for iOS:
+{
+  "message": {
+    "token": "<ios_fcm_token>",
+    "apns": {
+      "headers": {
+        "apns-priority": "10",
+        "apns-push-type": "alert"
+      },
+      "payload": {
+        "aps": {
+          "alert": {
+            "title": "Sender Name",
+            "body": "Message preview or Encrypted message"
+          },
+          "sound": "sound_1.wav",
+          "badge": 1,
+          "mutable-content": 1
+        }
+      }
+    },
+    "data": {
+      "type": "new_message",
+      "chat_head_id": "123",
+      "chat_id": "123",
+      "message_id": "8431",
+      "sender_id": "45"
+    }
+  }
+}
+
+Push Rules:
+- Do NOT send chat message pushes to the sender's own device tokens.
+- Keep `type: "incoming_call"` / `"call"` / `"call_ended"` payloads separate
+  from chat message pushes (do not treat call signaling as message delivery).
+- Clean up stale/invalid FCM tokens when Firebase returns `UNREGISTERED` or
+  `INVALID_ARGUMENT` so failed tokens don't accumulate.
+
+
+--------------------------------------------------------------------------------
+2. `POST /chats/delivered` ENDPOINT REQUIREMENTS
+--------------------------------------------------------------------------------
+The app calls `POST /chats/delivered` (with `Authorization: Bearer <jwt>`)
+from:
+  - iOS `NotificationServiceExtension` (when killed/backgrounded)
+  - Android `DeliveryAckReceiver` / `DeliveryAckWorker` (when killed/backgrounded)
+  - Flutter `PushService` / `ServerChatManager` (foreground, reconnect, sync)
+
+Request JSON sent by client:
+{
+  "chat_head_id": 123,
+  "chat_id": 123,
+  "chatId": 123,
+  "message_id": 8431
+}
+Note: `message_id` is optional.
+
+Required Server Behavior:
+1. Identify the authenticated recipient from the JWT (`recipientUserId`).
+2. Verify `recipientUserId` is a member of `chat_head_id`.
+3. Only update messages where:
+   - `chat_head_id = 123`
+   - `sender_id != recipientUserId` (never mark user's own messages)
+   - `is_delivered = false` AND `is_read = false`
+   - If `message_id` is provided: `id <= message_id` (all undelivered messages
+     in that chat up to and including `message_id`).
+4. Update those rows atomically in DB:
+   - `is_delivered = true`
+   - `delivered_at = NOW()` (UTC ISO timestamp)
+   - `status = 'delivered'` (ONLY if `is_read` is false; NEVER downgrade `'read'`
+     back to `'delivered'`).
+5. Make the endpoint idempotent: if 0 rows needed updating (already delivered or
+   already read), still return HTTP `200 OK` with `"delivered": []` and do NOT
+   re-emit duplicate socket events.
+
+Response JSON (HTTP 200):
+{
+  "status": true,
+  "data": {
+    "delivered": [8430, 8431],
+    "delivered_at": "2026-11-30T10:50:00.000Z"
+  }
+}
+
+
+--------------------------------------------------------------------------------
+3. SOCKET EVENT: `messages_delivered` (TO SENDER)
+--------------------------------------------------------------------------------
+Whenever `POST /chats/delivered` (or Socket `mark_delivered`) actually marks
+one or more messages as delivered (`deliveredIds.length > 0`), emit the
+`messages_delivered` event to the sender(s) of those messages (all active
+sockets for the sender user / chat room except the recipient who just ACKed).
+
+Payload:
+{
+  "chat_head_id": 123,
+  "chat_id": 123,
+  "message_ids": [8430, 8431],
+  "delivered_by": 99,
+  "delivered_at": "2026-11-30T10:50:00.000Z"
+}
+
+Notes:
+- Keep `delivered_by` as the recipient's `user_id` so the client can ignore
+  any self-echoed events.
+- Also support Socket client->server `mark_delivered` (`{ chat_head_id, message_id? }`)
+  using the exact same idempotent DB logic + `messages_delivered` broadcast.
+
+
+--------------------------------------------------------------------------------
+4. `GET /chats` (`last_message` STATUS FIELDS FOR CHAT LIST SYNC)
+--------------------------------------------------------------------------------
+When the sender opens or resumes the app after being offline, the app calls
+`GET /chats` to sync the conversation list. Ensure each chat object includes the
+delivery/read status of `last_message`:
+
+{
+  "id": 123,
+  "unread_count": 0,
+  "last_message": {
+    "id": 8431,
+    "sender_id": 45,
+    "message": "...",
+    "ciphertext": "...",
+    "is_delivered": true,
+    "is_read": false,
+    "status": "delivered",
+    "delivered_at": "2026-11-30T10:50:00.000Z",
+    "read_at": null,
+    "created_at": "2026-11-30T10:49:55.000Z"
+  }
+}
+
+Why: This lets the sender's Chat List screen immediately update single ticks to
+double grey ticks (or double blue ticks) on app resume/reconnect without waiting
+for the user to tap into each conversation.
+
+
+--------------------------------------------------------------------------------
+5. ALSO CHECK `GET /chats/:chatId/messages`
+--------------------------------------------------------------------------------
+Ensure every message object returned by `GET /chats/:chatId/messages` includes:
+- `id`
+- `chat_head_id`
+- `sender_id`
+- `is_delivered` (boolean)
+- `is_read` (boolean)
+- `status` (`"sent"` | `"delivered"` | `"read"`)
+- `delivered_at` (ISO timestamp or null)
+- `read_at` (ISO timestamp or null)
+- `created_at` (ISO timestamp)
+
+
+--------------------------------------------------------------------------------
+6. QUICK VERIFICATION CHECKLIST FOR BACKEND
+--------------------------------------------------------------------------------
+1. Recipient Android killed, internet ON:
+   Send message -> Server sends Android `data`-only high-priority FCM (no
+   `notification` block) -> Recipient device hits `POST /chats/delivered` ->
+   Sender receives `messages_delivered` socket event -> Double grey tick shows.
+2. Recipient iOS force-quit, internet ON:
+   Send message -> Server sends APNs alert with `mutable-content: 1` and
+   `data.chat_head_id`, `data.message_id`, `data.sender_id` -> iOS
+   NotificationServiceExtension hits `POST /chats/delivered` -> Sender receives
+   `messages_delivered` -> Double grey tick shows.
+3. Recipient phone in Airplane Mode / Offline:
+   Send message -> Remains single tick (`status: "sent"`).
+   Turn recipient internet ON -> Push arrives (or app reconnects/syncs) ->
+   `POST /chats/delivered` fires -> Sender updates to double grey tick.
+4. Sender was offline when recipient received the message:
+   Sender opens app -> `GET /chats` returns `last_message.is_delivered: true`
+   -> Sender chat list updates immediately from single tick to double tick.
+================================================================================

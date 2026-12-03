@@ -40,8 +40,8 @@ class AppConfig {
       case Environment.prod:
         _instance = AppConfig._(
           appName: 'SynqChat',
-          baseUrl: 'https://api.synqchat.com/api/v1',
-          socketUrl: 'wss://api.synqchat.com',
+          baseUrl: 'https://synqerp.com/calculatorchat/api',
+          socketUrl: 'http://synqerp.com:3000',
           environment: Environment.prod,
         );
         break;

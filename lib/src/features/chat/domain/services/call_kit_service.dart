@@ -232,7 +232,7 @@ class CallKitService {
         'call_type': callType,
       },
       android: const AndroidParams(
-        isCustomNotification: true,
+        isCustomNotification: false,
         isShowLogo: false,
         ringtonePath: 'system_ringtone_default',
         backgroundColor: '#095544',
@@ -305,7 +305,7 @@ class CallKitService {
         'call_type': callType,
       },
       android: const AndroidParams(
-        isCustomNotification: true,
+        isCustomNotification: false,
         isShowLogo: false,
         ringtonePath: 'system_ringtone_default',
         backgroundColor: '#095544',

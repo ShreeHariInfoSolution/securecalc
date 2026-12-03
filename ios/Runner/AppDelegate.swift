@@ -58,6 +58,7 @@ class KeychainHelper {
 @main
 @objc class AppDelegate: FlutterAppDelegate, CallkitIncomingAppDelegate {
 
+  static let appGroupSuite = "group.com.shis.securecalc"
   static var activeChatId: String? = nil
   static var currentUserId: String? = nil
 
@@ -86,13 +87,19 @@ class KeychainHelper {
 
     if let registrar = self.registrar(forPlugin: "AudioChannelPlugin") {
       AppDelegate.setupAudioChannel(with: registrar.messenger())
+    } else if let controller = window?.rootViewController as? FlutterViewController {
+      AppDelegate.setupAudioChannel(with: controller.binaryMessenger)
     }
+
     if let registrar = self.registrar(forPlugin: "SecurityChannelPlugin") {
       AppDelegate.setupSecurityChannel(with: registrar.messenger())
-    }
-    if let controller = window?.rootViewController as? FlutterViewController {
+    } else if let controller = window?.rootViewController as? FlutterViewController {
       AppDelegate.setupSecurityChannel(with: controller.binaryMessenger)
-      AppDelegate.setupAudioChannel(with: controller.binaryMessenger)
+    }
+
+    if let registrar = self.registrar(forPlugin: "LiquidGlassTabBarPlugin") {
+      let factory = LiquidGlassTabBarFactory(messenger: registrar.messenger())
+      registrar.register(factory, withId: "com.shis.securecalc/liquid_glass_tab_bar")
     }
 
     NotificationCenter.default.addObserver(
@@ -102,7 +109,42 @@ class KeychainHelper {
       object: nil
     )
 
+    NotificationCenter.default.addObserver(
+      self,
+      selector: #selector(didBecomeActiveNotification),
+      name: UIApplication.didBecomeActiveNotification,
+      object: nil
+    )
+
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
+
+  override func applicationDidBecomeActive(_ application: UIApplication) {
+    super.applicationDidBecomeActive(application)
+    // Instantly wipe ALL delivered notifications and badges whenever the app
+    // enters the foreground (from ANY notification tap, app switcher, or icon launch).
+    clearAllDeliveredNotificationsAndBadges()
+    print("[Push iOS] applicationDidBecomeActive: Wiped all delivered notifications and reset badge.")
+  }
+
+  override func applicationDidEnterBackground(_ application: UIApplication) {
+    super.applicationDidEnterBackground(application)
+    AppDelegate.activeChatId = nil
+    UserDefaults(suiteName: AppDelegate.appGroupSuite)?.removeObject(forKey: "active_chat_id")
+  }
+
+  @objc private func didBecomeActiveNotification() {
+    clearAllDeliveredNotificationsAndBadges()
+  }
+
+  private func clearAllDeliveredNotificationsAndBadges() {
+    UNUserNotificationCenter.current().removeAllDeliveredNotifications()
+    UNUserNotificationCenter.current().removeAllPendingNotificationRequests()
+    if #available(iOS 16.0, *) {
+      UNUserNotificationCenter.current().setBadgeCount(0) { _ in }
+    } else {
+      UIApplication.shared.applicationIconBadgeNumber = 0
+    }
   }
 
   // MARK: - CallkitIncomingAppDelegate
@@ -289,6 +331,12 @@ class KeychainHelper {
         } else {
           AppDelegate.activeChatId = nil
         }
+        let sharedDefaultsChat = UserDefaults(suiteName: AppDelegate.appGroupSuite)
+        if let active = AppDelegate.activeChatId {
+          sharedDefaultsChat?.set(active, forKey: "active_chat_id")
+        } else {
+          sharedDefaultsChat?.removeObject(forKey: "active_chat_id")
+        }
         print("[Push iOS] Native activeChatId updated to: \(AppDelegate.activeChatId ?? "nil")")
         result(true)
 
@@ -300,7 +348,35 @@ class KeychainHelper {
         } else {
           AppDelegate.currentUserId = nil
         }
+        let sharedDefaultsUser = UserDefaults(suiteName: AppDelegate.appGroupSuite)
+        if let userId = AppDelegate.currentUserId {
+          sharedDefaultsUser?.set(userId, forKey: "current_user_id")
+        } else {
+          sharedDefaultsUser?.removeObject(forKey: "current_user_id")
+        }
         print("[Push iOS] Native currentUserId updated to: \(AppDelegate.currentUserId ?? "nil")")
+        result(true)
+
+      case "updateNativeSession":
+        let sharedDefaults = UserDefaults(suiteName: AppDelegate.appGroupSuite)
+        if let args = call.arguments as? [String: Any] {
+          if let token = args["authToken"] as? String, !token.isEmpty {
+            sharedDefaults?.set(token, forKey: "auth_token")
+          } else {
+            sharedDefaults?.removeObject(forKey: "auth_token")
+          }
+          if let userId = args["currentUserId"] as? String, !userId.isEmpty {
+            AppDelegate.currentUserId = userId
+            sharedDefaults?.set(userId, forKey: "current_user_id")
+          } else {
+            AppDelegate.currentUserId = nil
+            sharedDefaults?.removeObject(forKey: "current_user_id")
+          }
+          if let baseUrl = args["baseUrl"] as? String, !baseUrl.isEmpty {
+            sharedDefaults?.set(baseUrl, forKey: "base_url")
+          }
+        }
+        print("[Push iOS] Native App Group session updated (userId: \(AppDelegate.currentUserId ?? "nil"))")
         result(true)
 
       case "updateBadgeCount":

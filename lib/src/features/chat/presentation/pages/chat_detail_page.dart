@@ -915,21 +915,80 @@ class _ChatDetailPageState extends State<ChatDetailPage>
     );
   }
 
-  void _handleDeliveredEvent(Map<String, dynamic> data) {
+  void _handleDeliveredEvent(Map<String, dynamic> raw) {
     if (!mounted) return;
+    var data = raw;
+    if (data['data'] is Map) {
+      data = Map<String, dynamic>.from(data['data'] as Map);
+    }
+
     final eventChatId =
-    (data['chat_head_id'] ??
-        data['chat_id'] ??
-        data['chatHeadId'] ??
-        data['chatId'])
-        ?.toString();
+        (data['chat_head_id'] ??
+                data['chat_id'] ??
+                data['chatHeadId'] ??
+                data['chatId'])
+            ?.toString();
     if (eventChatId != widget.conversation.id) return;
+
+    final rawActor = data['delivered_by'] ??
+        data['deliveredBy'] ??
+        data['receiver_id'] ??
+        data['receiverId'] ??
+        data['user_id'] ??
+        data['userId'];
+    final actorId = int.tryParse(rawActor?.toString() ?? '');
+    final currentUserId = ServerApiService.instance.currentUserId;
+    if (currentUserId != null && actorId != null && actorId == currentUserId) {
+      return;
+    }
+
+    final deliveredIds = <String>{};
+    final singleId = (data['message_id'] ?? data['messageId'] ?? data['id'])?.toString();
+    if (singleId != null && singleId.isNotEmpty) {
+      deliveredIds.add(singleId);
+    }
+    final rawList = data['message_ids'] ?? data['messageIds'] ?? data['delivered'];
+    if (rawList is List) {
+      for (final item in rawList) {
+        final s = item?.toString().trim();
+        if (s != null && s.isNotEmpty) deliveredIds.add(s);
+      }
+    }
+
+    final rawDeliveredAt = data['delivered_at'] ??
+        data['deliveredAt'] ??
+        data['updated_at'] ??
+        data['updatedAt'];
+    DateTime? cutoff = DateTime.tryParse(rawDeliveredAt?.toString() ?? '')?.toLocal();
+    if (cutoff == null && deliveredIds.isNotEmpty) {
+      for (final m in _messages) {
+        final realId = _pendingLocalToRealIdMap[m.id] ?? m.id;
+        if (deliveredIds.contains(m.id) || deliveredIds.contains(realId)) {
+          if (cutoff == null || m.timestamp.isAfter(cutoff)) {
+            cutoff = m.timestamp;
+          }
+        }
+      }
+    }
+    cutoff ??= DateTime.now();
 
     var changed = false;
     final updatedMessages = _messages.map((message) {
-      if (message.senderId == 'user' && !message.isDelivered) {
-        changed = true;
-        return message.copyWith(isDelivered: true, status: 'delivered');
+      if (message.senderId == 'user' && !message.isDelivered && !message.isRead) {
+        final lowerStatus = message.status.toLowerCase().trim();
+        if (lowerStatus == 'sending' ||
+            lowerStatus == 'failed' ||
+            message.id.startsWith('local_')) {
+          return message;
+        }
+        final realId = _pendingLocalToRealIdMap[message.id] ?? message.id;
+        final matchesId = deliveredIds.isNotEmpty &&
+            (deliveredIds.contains(message.id) || deliveredIds.contains(realId));
+        final isBeforeCutoff = !message.timestamp.isAfter(cutoff!);
+        if (matchesId || isBeforeCutoff) {
+          changed = true;
+          return message.copyWith(isDelivered: true, status: 'delivered');
+        }
       }
       return message;
     }).toList();

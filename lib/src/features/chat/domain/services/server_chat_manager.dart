@@ -52,6 +52,7 @@ class ServerChatManager {
   final List<StreamSubscription> _socketSubscriptions = [];
   final Map<String, Timer> _typingTimers = {};
   final Set<String> _typingChatIds = {};
+  final Map<String, int> _lastAckedMessageIdByChat = {};
 
   /// Ends the active account session, clears local chat cache, profile preferences, and media attachments.
   Future<void> logout() async {
@@ -67,6 +68,7 @@ class ServerChatManager {
     }
     _typingTimers.clear();
     _typingChatIds.clear();
+    _lastAckedMessageIdByChat.clear();
 
     // Invalidate the in-memory identity, profile, and local chats storage
     await ServerApiService.instance.clearSession();
@@ -205,6 +207,86 @@ class ServerChatManager {
       final currentUserId = pageRes.viewerId > 0
           ? pageRes.viewerId
           : ServerApiService.instance.currentUserId;
+
+      final serverLastMsgTime = DateTime.tryParse(
+        sc.lastMessageCreatedAt ?? sc.updatedAt ?? '',
+      )?.toLocal();
+
+      // Reconcile delivery/read state on cached outgoing messages from GET /chats snapshot
+      if (sc.lastMessageId != null &&
+          sc.lastMessageSenderId != null &&
+          currentUserId != null &&
+          sc.lastMessageSenderId == currentUserId) {
+        if (sc.lastMessageIsRead == true) {
+          for (var i = 0; i < cachedMessages.length; i++) {
+            final m = cachedMessages[i];
+            if (m.senderId == 'user' &&
+                !m.isRead &&
+                (serverLastMsgTime == null ||
+                    !m.timestamp.isAfter(serverLastMsgTime))) {
+              cachedMessages[i] = m.copyWith(
+                isRead: true,
+                isDelivered: true,
+                status: 'read',
+              );
+            }
+          }
+          unawaited(
+            LocalChatStorage.instance.markAllOutgoingMessagesAsRead(
+              chatIdStr,
+              readThrough: serverLastMsgTime,
+            ),
+          );
+        } else if (sc.lastMessageIsDelivered == true) {
+          for (var i = 0; i < cachedMessages.length; i++) {
+            final m = cachedMessages[i];
+            if (m.senderId == 'user' &&
+                !m.isDelivered &&
+                !m.isRead &&
+                m.status.toLowerCase() != 'sending' &&
+                m.status.toLowerCase() != 'failed' &&
+                !m.id.startsWith('local_') &&
+                (serverLastMsgTime == null ||
+                    !m.timestamp.isAfter(serverLastMsgTime))) {
+              cachedMessages[i] = m.copyWith(
+                isDelivered: true,
+                status: 'delivered',
+              );
+            }
+          }
+          unawaited(
+            LocalChatStorage.instance.markAllOutgoingMessagesAsDelivered(
+              chatIdStr,
+              messageIds: [sc.lastMessageId.toString()],
+              deliveredThrough: serverLastMsgTime,
+            ),
+          );
+        }
+      }
+
+      // Recipient catch-up: ACK any chat with unread or undelivered incoming messages
+      final hasPendingIncomingDelivery = sc.unreadCount > 0 ||
+          (sc.lastMessageId != null &&
+              sc.lastMessageSenderId != null &&
+              currentUserId != null &&
+              sc.lastMessageSenderId != currentUserId &&
+              sc.lastMessageIsDelivered == false);
+      if (sc.id > 0 && hasPendingIncomingDelivery) {
+        final ackMarker = sc.lastMessageId ?? -1;
+        if (_lastAckedMessageIdByChat[chatIdStr] != ackMarker) {
+          _lastAckedMessageIdByChat[chatIdStr] = ackMarker;
+          unawaited(
+            ServerApiService.instance.markDeliveredREST(
+              chatId: sc.id,
+              messageId: sc.lastMessageId,
+            ),
+          );
+          SocketChatService.instance.markDelivered(
+            chatHeadId: sc.id,
+            messageId: sc.lastMessageId,
+          );
+        }
+      }
       final otherMembers = sc.members
           .where((member) => member.id != currentUserId)
           .toList();
@@ -1201,6 +1283,16 @@ class ServerChatManager {
     }
     _socketSubscriptions.clear();
 
+    _socketSubscriptions.add(
+      SocketChatService.instance.onReconnected.listen((_) {
+        if (generation == _socketGeneration &&
+            ServerApiService.instance.authToken != null) {
+          debugPrint('[SERVER CHAT] Socket reconnected — syncing chats & pending delivery ACKs.');
+          unawaited(syncChats());
+        }
+      }),
+    );
+
     // 1. New message
     _socketSubscriptions.add(
       SocketChatService.instance.onNewMessage.listen((sm) async {
@@ -1486,20 +1578,60 @@ class ServerChatManager {
 
     // 4b. Messages delivered
     _socketSubscriptions.add(
-      SocketChatService.instance.onDelivered.listen((data) async {
+      SocketChatService.instance.onDelivered.listen((raw) async {
         if (generation != _socketGeneration) return;
-        debugPrint('[SERVER CHAT] Socket messages delivered event: $data');
+        debugPrint('[SERVER CHAT] Socket messages delivered event: $raw');
+
+        var data = raw;
+        if (data['data'] is Map) {
+          data = Map<String, dynamic>.from(data['data'] as Map);
+        }
+
         final chatId =
             (data['chat_head_id'] ??
                     data['chat_id'] ??
                     data['chatHeadId'] ??
                     data['chatId'])
                 ?.toString();
-        if (chatId != null) {
-          await LocalChatStorage.instance.markAllOutgoingMessagesAsDelivered(
-            chatId,
-          );
+        if (chatId == null || chatId.isEmpty) return;
+
+        final rawActor = data['delivered_by'] ??
+            data['deliveredBy'] ??
+            data['receiver_id'] ??
+            data['receiverId'] ??
+            data['user_id'] ??
+            data['userId'];
+        final actorId = int.tryParse(rawActor?.toString() ?? '');
+        final currentUserId =
+            ServerApiService.instance.currentUserId ?? LocalChatStorage.instance.accountId;
+        if (currentUserId != null && actorId != null && actorId == currentUserId) {
+          return;
         }
+
+        final deliveredIds = <String>[];
+        final singleId = (data['message_id'] ?? data['messageId'] ?? data['id'])?.toString();
+        if (singleId != null && singleId.isNotEmpty) {
+          deliveredIds.add(singleId);
+        }
+        final rawList = data['message_ids'] ?? data['messageIds'] ?? data['delivered'];
+        if (rawList is List) {
+          for (final item in rawList) {
+            final s = item?.toString().trim();
+            if (s != null && s.isNotEmpty) deliveredIds.add(s);
+          }
+        }
+
+        final rawDeliveredAt = data['delivered_at'] ??
+            data['deliveredAt'] ??
+            data['updated_at'] ??
+            data['updatedAt'];
+        final deliveredAt = DateTime.tryParse(rawDeliveredAt?.toString() ?? '')?.toLocal();
+
+        await LocalChatStorage.instance.markAllOutgoingMessagesAsDelivered(
+          chatId,
+          messageIds: deliveredIds.isEmpty ? null : deliveredIds,
+          deliveredThrough: deliveredAt,
+        );
       }),
     );
 

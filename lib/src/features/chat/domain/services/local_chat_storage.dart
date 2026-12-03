@@ -604,9 +604,11 @@ class LocalChatStorage {
         'fileName': m.fileName,
         'isRead': m.isRead,
         'isDelivered': m.isDelivered,
+        'status': m.status,
         'isEdited': m.isEdited,
         'isDeleted': m.isDeleted,
         'isSaved': m.isSaved,
+        'isForwarded': m.isForwarded,
         'reaction': m.reaction,
         'replyToId': m.replyToId,
       };
@@ -667,7 +669,11 @@ class LocalChatStorage {
     _persistConversations(conversations);
   }
 
-  Future<void> markAllOutgoingMessagesAsDelivered(String deviceId) async {
+  Future<void> markAllOutgoingMessagesAsDelivered(
+    String deviceId, {
+    List<String>? messageIds,
+    DateTime? deliveredThrough,
+  }) async {
     final epoch = _accountEpoch;
     final messageKey = _messageKey(deviceId);
     _prefs ??= await SharedPreferences.getInstance();
@@ -676,9 +682,34 @@ class LocalChatStorage {
     if (epoch != _accountEpoch) return;
     var updated = false;
 
+    final idSet = messageIds?.where((id) => id.isNotEmpty).toSet() ?? const <String>{};
+    DateTime? cutoff = deliveredThrough;
+    if (cutoff == null && idSet.isNotEmpty) {
+      for (final m in messages) {
+        if (idSet.contains(m.id)) {
+          if (cutoff == null || m.timestamp.isAfter(cutoff)) {
+            cutoff = m.timestamp;
+          }
+        }
+      }
+    }
+    cutoff ??= DateTime.now();
+
     for (var i = 0; i < messages.length; i++) {
-      if (messages[i].senderId == 'user' && !messages[i].isDelivered && !messages[i].isRead) {
-        messages[i] = messages[i].copyWith(isDelivered: true, status: 'delivered');
+      final msg = messages[i];
+      if (msg.senderId != 'user') continue;
+      final lowerStatus = msg.status.toLowerCase().trim();
+      if (lowerStatus == 'sending' ||
+          lowerStatus == 'failed' ||
+          msg.id.startsWith('local_')) {
+        continue;
+      }
+      if (msg.isDelivered || msg.isRead) continue;
+
+      final matchesId = idSet.isNotEmpty && idSet.contains(msg.id);
+      final isBeforeCutoff = !msg.timestamp.isAfter(cutoff);
+      if (matchesId || isBeforeCutoff) {
+        messages[i] = msg.copyWith(isDelivered: true, status: 'delivered');
         updated = true;
       }
     }

@@ -23,7 +23,6 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'local_chat_storage.dart';
 import 'call_kit_service.dart';
 import 'package:securecalc/src/features/chat/domain/services/server_api_service.dart';
-import 'package:securecalc/src/features/calling/presentation/pages/call_history_view.dart';
 import 'package:securecalc/src/features/chat/domain/services/server_chat_manager.dart';
 
 final FlutterLocalNotificationsPlugin _local =
@@ -392,6 +391,36 @@ String? _extractSenderIdFromData(Map<String, dynamic>? data) {
   return null;
 }
 
+int? _extractMessageIdFromData(Map<String, dynamic>? data) {
+  if (data == null) return null;
+
+  for (final key in ['message_id', 'messageId', 'msg_id', 'msgId']) {
+    final val = data[key];
+    if (val != null) {
+      final parsed = int.tryParse(val.toString());
+      if (parsed != null && parsed > 0) return parsed;
+    }
+  }
+
+  final nested = data['data'] ?? data['payload'] ?? data['message'];
+  if (nested is Map<String, dynamic>) {
+    return _extractMessageIdFromData(nested);
+  } else if (nested is Map) {
+    return _extractMessageIdFromData(Map<String, dynamic>.from(nested));
+  } else if (nested is String) {
+    try {
+      final decoded = jsonDecode(nested);
+      if (decoded is Map<String, dynamic>) {
+        return _extractMessageIdFromData(decoded);
+      } else if (decoded is Map) {
+        return _extractMessageIdFromData(Map<String, dynamic>.from(decoded));
+      }
+    } catch (_) {}
+  }
+
+  return null;
+}
+
 /// Runs in a separate isolate when the app is in background / killed.
 /// MUST be a top-level function.
 @pragma('vm:entry-point')
@@ -432,7 +461,10 @@ Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
   if (type == 'call_ended' ||
       ['ended', 'cancelled', 'rejected', 'missed', 'busy'].contains(status)) {
     if (status == 'missed' || status == 'rejected' || status == 'busy') {
-      CallHistoryViewState.onNewMissedCallReceived();
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setBool('PREF_HAS_NEW_MISSED_CALL', true);
+      } catch (_) {}
     }
     if (callId != null) {
       await CallKitService.instance.endCall(callId.toString());
@@ -466,6 +498,7 @@ Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
   try {
     final chatId = _extractChatIdFromData(message.data);
     final senderId = _extractSenderIdFromData(message.data);
+    final messageId = _extractMessageIdFromData(message.data);
 
     final prefs = await SharedPreferences.getInstance();
     final token = prefs.getString('PREF_SERVER_AUTH_TOKEN');
@@ -477,20 +510,24 @@ Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
         token != null &&
         token.isNotEmpty &&
         (currentUserId == null || senderId == null || currentUserId != senderId)) {
-      final url = 'https://synqerp.com/calculatorchat/api/chats/delivered';
-      final res = await http.post(
-        Uri.parse(url),
-        headers: {
-          'Content-Type': 'application/json',
-          'Accept': 'application/json',
-          'Authorization': 'Bearer $token',
-        },
-        body: jsonEncode({
-          'chat_head_id': chatId,
-          'chat_id': chatId,
-          'chatId': chatId,
-        }),
-      );
+      final url = '${ServerApiService.baseUrl}/chats/delivered';
+      final payload = <String, dynamic>{
+        'chat_head_id': chatId,
+        'chat_id': chatId,
+        'chatId': chatId,
+        if (messageId != null && messageId > 0) 'message_id': messageId,
+      };
+      final res = await http
+          .post(
+            Uri.parse(url),
+            headers: {
+              'Content-Type': 'application/json',
+              'Accept': 'application/json',
+              'Authorization': 'Bearer $token',
+            },
+            body: jsonEncode(payload),
+          )
+          .timeout(const Duration(seconds: 8));
       debugPrint(
         '[Push Diagnostic BACKGROUND] Delivery API status (${res.statusCode}): ${res.body}',
       );
@@ -554,6 +591,26 @@ class PushService {
     }
   }
 
+  /// Syncs auth token, currentUserId, and baseUrl to native shared storage
+  /// (iOS App Group UserDefaults for NotificationServiceExtension, and
+  /// Android SharedPreferences for native MessagingService / WorkManager).
+  Future<void> syncNativeSession({
+    String? authToken,
+    String? userId,
+    String? baseUrl,
+  }) async {
+    try {
+      await _securityChannel.invokeMethod('updateNativeSession', {
+        'authToken': authToken,
+        'currentUserId': userId,
+        'baseUrl': baseUrl ?? this.baseUrl,
+      });
+      await updateNativeCurrentUserId(userId);
+    } catch (e) {
+      debugPrint('[Push Diagnostic ERROR] syncNativeSession failed: $e');
+    }
+  }
+
   /// Call this when the vault is fully unlocked and authenticated (e.g. in VaultHomePage).
   void initVault(BuildContext context) {
     _isVaultReady = true;
@@ -592,8 +649,11 @@ class PushService {
     debugPrint('[Push Diagnostic] Initializing PushService...');
 
     try {
-      await updateNativeCurrentUserId(
-        ServerApiService.instance.currentUserId?.toString(),
+      final jwtForNative = await getAuthToken();
+      await syncNativeSession(
+        authToken: jwtForNative,
+        userId: ServerApiService.instance.currentUserId?.toString(),
+        baseUrl: baseUrl,
       );
       await updateNativeActiveChatId(
         getActiveChatId?.call(),
@@ -643,12 +703,18 @@ class PushService {
 
         final chatId = _extractChatIdFromData(m.data);
         final senderId = _extractSenderIdFromData(m.data);
+        final messageId = _extractMessageIdFromData(m.data);
         final currentUserId = ServerApiService.instance.currentUserId?.toString();
 
         // Report message as delivered to server
         if (chatId != null &&
             (currentUserId == null || senderId == null || currentUserId != senderId)) {
-          unawaited(ServerApiService.instance.markDeliveredREST(chatId: chatId));
+          unawaited(
+            ServerApiService.instance.markDeliveredREST(
+              chatId: chatId,
+              messageId: messageId,
+            ),
+          );
         }
 
         if (currentUserId != null &&
@@ -837,7 +903,7 @@ class PushService {
 
     for (int retry = 0; retry < 5; retry++) {
       try {
-        final token = await _fm.getToken();
+        final token = await _fm.getToken().timeout(const Duration(seconds: 8));
         if (token != null && token.isNotEmpty) {
           return token;
         }
@@ -855,8 +921,11 @@ class PushService {
   Future<void> registerAfterLogin() async {
     try {
       debugPrint('[Push Diagnostic] registerAfterLogin called.');
-      await updateNativeCurrentUserId(
-        ServerApiService.instance.currentUserId?.toString(),
+      final jwt = await getAuthToken?.call();
+      await syncNativeSession(
+        authToken: jwt,
+        userId: ServerApiService.instance.currentUserId?.toString(),
+        baseUrl: baseUrl,
       );
       _token ??= await _safeGetFcmToken();
       if (_token != null) {
@@ -889,7 +958,11 @@ class PushService {
   Future<void> unregisterOnLogout() async {
     try {
       debugPrint('[Push Diagnostic] unregisterOnLogout called.');
-      await updateNativeCurrentUserId(null);
+      await syncNativeSession(
+        authToken: null,
+        userId: null,
+        baseUrl: baseUrl,
+      );
       await updateNativeActiveChatId(null);
       final t = _token ?? await _safeGetFcmToken();
       if (t != null) {

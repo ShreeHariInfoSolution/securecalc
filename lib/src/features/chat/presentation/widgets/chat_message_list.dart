@@ -449,7 +449,133 @@ class _ChatMessageListState extends State<ChatMessageList> {
                       5 ||
                   widget.messages[lastIdx + 1].hasMedia;
 
-              Widget messageChild = Column(
+              Widget bubbleContent = SwipeToReply(
+                key: ValueKey('swipe_$msgKey'),
+                enabled: int.tryParse(msg.id) != null,
+                isMe: msg.senderId == 'user',
+                onReply: () => widget.onBeginReply(msg),
+                onInfo: widget.onShowMessageInfo != null
+                    ? () => widget.onShowMessageInfo!(msg)
+                    : null,
+                child: Builder(
+                  builder: (bubbleContext) {
+                    return GestureDetector(
+                      behavior: HitTestBehavior.translucent,
+                      onDoubleTap: (int.tryParse(msg.id) != null && !widget.isSelectionMode)
+                          ? () {
+                              HapticFeedback.lightImpact();
+                              final box = bubbleContext.findRenderObject() as RenderBox?;
+                              final globalPos = box?.localToGlobal(Offset.zero) ?? Offset.zero;
+                              final size = box?.size ?? const Size(240, 60);
+                              widget.onShowMessageActions(msg, globalPos, size, reactionsOnly: true);
+                            }
+                          : null,
+                      onLongPressStart: int.tryParse(msg.id) != null
+                          ? (details) {
+                              final box = bubbleContext.findRenderObject() as RenderBox?;
+                              final globalPos = box?.localToGlobal(Offset.zero) ?? details.globalPosition;
+                              final size = box?.size ?? const Size(240, 60);
+                              widget.onShowMessageActions(msg, globalPos, size, reactionsOnly: false);
+                            }
+                          : null,
+                      child: Opacity(
+                        opacity: widget.hiddenMessageId == msg.id ? 0.0 : 1.0,
+                        child: RepaintBoundary(
+                          child: BouncyMessageEntryAnimation(
+                            key: ValueKey('anim_$msgKey'),
+                            isMe: msg.senderId == 'user',
+                            animate: shouldAnimate,
+                            child: ChatBubble(
+                              key: ValueKey('bubble_$msgKey'),
+                              id: msg.id,
+                              sourceMessage: msg,
+                              onReplyToMessage: widget.onBeginReply,
+                              onForwardMessage: widget.onForwardMessage,
+                              onReactMessage: widget.onReactMessage,
+                              onToggleStarMessage: widget.onToggleStarMessage,
+                              onDeleteMessage: widget.onDeleteMessage,
+                              chatId: widget.conversation.id,
+                              message: msg.content,
+                              isMe: msg.senderId == 'user',
+                              timestamp: msg.timestamp,
+                              type: msg.type,
+                              mediaUrl: msg.mediaUrl,
+                              fileName: msg.fileName,
+                              isRead: msg.isRead,
+                              isDelivered: msg.isDelivered,
+                              status: msg.status,
+                              isEdited: msg.isEdited,
+                              isDeleted: msg.isDeleted,
+                              isSaved: msg.isSaved,
+                              isDecrypting:
+                              widget.decryptingMessageIds.contains(msg.id),
+                              showDeliveryStatus: messageIndex ==
+                                  latestOutgoingIndex ||
+                                  (groupedImages != null &&
+                                      latestOutgoingIndex >= 0 &&
+                                      groupedImages.any((g) =>
+                                      g.id ==
+                                          widget.messages[latestOutgoingIndex]
+                                              .id)),
+                              showTail: isLastInGroup,
+                              groupedImages: groupedImages,
+                              senderName: showGroupSender && senderId != null
+                                  ? widget.groupMemberNames[senderId] ?? 'Member'
+                                  : null,
+                              replyToId: msg.replyToId,
+                              repliedMessage: repliedMessage,
+                              replySender: repliedMessage == null
+                                  ? null
+                                  : repliedMessage.senderId == 'user'
+                                  ? 'You'
+                                  : widget.conversation.isGroup
+                                  ? widget.groupMemberNames[int.tryParse(
+                                repliedMessage.senderId,
+                              )] ??
+                                  'Member'
+                                  : widget.chatName,
+                              replyText: repliedMessage?.previewText,
+                              onTapReply: widget.onTapReply,
+                              isHighlighted:
+                              widget.highlightedMessageId == msg.id,
+                              searchQuery: widget.searchQuery,
+                              isForwarded: msg.isForwarded,
+                              isSelectionMode: widget.isSelectionMode,
+                              isSelected:
+                              widget.selectedMessageIds.contains(msg.id),
+                              onToggleSelect: () =>
+                                  widget.onToggleSelectMessage?.call(msg),
+                              onShowMessageActions: widget.onShowMessageActions,
+                              reactions:
+                              msg.reaction == null ? null : [msg.reaction!],
+                              msgType: msg.msgType,
+                              callId: msg.callId,
+                              callType: msg.callType,
+                              callStatus: msg.callStatus,
+                              callDuration: msg.callDuration,
+                              onVoiceCallTap: widget.onVoiceCallTap,
+                              onVideoCallTap: widget.onVideoCallTap,
+                              onFailedTap: () => widget.onFailedTap?.call(msg),
+                            ),
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              );
+
+              if (widget.scrollTargetId != null &&
+                  msg.id == widget.scrollTargetId &&
+                  widget.scrollTargetKey != null) {
+                bubbleContent = KeyedSubtree(
+                  key: widget.scrollTargetKey,
+                  child: bubbleContent,
+                );
+              }
+
+              return Column(
+                key: ValueKey(msgKey),
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   if (showUnreadBanner)
@@ -480,133 +606,8 @@ class _ChatMessageListState extends State<ChatMessageList> {
                       ),
                     ),
                   if (showDateHeader) DateLabel(_dateLabel(msg.timestamp)),
-                  Builder(
-                    builder: (bubbleContext) {
-                      return GestureDetector(
-                        behavior: HitTestBehavior.translucent,
-                        onDoubleTap: (int.tryParse(msg.id) != null && !widget.isSelectionMode)
-                            ? () {
-                                HapticFeedback.lightImpact();
-                                final box = bubbleContext.findRenderObject() as RenderBox?;
-                                final globalPos = box?.localToGlobal(Offset.zero) ?? Offset.zero;
-                                final size = box?.size ?? const Size(240, 60);
-                                widget.onShowMessageActions(msg, globalPos, size, reactionsOnly: true);
-                              }
-                            : null,
-                        onLongPressStart: int.tryParse(msg.id) != null
-                            ? (details) {
-                                final box = bubbleContext.findRenderObject() as RenderBox?;
-                                final globalPos = box?.localToGlobal(Offset.zero) ?? details.globalPosition;
-                                final size = box?.size ?? const Size(240, 60);
-                                widget.onShowMessageActions(msg, globalPos, size, reactionsOnly: false);
-                              }
-                            : null,
-                        child: Opacity(
-                          opacity: widget.hiddenMessageId == msg.id ? 0.0 : 1.0,
-                          child: RepaintBoundary(
-                            child: BouncyMessageEntryAnimation(
-                              key: ValueKey('anim_$msgKey'),
-                              isMe: msg.senderId == 'user',
-                              animate: shouldAnimate,
-                              child: ChatBubble(
-                                key: ValueKey('bubble_$msgKey'),
-                                id: msg.id,
-                                sourceMessage: msg,
-                                onReplyToMessage: widget.onBeginReply,
-                                onForwardMessage: widget.onForwardMessage,
-                                onReactMessage: widget.onReactMessage,
-                                onToggleStarMessage: widget.onToggleStarMessage,
-                                onDeleteMessage: widget.onDeleteMessage,
-                                chatId: widget.conversation.id,
-                                message: msg.content,
-                                isMe: msg.senderId == 'user',
-                                timestamp: msg.timestamp,
-                                type: msg.type,
-                                mediaUrl: msg.mediaUrl,
-                                fileName: msg.fileName,
-                                isRead: msg.isRead,
-                                isDelivered: msg.isDelivered,
-                                status: msg.status,
-                                isEdited: msg.isEdited,
-                                isDeleted: msg.isDeleted,
-                                isSaved: msg.isSaved,
-                                isDecrypting:
-                                widget.decryptingMessageIds.contains(msg.id),
-                                showDeliveryStatus: messageIndex ==
-                                    latestOutgoingIndex ||
-                                    (groupedImages != null &&
-                                        latestOutgoingIndex >= 0 &&
-                                        groupedImages.any((g) =>
-                                        g.id ==
-                                            widget.messages[latestOutgoingIndex]
-                                                .id)),
-                                showTail: isLastInGroup,
-                                groupedImages: groupedImages,
-                                senderName: showGroupSender && senderId != null
-                                    ? widget.groupMemberNames[senderId] ?? 'Member'
-                                    : null,
-                                replyToId: msg.replyToId,
-                                repliedMessage: repliedMessage,
-                                replySender: repliedMessage == null
-                                    ? null
-                                    : repliedMessage.senderId == 'user'
-                                    ? 'You'
-                                    : widget.conversation.isGroup
-                                    ? widget.groupMemberNames[int.tryParse(
-                                  repliedMessage.senderId,
-                                )] ??
-                                    'Member'
-                                    : widget.chatName,
-                                replyText: repliedMessage?.previewText,
-                                onTapReply: widget.onTapReply,
-                                isHighlighted:
-                                widget.highlightedMessageId == msg.id,
-                                searchQuery: widget.searchQuery,
-                                isForwarded: msg.isForwarded,
-                                isSelectionMode: widget.isSelectionMode,
-                                isSelected:
-                                widget.selectedMessageIds.contains(msg.id),
-                                onToggleSelect: () =>
-                                    widget.onToggleSelectMessage?.call(msg),
-                                onShowMessageActions: widget.onShowMessageActions,
-                                reactions:
-                                msg.reaction == null ? null : [msg.reaction!],
-                                msgType: msg.msgType,
-                                callId: msg.callId,
-                                callType: msg.callType,
-                                callStatus: msg.callStatus,
-                                callDuration: msg.callDuration,
-                                onVoiceCallTap: widget.onVoiceCallTap,
-                                onVideoCallTap: widget.onVideoCallTap,
-                                onFailedTap: () => widget.onFailedTap?.call(msg),
-                              ),
-                            ),
-                          ),
-                        ),
-                      );
-                    },
-                  ),
+                  bubbleContent,
                 ],
-              );
-
-              if (widget.scrollTargetId != null &&
-                  msg.id == widget.scrollTargetId &&
-                  widget.scrollTargetKey != null) {
-                messageChild = KeyedSubtree(
-                  key: widget.scrollTargetKey,
-                  child: messageChild,
-                );
-              }
-
-              return SwipeToReply(
-                key: ValueKey(msgKey),
-                enabled: int.tryParse(msg.id) != null,
-                isMe: msg.senderId == 'user',
-                onReply: () => widget.onBeginReply(msg),
-                onInfo: widget.onShowMessageInfo != null
-                    ? () => widget.onShowMessageInfo!(msg)
-                    : null,
-                child: messageChild,
               );
             },
           ),

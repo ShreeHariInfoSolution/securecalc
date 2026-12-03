@@ -53,6 +53,9 @@ class SocketChatService {
       StreamController<Map<String, dynamic>>.broadcast();
   final _liveLocationEndedStreamController =
       StreamController<Map<String, dynamic>>.broadcast();
+  final _reconnectedStreamController = StreamController<void>.broadcast();
+
+  bool _hasConnectedOnce = false;
 
   Stream<ServerMessageModel> get onNewMessage =>
       _messageStreamController.stream;
@@ -74,6 +77,7 @@ class SocketChatService {
       _liveLocationUpdateStreamController.stream;
   Stream<Map<String, dynamic>> get onLiveLocationEnded =>
       _liveLocationEndedStreamController.stream;
+  Stream<void> get onReconnected => _reconnectedStreamController.stream;
 
   bool get isConnected => _socket?.connected == true;
 
@@ -122,6 +126,10 @@ class SocketChatService {
       connectionStateNotifier.value = true;
       PresenceStore.instance.startTimer();
       _emitOnlineIfForeground();
+      if (_hasConnectedOnce) {
+        _reconnectedStreamController.add(null);
+      }
+      _hasConnectedOnce = true;
       unawaited(CallService.instance.init().then((_) {
         if (_socket != null) CallService.instance.attachSocket(_socket!);
       }));
@@ -295,8 +303,15 @@ class SocketChatService {
     // 5b. Messages Delivered
     void handleDelivered(dynamic data) {
       debugPrint('[SOCKET] Event messages_delivered: $data');
-      if (data is Map) {
-        _deliveredStreamController.add(Map<String, dynamic>.from(data));
+      final eventData = data is List && data.isNotEmpty ? data.first : data;
+      if (eventData is Map) {
+        var payload = Map<String, dynamic>.from(eventData);
+        if (payload['data'] is Map) {
+          final inner = Map<String, dynamic>.from(payload['data'] as Map);
+          inner.addAll(payload..remove('data'));
+          payload = inner;
+        }
+        _deliveredStreamController.add(payload);
       }
     }
 
@@ -349,6 +364,7 @@ class SocketChatService {
   }
 
   void disconnect() {
+    _hasConnectedOnce = false;
     connectionStateNotifier.value = false;
     if (_socket != null && _socket!.connected) {
       try {

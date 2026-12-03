@@ -86,8 +86,11 @@ class ServerApiService {
     _authToken = prefs.getString(_authTokenKey);
     _currentUserId = prefs.getInt(_authUserIdKey);
     unawaited(
-      PushService.instance.updateNativeCurrentUserId(
-          _currentUserId?.toString()),
+      PushService.instance.syncNativeSession(
+        authToken: _authToken,
+        userId: _currentUserId?.toString(),
+        baseUrl: baseUrl,
+      ),
     );
     LocalChatStorage.instance.setAccountId(_currentUserId);
     final savedUser = prefs.getString(_authUserKey);
@@ -124,7 +127,11 @@ class ServerApiService {
     _authToken = token;
     _currentUserId = userId;
     unawaited(
-      PushService.instance.updateNativeCurrentUserId(userId.toString()),
+      PushService.instance.syncNativeSession(
+        authToken: token,
+        userId: userId.toString(),
+        baseUrl: baseUrl,
+      ),
     );
     _currentUser = user ?? _currentUser;
     LocalChatStorage.instance.setAccountId(userId);
@@ -147,7 +154,13 @@ class ServerApiService {
     await PushService.instance.unregisterOnLogout();
     _authToken = null;
     _currentUserId = null;
-    unawaited(PushService.instance.updateNativeCurrentUserId(null));
+    unawaited(
+      PushService.instance.syncNativeSession(
+        authToken: null,
+        userId: null,
+        baseUrl: baseUrl,
+      ),
+    );
     _currentUser = null;
     LocalChatStorage.instance.setAccountId(null);
     final prefs = await SharedPreferences.getInstance();
@@ -1524,12 +1537,16 @@ class ServerApiService {
 
   /// Marks messages as delivered for a specific chat head.
   /// POST /chats/delivered
-  Future<List<int>?> markDeliveredREST({required int chatId}) async {
+  Future<List<int>?> markDeliveredREST({
+    required int chatId,
+    int? messageId,
+  }) async {
     try {
-      final body = {
+      final body = <String, dynamic>{
         'chat_head_id': chatId,
         'chat_id': chatId,
         'chatId': chatId,
+        if (messageId != null && messageId > 0) 'message_id': messageId,
       };
       final res = await http.post(
         Uri.parse('$baseUrl${ApiConstants.delivered}'),

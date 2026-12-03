@@ -8,6 +8,7 @@ class CalculatorLogic {
   double? _firstOperand;
   String? _operator;
   bool _shouldResetDisplayOnNextInput = false;
+  bool _isEnteringNumber = false;
 
   // Secret passcode storage (default "1234")
   static String secretPasscode = '1234';
@@ -17,7 +18,8 @@ class CalculatorLogic {
   String get displayValue => _displayValue;
   String get expression => _expression;
   String? get activeOperator => _shouldResetDisplayOnNextInput ? _operator : null;
-  String get clearButtonLabel => _displayValue != '0' ? 'C' : 'AC';
+  String get clearButtonLabel =>
+      (_displayValue != '0' || _isEnteringNumber) ? 'C' : 'AC';
 
   /// Processes button presses and returns the `CalculatorTrigger` action.
   CalculatorTrigger input(String symbol) {
@@ -68,16 +70,19 @@ class CalculatorLogic {
     if (_shouldResetDisplayOnNextInput) return;
     if (_displayValue == 'Error') {
       _displayValue = '0';
+      _isEnteringNumber = false;
       return;
     }
     if (_displayValue.length > 1) {
       if (_displayValue.length == 2 && _displayValue.startsWith('-')) {
         _displayValue = '0';
+        _isEnteringNumber = false;
       } else {
         _displayValue = _displayValue.substring(0, _displayValue.length - 1);
       }
     } else {
       _displayValue = '0';
+      _isEnteringNumber = false;
     }
   }
 
@@ -87,31 +92,45 @@ class CalculatorLogic {
     _firstOperand = null;
     _operator = null;
     _shouldResetDisplayOnNextInput = false;
+    _isEnteringNumber = false;
   }
 
   void _clearEntry() {
     _displayValue = '0';
+    _isEnteringNumber = false;
   }
 
   void _appendDigit(String digit) {
-    if (_shouldResetDisplayOnNextInput || _displayValue == '0') {
+    if (_shouldResetDisplayOnNextInput) {
       _displayValue = digit;
       _shouldResetDisplayOnNextInput = false;
-    } else {
-      if (_displayValue.length < 12) {
-        _displayValue += digit;
-      }
+      _isEnteringNumber = true;
+      return;
+    }
+
+    if (!_isEnteringNumber) {
+      // First keystroke starting from idle '0' state replaces the idle display
+      _displayValue = digit;
+      _isEnteringNumber = true;
+      return;
+    }
+
+    // Actively typing - allows multiple zeros e.g. 0044, 0404, 000
+    if (_displayValue.length < 12) {
+      _displayValue += digit;
     }
   }
 
   void _appendDecimal() {
-    if (_shouldResetDisplayOnNextInput) {
+    if (_shouldResetDisplayOnNextInput || !_isEnteringNumber) {
       _displayValue = '0.';
       _shouldResetDisplayOnNextInput = false;
+      _isEnteringNumber = true;
       return;
     }
     if (!_displayValue.contains('.')) {
       _displayValue += '.';
+      _isEnteringNumber = true;
     }
   }
 
@@ -128,6 +147,7 @@ class CalculatorLogic {
     final val = double.tryParse(_displayValue);
     if (val != null) {
       _displayValue = _formatNumber(val / 100);
+      _isEnteringNumber = false;
     }
   }
 
@@ -144,6 +164,7 @@ class CalculatorLogic {
     _operator = op;
     _expression = '${_formatNumber(_firstOperand ?? 0)} $op';
     _shouldResetDisplayOnNextInput = true;
+    _isEnteringNumber = false;
   }
 
   void _calculateResult() {
@@ -169,6 +190,7 @@ class CalculatorLogic {
           _firstOperand = null;
           _operator = null;
           _shouldResetDisplayOnNextInput = true;
+          _isEnteringNumber = false;
           return;
         }
         result = _firstOperand! / secondOperand;
@@ -180,6 +202,7 @@ class CalculatorLogic {
     _firstOperand = null;
     _operator = null;
     _shouldResetDisplayOnNextInput = true;
+    _isEnteringNumber = false;
   }
 
   String _formatNumber(double number) {

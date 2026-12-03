@@ -46,6 +46,32 @@ class MainActivity : FlutterActivity() {
                         result.error("CLEAR_NOTIFICATIONS_ERROR", e.toString(), null)
                     }
                 }
+                "updateNativeSession" -> {
+                    try {
+                        val authToken = call.argument<String>("authToken")
+                        val currentUserId = call.argument<String>("currentUserId")
+                        val baseUrl = call.argument<String>("baseUrl")
+                        val prefs = getSharedPreferences("securecalc_push_native", Context.MODE_PRIVATE)
+                        prefs.edit().apply {
+                            if (authToken.isNullOrEmpty()) {
+                                remove("auth_token")
+                            } else {
+                                putString("auth_token", authToken)
+                            }
+                            if (currentUserId.isNullOrEmpty()) {
+                                remove("current_user_id")
+                            } else {
+                                putString("current_user_id", currentUserId)
+                            }
+                            if (!baseUrl.isNullOrEmpty()) {
+                                putString("base_url", baseUrl)
+                            }
+                        }.apply()
+                        result.success(true)
+                    } catch (e: Exception) {
+                        result.error("NATIVE_SESSION_ERROR", e.toString(), null)
+                    }
+                }
                 "getSystemDeviceId" -> {
                     try {
                         val prefs = getSharedPreferences("securecalc_device_identity", Context.MODE_PRIVATE)

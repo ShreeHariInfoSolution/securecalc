@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:ui';
 
+
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:securecalc/src/core/config/app_preferences.dart';
@@ -22,6 +24,7 @@ import '../../domain/services/server_chat_manager.dart';
 import '../../domain/services/chat_invite_service.dart';
 import '../widgets/conversation_tile.dart';
 import '../widgets/chat_peek_preview_dialog.dart';
+import '../widgets/ios_liquid_glass_tab_bar.dart';
 import '../../domain/services/bot_assistant_service.dart';
 import '../../../calculator/domain/calculator_logic.dart';
 import 'archived_list_page.dart';
@@ -104,7 +107,8 @@ class _ConversationListPageState extends State<ConversationListPage> with Widget
     final query = _searchController.text.trim();
     final secretPasscode = CalculatorLogic.secretPasscode.trim();
 
-    if (secretPasscode.isNotEmpty &&
+    if (!widget.isDuressMode &&
+        secretPasscode.isNotEmpty &&
         (query == secretPasscode || query == '$secretPasscode=')) {
       _searchController.clear();
       _searchFocusNode.unfocus();
@@ -605,6 +609,24 @@ class _ConversationListPageState extends State<ConversationListPage> with Widget
     );
   }
 
+  void _onBottomTabTapped(int index) {
+    if (_selectedTabIndex != index) {
+      setState(() {
+        _selectedTabIndex = index;
+        _isLockedChatsUnlocked = false;
+      });
+      _pageController.animateToPage(
+        index,
+        duration: const Duration(milliseconds: 280),
+        curve: Curves.easeOutCubic,
+      );
+      if (index == 1) {
+        CallHistoryViewState.markMissedCallsAsSeen();
+        _callHistoryKey.currentState?.loadCallHistory();
+      }
+    }
+  }
+
   Widget _buildFloatingGlassBottomBar(bool isDark, int unreadTotal) {
     if (widget.isDuressMode) {
       return const SizedBox.shrink();
@@ -614,6 +636,37 @@ class _ConversationListPageState extends State<ConversationListPage> with Widget
     final currentUser = ServerApiService.instance.currentUser;
     final profileImage = currentUser?.avatarUrl ?? AppPreferences.getProfileImagePath();
     final profileName = currentUser?.name ?? '';
+
+    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.iOS) {
+      final resolvedAvatar = resolveAvatarUrl(profileImage);
+      final cachedOrResolvedAvatar = resolvedAvatar != null
+          ? (AttachmentCacheService.instance.resolveLocalPathSync(resolvedAvatar) ??
+              resolvedAvatar)
+          : profileImage;
+
+      return Positioned(
+        left: 0,
+        right: 0,
+        bottom: 0,
+        height: bottomPadding + 96,
+        child: ValueListenableBuilder<int>(
+          valueListenable: CallHistoryViewState.missedCallsNotifier,
+          builder: (context, missedCallsCount, _) {
+            return IosLiquidGlassTabBar(
+              selectedIndex: _selectedTabIndex,
+              isDark: isDark,
+              primaryColor: AppTheme.primaryColor,
+              chatsBadge: unreadTotal,
+              callsBadge: missedCallsCount,
+              avatarPath: cachedOrResolvedAvatar,
+              authToken: ServerApiService.instance.authToken,
+              bottomInset: bottomPadding,
+              onTabSelected: _onBottomTabTapped,
+            );
+          },
+        ),
+      );
+    }
 
     return Positioned(
       left: 18,
@@ -736,23 +789,7 @@ class _ConversationListPageState extends State<ConversationListPage> with Widget
     }
 
     return GestureDetector(
-      onTap: () {
-        if (_selectedTabIndex != index) {
-          setState(() {
-            _selectedTabIndex = index;
-            _isLockedChatsUnlocked = false;
-          });
-          _pageController.animateToPage(
-            index,
-            duration: const Duration(milliseconds: 280),
-            curve: Curves.easeOutCubic,
-          );
-          if (index == 1) {
-            CallHistoryViewState.markMissedCallsAsSeen();
-            _callHistoryKey.currentState?.loadCallHistory();
-          }
-        }
-      },
+      onTap: () => _onBottomTabTapped(index),
       behavior: HitTestBehavior.opaque,
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 200),
@@ -875,10 +912,11 @@ class _ConversationListPageState extends State<ConversationListPage> with Widget
         .length;
 
     final showFilterChips =
-        _showFilterChips ||
-        _filter != ConversationFilter.all ||
-        _searchFocusNode.hasFocus ||
-        _searchController.text.isNotEmpty;
+        !widget.isDuressMode &&
+        (_showFilterChips ||
+            _filter != ConversationFilter.all ||
+            _searchFocusNode.hasFocus ||
+            _searchController.text.isNotEmpty);
 
     return CustomScrollView(
       controller: _scrollController,
@@ -1239,6 +1277,10 @@ class _ConversationListPageState extends State<ConversationListPage> with Widget
               0,
               (sum, c) => sum + c.unreadCount,
             );
+
+            if (widget.isDuressMode) {
+              return _buildChatsView(context, isDark, conversations);
+            }
 
             return Stack(
               children: [

@@ -532,6 +532,9 @@ class ServerChatModel {
   final int? lastMessageSenderId;
   final String? lastMessageCreatedAt;
   final String? lastMessageMsgType;
+  final bool? lastMessageIsRead;
+  final bool? lastMessageIsDelivered;
+  final String? lastMessageStatus;
   final int unreadCount;
   final int disappearType;
   final List<UserModel> members;
@@ -559,6 +562,9 @@ class ServerChatModel {
     this.lastMessageSenderId,
     this.lastMessageCreatedAt,
     this.lastMessageMsgType,
+    this.lastMessageIsRead,
+    this.lastMessageIsDelivered,
+    this.lastMessageStatus,
     this.unreadCount = 0,
     this.disappearType = 0,
     required this.members,
@@ -787,6 +793,66 @@ class ServerChatModel {
                   lastMessageJson['type'] ??
                   json['last_message_type'])
               ?.toString(),
+      lastMessageIsRead: _parseOptionalBool(
+        lastMessageJson['is_read'] ??
+            lastMessageJson['isRead'] ??
+            lastMessageJson['read'] ??
+            json['last_message_is_read'] ??
+            json['lastMessageIsRead'],
+      ) ??
+          ((lastMessageJson['read_at'] ?? lastMessageJson['readAt']) != null &&
+                  (lastMessageJson['read_at'] ?? lastMessageJson['readAt'])
+                      .toString()
+                      .trim()
+                      .isNotEmpty &&
+                  (lastMessageJson['read_at'] ?? lastMessageJson['readAt'])
+                          .toString()
+                          .trim() !=
+                      'null'
+              ? true
+              : ((lastMessageJson['status'] ?? json['last_message_status'])
+                          ?.toString()
+                          .toLowerCase()
+                          .trim() ==
+                      'read' ||
+                  (lastMessageJson['status'] ?? json['last_message_status'])
+                          ?.toString()
+                          .toLowerCase()
+                          .trim() ==
+                      'seen'
+                  ? true
+                  : null)),
+      lastMessageIsDelivered: _parseOptionalBool(
+        lastMessageJson['is_delivered'] ??
+            lastMessageJson['isDelivered'] ??
+            lastMessageJson['delivered'] ??
+            json['last_message_is_delivered'] ??
+            json['lastMessageIsDelivered'],
+      ) ??
+          ((lastMessageJson['delivered_at'] ??
+                      lastMessageJson['deliveredAt']) !=
+                  null &&
+                  (lastMessageJson['delivered_at'] ??
+                          lastMessageJson['deliveredAt'])
+                      .toString()
+                      .trim()
+                      .isNotEmpty &&
+                  (lastMessageJson['delivered_at'] ??
+                          lastMessageJson['deliveredAt'])
+                          .toString()
+                          .trim() !=
+                      'null'
+              ? true
+              : ((lastMessageJson['status'] ?? json['last_message_status'])
+                          ?.toString()
+                          .toLowerCase()
+                          .trim() ==
+                      'delivered'
+                  ? true
+                  : null)),
+      lastMessageStatus:
+          (lastMessageJson['status'] ?? json['last_message_status'])
+              ?.toString(),
       unreadCount: unreadVal,
       disappearType: disappearVal,
       members: membersList,
@@ -810,6 +876,16 @@ class ServerChatModel {
       isBlocked: isBlockedVal,
       isLocked: isLockedVal,
     );
+  }
+
+  static bool? _parseOptionalBool(dynamic val) {
+    if (val == null) return null;
+    if (val is bool) return val;
+    if (val is num) return val != 0;
+    final s = val.toString().toLowerCase().trim();
+    if (s == 'true' || s == '1') return true;
+    if (s == 'false' || s == '0') return false;
+    return null;
   }
 }
 
