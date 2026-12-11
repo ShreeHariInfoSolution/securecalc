@@ -11,6 +11,7 @@ import 'src/app.dart';
 import 'src/core/config/app_config.dart';
 import 'src/core/config/app_preferences.dart';
 import 'src/core/config/environment.dart';
+import 'src/features/chat/domain/services/call_kit_service.dart';
 import 'src/features/chat/domain/services/deeplink/deep_link_handler.dart';
 import 'src/features/chat/domain/services/local_chat_storage.dart';
 import 'src/features/chat/domain/services/push_service.dart';
@@ -34,14 +35,19 @@ void main() async {
   cache.maximumSizeBytes = 80 << 20; // 80 MB
   WidgetsBinding.instance.addObserver(_MemObserver());
 
-  // Initialize App Configuration & Saved Preferences (offline local settings)
+  // Initialize App Configuration, SecureStorage, Saved Preferences & local session (offline local only)
   AppConfig.initialize(kReleaseMode ? Environment.prod : Environment.dev);
   try {
     await AppPreferences.init();
     await LocalChatStorage.instance.init();
+    await ServerApiService.instance.init();
   } catch (e) {
     debugPrint('[Startup Preferences ERROR]: $e');
   }
+
+  // Register CallKit event listener early so cold-start CallKit accept/decline events
+  // aren't delayed behind network syncs.
+  CallKitService.instance.initListener();
 
   // Render UI IMMEDIATELY: do not block the initial frame with network, FCM, or background services
   runApp(const SynqChatApp());
@@ -68,18 +74,18 @@ Future<void> _initBackgroundServices() async {
     debugPrint('[Firebase] Initialize error: $e');
   }
 
-  // Initialize Server REST API & Socket Manager
+  // Initialize Server REST API, Socket Manager & PushService concurrently
   try {
     await ServerApiService.instance.init();
-    await ServerChatManager.instance.init();
-
-    // Initialize Push Notification Service
-    await PushService.instance.init(
-      baseUrl: ServerApiService.baseUrl,
-      getAuthToken: () async => ServerApiService.instance.authToken,
-      isChatOpen: (chatId) =>
-          ServerChatManager.instance.activeChatId == chatId.toString(),
-    );
+    await Future.wait([
+      ServerChatManager.instance.init(),
+      PushService.instance.init(
+        baseUrl: ServerApiService.baseUrl,
+        getAuthToken: () async => ServerApiService.instance.authToken,
+        isChatOpen: (chatId) =>
+            ServerChatManager.instance.activeChatId == chatId.toString(),
+      ),
+    ]);
 
     if (ServerApiService.instance.authToken != null) {
       await PushService.instance.registerAfterLogin();

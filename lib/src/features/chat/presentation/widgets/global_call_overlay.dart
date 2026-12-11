@@ -2,6 +2,8 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'package:securecalc/src/app.dart';
+import '../../../subscription/presentation/widgets/call_limit_dialog.dart';
 import '../../domain/services/call_island_manager.dart';
 import '../../domain/services/call_service.dart';
 import '../pages/video_call_page.dart';
@@ -20,19 +22,33 @@ class GlobalCallOverlay extends StatefulWidget {
 
 class _GlobalCallOverlayState extends State<GlobalCallOverlay> {
   final _callService = CallService.instance;
+  StreamSubscription<CallQuotaExceededEvent>? _quotaExceededSub;
 
   @override
   void initState() {
     super.initState();
     _callService.addListener(_onCallStateChanged);
+    _quotaExceededSub = _callService.onQuotaExceeded.listen(_onQuotaExceeded);
     CallIslandManager.instance.init();
   }
 
   @override
   void dispose() {
+    _quotaExceededSub?.cancel();
     CallIslandManager.instance.dispose();
     _callService.removeListener(_onCallStateChanged);
     super.dispose();
+  }
+
+  void _onQuotaExceeded(CallQuotaExceededEvent event) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final dialogCtx = navigatorKey.currentContext ?? context;
+      if (!dialogCtx.mounted) return;
+      unawaited(
+        CallLimitDialog.show(dialogCtx, serverMessage: event.message),
+      );
+    });
   }
 
   void _onCallStateChanged() {
@@ -46,7 +62,8 @@ class _GlobalCallOverlayState extends State<GlobalCallOverlay> {
       valueListenable: _callService.isCalculatorVisibleNotifier,
       builder: (context, isCalculatorVisible, _) {
         // Do not show any caller banner or overlay on the Calculator screen
-        if (isCalculatorVisible) {
+        // unless the user explicitly accepted an incoming CallKit call from locked state.
+        if (isCalculatorVisible && !_callService.allowOverlayOverCalculator) {
           return widget.child;
         }
 

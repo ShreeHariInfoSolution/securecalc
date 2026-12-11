@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:securecalc/src/core/config/app_preferences.dart';
 import 'package:securecalc/src/core/theme/app_theme.dart';
@@ -5,9 +6,12 @@ import 'package:securecalc/src/core/widgets/compact_settings_header.dart';
 import 'package:securecalc/src/core/widgets/ios_avatar.dart';
 import 'package:securecalc/src/core/widgets/shake_panic_wrapper.dart';
 import 'package:securecalc/src/features/calculator/presentation/pages/calculator_page.dart';
+import 'package:securecalc/src/features/subscription/domain/services/subscription_service.dart';
+import 'package:securecalc/src/features/subscription/presentation/widgets/plan_status_card.dart';
 
 import '../../domain/services/server_chat_manager.dart';
 import '../../domain/services/socket_chat_service.dart';
+import '../widgets/locked_chat_pin_sheets.dart';
 import 'blocked_users_page.dart';
 import 'settings/appearance_settings_page.dart';
 import 'settings/disguise_settings_page.dart';
@@ -26,6 +30,12 @@ class SecretSettingsPage extends StatefulWidget {
 
 class _SecretSettingsPageState extends State<SecretSettingsPage> {
   bool _bannerDismissed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(SubscriptionService.instance.refreshStatus());
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -57,6 +67,11 @@ class _SecretSettingsPageState extends State<SecretSettingsPage> {
                   children: [
                     // Profile Header Section (Screenshot 1)
                     _buildProfileHeader(isDark),
+
+                    const SizedBox(height: 14),
+
+                    // Plan & Call Quota Card (Pro vs Free)
+                    const PlanStatusCard(),
 
                     const SizedBox(height: 16),
 
@@ -92,6 +107,35 @@ class _SecretSettingsPageState extends State<SecretSettingsPage> {
                               icon: Icons.person_outline_rounded,
                               isDark: isDark,
                               targetPage: const PersonalSettingsPage(),
+                            ),
+                            Divider(
+                              height: 1,
+                              indent: 52,
+                              color: isDark
+                                  ? Colors.white.withValues(alpha: 0.08)
+                                  : Colors.black.withValues(alpha: 0.06),
+                            ),
+                            ListTile(
+                              leading: Icon(
+                                Icons.lock_outline_rounded,
+                                size: 22,
+                                color: isDark ? Colors.white70 : Colors.black87,
+                              ),
+                              title: Text(
+                                'Locked Chat PIN',
+                                style: TextStyle(
+                                  fontSize: 15,
+                                  fontWeight: FontWeight.w600,
+                                  color: isDark ? Colors.white : Colors.black,
+                                ),
+                              ),
+                              trailing: const Icon(
+                                Icons.chevron_right_rounded,
+                                size: 20,
+                                color: AppTheme.subtitleGrey,
+                              ),
+                              onTap: () =>
+                                  LockedChatPinFlow.showManagePinFlow(context),
                             ),
                             Divider(
                               height: 1,
@@ -318,7 +362,7 @@ class _SecretSettingsPageState extends State<SecretSettingsPage> {
                 Text(
                   '1. End-to-End Encryption:\nAll chat messages, photos, videos, and documents exchanged in the vault are encrypted client-side using AES-256 before transmission.\n\n'
                   '2. User Data & Storage:\nVault content is stored securely on device. Account credentials are managed via secure token authentication.\n\n'
-                  '3. App Disguise & Security:\nThe calculator interface functions as a disguise. Entering your passcode ("1234=") unlocks the vault. Panic gestures (shake device) instantly lock the vault.\n\n'
+                  '3. App Disguise & Security:\nThe calculator interface functions as a disguise. Entering your secret passcode unlocks the vault. Panic gestures (shake device) instantly lock the vault.\n\n'
                   '4. Permissions Disclosure:\n- Camera: Capturing media inside vault.\n- Microphone: Recording voice notes.\n- Media & Files: Attaching photos/files via system photo picker.',
                   style: TextStyle(
                     fontSize: 12,

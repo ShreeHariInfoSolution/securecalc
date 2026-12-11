@@ -5,12 +5,15 @@ import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 
+import '../storage/secure_storage_service.dart';
 import '../theme/font_size_controller.dart';
 import '../theme/theme_controller.dart';
-import '../../features/calculator/domain/calculator_logic.dart';
+import '../../features/auth/domain/models/device_auth_models.dart';
+import '../../features/auth/domain/services/pin_hash_service.dart';
+import '../../features/auth/domain/services/pin_throttle_service.dart';
 import '../../features/chat/domain/services/push_service.dart';
 
-/// Centralized persistent settings manager using SharedPreferences.
+/// Centralized persistent settings manager using SharedPreferences + SecureStorage.
 class AppPreferences {
   AppPreferences._();
 
@@ -18,8 +21,9 @@ class AppPreferences {
 
   static const String _keyThemeMode = 'PREF_THEME_MODE';
   static const String _keyFontScale = 'PREF_FONT_SCALE';
-  static const String _keyPasscode = 'PREF_SECRET_PASSCODE';
-  static const String _keyDuressPasscode = 'PREF_DURESS_PASSCODE';
+  // Legacy SharedPreferences keys kept solely for one-time migration of old installs
+  static const String legacyPasscodeKey = 'PREF_SECRET_PASSCODE';
+  static const String legacyDuressPasscodeKey = 'PREF_DURESS_PASSCODE';
   static const String _keyPanicShake = 'PREF_PANIC_SHAKE';
   static const String _keyDisguiseTitle = 'PREF_DISGUISE_TITLE';
   static const String _keyScreenshotPrevent = 'PREF_PREVENT_SCREENSHOTS';
@@ -47,6 +51,8 @@ class AppPreferences {
   static const String _keyChatWallpaperPath = 'PREF_CHAT_WALLPAPER_PATH';
   static const String _keyChatWallpaperDim = 'PREF_CHAT_WALLPAPER_DIM';
   static const String _keyNotificationSound = 'PREF_NOTIFICATION_SOUND';
+  static const String _keyPendingFirstTimeConnectGuide =
+      'PREF_PENDING_FIRST_TIME_CONNECT_GUIDE';
 
   static final ValueNotifier<bool> edgePanelEnabledNotifier =
       ValueNotifier<bool>(true);
@@ -67,13 +73,20 @@ class AppPreferences {
   /// Flag indicating if security settings/flags are being modified to prevent lifecycle route pop.
   static bool isChangingSettings = false;
 
+  /// Flag indicating an external full-screen overlay (e.g. AdMob interstitial) is open
+  /// so lifecycle inactive/paused transitions do not lock back to the Calculator disguise.
+  static bool isPresentingExternalOverlay = false;
+
   static const MethodChannel _securityChannel = MethodChannel(
     'com.shis.securecalc/security',
   );
 
-  /// Initializes SharedPreferences and restores saved settings.
+  /// Initializes SharedPreferences, SecureStorage, and restores saved settings.
   static Future<void> init() async {
     _prefs ??= await SharedPreferences.getInstance();
+    await SecureStorageService.instance.init();
+    PinThrottleService.instance.hydrateFromStorage();
+
     final p = _prefs;
     if (p == null) return;
 
@@ -87,32 +100,24 @@ class AppPreferences {
     final savedFontScale = p.getDouble(_keyFontScale) ?? 1.0;
     FontSizeController.instance.value = savedFontScale;
 
-    // 3. Restore Secret Passcode
-    final savedPasscode = p.getString(_keyPasscode);
-    if (savedPasscode != null && savedPasscode.isNotEmpty) {
-      CalculatorLogic.secretPasscode = savedPasscode;
-    }
-
-    // 4. Restore Duress / Decoy Passcode (default "4321")
-    final savedDuress = p.getString(_keyDuressPasscode);
-    if (savedDuress != null && savedDuress.isNotEmpty) {
-      CalculatorLogic.duressPasscode = savedDuress;
-    } else {
-      CalculatorLogic.duressPasscode = '4321';
-    }
-
-    // 5. Restore Edge Panel Settings
+    // 3. Restore Edge Panel Settings
     edgePanelEnabledNotifier.value = p.getBool(_keyEdgePanelEnabled) ?? true;
     edgePanelYNotifier.value = p.getDouble(_keyEdgePanelY) ?? 0.28;
 
-    // 6. Restore/Initialize Device Identity
-    String? existingId = p.getString(_keyDeviceId) ?? p.getString(deviceIdKey);
+    // 4. Restore/Initialize Device Identity in Secure Storage (>= 16 chars)
+    String? existingId = SecureStorageService.instance.deviceKey ??
+        p.getString(_keyDeviceId) ??
+        p.getString(deviceIdKey);
     final hardwareId = await getSystemHardwareDeviceId();
-    if (hardwareId != null && hardwareId.isNotEmpty) {
+    if (hardwareId != null && hardwareId.length >= 16) {
       existingId = hardwareId;
-    } else if (existingId == null || existingId.isEmpty) {
-      existingId = 'device_${const Uuid().v4()}';
+    } else if (existingId == null || existingId.length < 16) {
+      existingId = 'device_${const Uuid().v4().replaceAll('-', '')}';
     }
+    await SecureStorageService.instance.write(
+      SecureStorageService.keyDeviceKey,
+      existingId,
+    );
     await p.setString(_keyDeviceId, existingId);
     await p.setString(deviceIdKey, existingId);
 
@@ -127,6 +132,14 @@ class AppPreferences {
     chatWallpaperNotifier.value =
         p.getString(_keyChatWallpaperType) ?? 'default';
     notificationSoundNotifier.value = getNotificationSound();
+
+    debugPrint(
+      '[PIN_DEBUG][AppPreferences.init] '
+      'deviceKeyLen=${existingId.length}, '
+      'isDeviceReadyLocally=$isDeviceReadyLocally, '
+      'hasConsented=${getHasConsented()}, '
+      'hasLegacyPin=${getLegacyPasscode() != null}',
+    );
   }
 
   // Setters & Helpers
@@ -145,19 +158,143 @@ class AppPreferences {
     await p.setDouble(_keyFontScale, scale);
   }
 
-  static Future<void> setPasscode(String code) async {
-    final p = await _getPrefs();
-    await p.setString(_keyPasscode, code);
+  /// True when salted `pin_hash` and `pin_salt` exist locally in secure storage.
+  static bool get isDeviceReadyLocally =>
+      SecureStorageService.instance.hasLocalPinSetup;
+
+  static bool get hasDuressPin {
+    final d = SecureStorageService.instance.duressPinHash;
+    return d != null && d.isNotEmpty;
   }
 
-  static Future<void> setDuressPasscode(String code) async {
-    final p = await _getPrefs();
-    await p.setString(_keyDuressPasscode, code);
-    CalculatorLogic.duressPasscode = code;
+  /// Verifies [input] against the locally stored `pin_hash` and `pin_salt`
+  /// without touching throttle counters (for settings & locked-chats search).
+  static bool verifyPin(String input) {
+    return PinHashService.verifyPin(
+      input,
+      expectedHash: SecureStorageService.instance.pinHash,
+      salt: SecureStorageService.instance.pinSalt,
+    );
   }
 
-  static String getDuressPasscode() =>
-      _prefs?.getString(_keyDuressPasscode) ?? '4321';
+  /// Verifies [input] against the locally stored `duress_pin_hash` and `pin_salt`.
+  static bool verifyDuressPin(String input) {
+    return PinHashService.verifyPin(
+      input,
+      expectedHash: SecureStorageService.instance.duressPinHash,
+      salt: SecureStorageService.instance.pinSalt,
+    );
+  }
+
+  /// Evaluates calculator keypad input against real & duress hashes with local throttling.
+  static PasscodeMatchResult evaluatePasscode(String input) {
+    final storedHash = SecureStorageService.instance.pinHash;
+    final storedSalt = SecureStorageService.instance.pinSalt;
+    final storedDuress = SecureStorageService.instance.duressPinHash;
+    final hex64 = RegExp(r'^[0-9a-fA-F]{64}$');
+    final hex32 = RegExp(r'^[0-9a-fA-F]{32}$');
+
+    if (!isDeviceReadyLocally || input.length < 4) {
+      debugPrint(
+        '[PIN_DEBUG][evaluatePasscode] inputLen=${input.length}, '
+        'isDeviceReadyLocally=$isDeviceReadyLocally, '
+        'pinHashLen=${storedHash?.length ?? 0}, '
+        'pinSaltLen=${storedSalt?.length ?? 0} -> result=none (not ready or <4)',
+      );
+      return PasscodeMatchResult.none;
+    }
+
+    if (PinThrottleService.instance.isLockedOut) {
+      debugPrint(
+        '[PIN_DEBUG][evaluatePasscode] inputLen=${input.length} -> '
+        'result=throttled (failedAttemptsInRound=${PinThrottleService.instance.failedAttempts}, '
+        'stage=${PinThrottleService.instance.lockoutStage}, '
+        'remainingSec=${PinThrottleService.instance.remainingLockout.inSeconds})',
+      );
+      return PasscodeMatchResult.throttled;
+    }
+
+    final isRealMatch = verifyPin(input);
+    if (isRealMatch) {
+      debugPrint(
+        '[PIN_DEBUG][evaluatePasscode] inputLen=${input.length} -> result=vault',
+      );
+      return PasscodeMatchResult.vault;
+    }
+
+    final isDuressMatch = verifyDuressPin(input);
+    if (isDuressMatch) {
+      debugPrint(
+        '[PIN_DEBUG][evaluatePasscode] inputLen=${input.length} -> result=duress',
+      );
+      return PasscodeMatchResult.duress;
+    }
+
+    final cleanHash = storedHash?.trim() ?? '';
+    final cleanSalt = storedSalt?.trim() ?? '';
+    debugPrint(
+      '[PIN_DEBUG][evaluatePasscode] inputLen=${input.length} -> result=none (MISMATCH) | '
+      'pinHashLen=${storedHash?.length ?? 0} (is64Hex=${hex64.hasMatch(cleanHash)}, hasWs=${storedHash != cleanHash}), '
+      'pinSaltLen=${storedSalt?.length ?? 0} (is32Hex=${hex32.hasMatch(cleanSalt)}, hasWs=${storedSalt != cleanSalt}), '
+      'hasDuressHash=${storedDuress != null && storedDuress.isNotEmpty}, '
+      'failedAttemptsInRound=${PinThrottleService.instance.failedAttempts}, '
+      'stage=${PinThrottleService.instance.lockoutStage}',
+    );
+    return PasscodeMatchResult.none;
+  }
+
+  static Future<void> savePinCredentials({
+    required String pinHash,
+    required String pinSalt,
+    String? duressPinHash,
+  }) async {
+    final cleanPinHash = pinHash.trim();
+    final cleanPinSalt = pinSalt.trim();
+    final cleanDuressHash = duressPinHash?.trim();
+
+    await SecureStorageService.instance.write(
+      SecureStorageService.keyPinHash,
+      cleanPinHash,
+    );
+    await SecureStorageService.instance.write(
+      SecureStorageService.keyPinSalt,
+      cleanPinSalt,
+    );
+    if (cleanDuressHash != null && cleanDuressHash.isNotEmpty) {
+      await SecureStorageService.instance.write(
+        SecureStorageService.keyDuressPinHash,
+        cleanDuressHash,
+      );
+    } else {
+      await SecureStorageService.instance.remove(
+        SecureStorageService.keyDuressPinHash,
+      );
+    }
+    debugPrint(
+      '[PIN_DEBUG][savePinCredentials] saved: '
+      'pinHashLen=${cleanPinHash.length}, pinSaltLen=${cleanPinSalt.length}, '
+      'hasDuress=${cleanDuressHash != null && cleanDuressHash.isNotEmpty}, '
+      'isDeviceReadyLocally=$isDeviceReadyLocally',
+    );
+  }
+
+  static Future<void> saveDuressPinHash(String duressPinHash) async {
+    await SecureStorageService.instance.write(
+      SecureStorageService.keyDuressPinHash,
+      duressPinHash,
+    );
+  }
+
+  static String? getLegacyPasscode() => _prefs?.getString(legacyPasscodeKey);
+
+  static String? getLegacyDuressPasscode() =>
+      _prefs?.getString(legacyDuressPasscodeKey);
+
+  static Future<void> clearLegacyPasscodes() async {
+    final p = await _getPrefs();
+    await p.remove(legacyPasscodeKey);
+    await p.remove(legacyDuressPasscodeKey);
+  }
 
   static Future<void> setPanicShake(bool enabled) async {
     final p = await _getPrefs();
@@ -260,6 +397,17 @@ class AppPreferences {
     profileImagePathNotifier.value = null;
   }
 
+  /// Wipes all account, consent, and PIN data while preserving `device_key`.
+  static Future<void> wipeAllExceptDeviceKey() async {
+    await clearAccountProfile();
+    final p = await _getPrefs();
+    await p.remove(_keyHasConsented);
+    await p.remove(_keyPendingFirstTimeConnectGuide);
+    await p.remove(legacyPasscodeKey);
+    await p.remove(legacyDuressPasscodeKey);
+    await SecureStorageService.instance.clearAuthAndPinKeepingDeviceKey();
+  }
+
   static String getDisplayName() {
     final saved = _prefs?.getString(_keyDisplayName);
     if (saved != null && saved.trim().isNotEmpty) {
@@ -291,6 +439,14 @@ class AppPreferences {
   static Future<void> setHasConsented(bool value) async {
     final p = await _getPrefs();
     await p.setBool(_keyHasConsented, value);
+  }
+
+  static bool getPendingFirstTimeConnectGuide() =>
+      _prefs?.getBool(_keyPendingFirstTimeConnectGuide) ?? false;
+
+  static Future<void> setPendingFirstTimeConnectGuide(bool value) async {
+    final p = await _getPrefs();
+    await p.setBool(_keyPendingFirstTimeConnectGuide, value);
   }
 
   static bool getAutoDownloadImages() =>

@@ -22,7 +22,9 @@ class TopAppBarCallBanner extends StatefulWidget {
 }
 
 class _TopAppBarCallBannerState extends State<TopAppBarCallBanner> {
-  String _getStatusText(CallState state, Duration duration) {
+  String _getStatusText(CallService callService, CallState state, Duration duration) {
+    if (callService.isOnHold) return 'On Hold';
+    if (callService.isRemoteOnHold) return 'Peer On Hold';
     switch (state) {
       case CallState.outgoingRinging:
         return 'Ringing';
@@ -49,9 +51,11 @@ class _TopAppBarCallBannerState extends State<TopAppBarCallBanner> {
     final callService = widget.callService;
     final state = callService.state;
     final isIncoming = state == CallState.incomingRinging;
-    final statusText = _getStatusText(state, callService.duration);
+    final isOnHold = callService.isOnHold;
+    final statusText = _getStatusText(callService, state, callService.duration);
     final peerName = callService.peerName.isNotEmpty ? callService.peerName : 'Contact';
     final displayText = statusText.isNotEmpty ? '$peerName - $statusText' : peerName;
+    final accentColor = isOnHold ? const Color(0xFFFF9F0A) : const Color(0xFF34C759);
 
     return Material(
       color: Colors.transparent,
@@ -68,7 +72,7 @@ class _TopAppBarCallBannerState extends State<TopAppBarCallBanner> {
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           crossAxisAlignment: CrossAxisAlignment.center,
           children: [
-            // Left Action: Red Decline if incoming, or Mute Mic if outgoing/active
+            // Left Action: Red Decline if incoming, Unhold if held, or Mute Mic if active
             if (isIncoming)
               GestureDetector(
                 onTap: () async {
@@ -85,6 +89,26 @@ class _TopAppBarCallBannerState extends State<TopAppBarCallBanner> {
                   child: const Center(
                     child: Icon(
                       CupertinoIcons.phone_down_fill,
+                      color: Colors.white,
+                      size: 17,
+                    ),
+                  ),
+                ),
+              )
+            else if (isOnHold)
+              GestureDetector(
+                onTap: () => unawaited(callService.unholdCall()),
+                behavior: HitTestBehavior.opaque,
+                child: Container(
+                  width: 36,
+                  height: 36,
+                  decoration: const BoxDecoration(
+                    color: Color(0xFF34C759),
+                    shape: BoxShape.circle,
+                  ),
+                  child: const Center(
+                    child: Icon(
+                      CupertinoIcons.play_fill,
                       color: Colors.white,
                       size: 17,
                     ),
@@ -134,9 +158,9 @@ class _TopAppBarCallBannerState extends State<TopAppBarCallBanner> {
                   child: Row(
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
-                      const Icon(
-                        CupertinoIcons.phone_fill,
-                        color: Color(0xFF34C759),
+                      Icon(
+                        isOnHold ? CupertinoIcons.pause_fill : CupertinoIcons.phone_fill,
+                        color: accentColor,
                         size: 15,
                       ),
                       const SizedBox(width: 6),
@@ -145,8 +169,8 @@ class _TopAppBarCallBannerState extends State<TopAppBarCallBanner> {
                           displayText,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            color: Color(0xFF34C759),
+                          style: TextStyle(
+                            color: accentColor,
                             fontSize: 14.5,
                             fontWeight: FontWeight.w700,
                             letterSpacing: -0.2,

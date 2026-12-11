@@ -1,56 +1,56 @@
+import 'dart:async';
 import 'dart:io';
 
-import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:http/http.dart' as http;
-import 'package:open_filex/open_filex.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:securecalc/src/core/config/app_preferences.dart';
+import 'package:securecalc/src/core/network/network_exceptions.dart';
 import 'package:securecalc/src/core/theme/app_theme.dart';
 import 'package:securecalc/src/core/utils/app_toast.dart';
 import 'package:securecalc/src/core/widgets/ios_avatar.dart';
+
 import '../../domain/entities/chat_conversation.dart';
 import '../../domain/entities/chat_message.dart';
 import '../../domain/models/server_models.dart';
-import '../../domain/services/attachment_cache_service.dart';
+import '../../domain/services/chat_media_downloader.dart';
 import '../../domain/services/local_chat_storage.dart';
 import '../../domain/services/server_api_service.dart';
 import '../../domain/services/server_chat_manager.dart';
-import '../widgets/photo_gallery_viewer.dart';
+import '../../domain/services/socket_chat_service.dart';
+import '../utils/group_avatar_picker.dart';
 import '../widgets/app_video_player.dart';
-import 'chat_wallpaper_page.dart';
+import '../widgets/locked_chat_pin_sheets.dart';
+import '../widgets/photo_gallery_viewer.dart';
 import 'chat_media_gallery_page.dart';
+import 'chat_wallpaper_page.dart';
+import 'join_requests_page.dart';
 import 'share/share_qr_page.dart';
 import 'starred_messages_page.dart';
 
-class ChatMediaItem {
+class _LocalPreviewMedia {
   final String id;
   final String fileName;
   final String rawUrl;
   final String fileType;
-  final int fileSize;
   final DateTime createdAt;
-  final bool isMe; // true = Sent by me, false = Received
-  final String senderName;
+  final bool isMe;
   final String folder; // 'image', 'video', 'audio', 'doc'
 
-  ChatMediaItem({
+  const _LocalPreviewMedia({
     required this.id,
     required this.fileName,
     required this.rawUrl,
     required this.fileType,
-    required this.fileSize,
     required this.createdAt,
     required this.isMe,
-    required this.senderName,
     required this.folder,
   });
 
   String get fullUrl {
-    if (rawUrl.startsWith('http://') || rawUrl.startsWith('https://'))
+    if (rawUrl.startsWith('http://') || rawUrl.startsWith('https://')) {
       return rawUrl;
+    }
     if (File(rawUrl).existsSync()) return rawUrl;
     return resolveAvatarUrl(rawUrl) ?? rawUrl;
   }
@@ -69,21 +69,24 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
   ServerChatModel? _details;
   bool _loading = true;
   bool _clearingChat = false;
-  bool _updatingMembers = false;
+  bool _leavingGroup = false;
+  bool _deletingGroup = false;
+  bool _resettingInvite = false;
   String? _error;
 
-  // Media state
-  List<ChatMediaItem> _mediaItems = [];
-  bool _loadingMedia = true;
-  String _selectedFolder = 'image'; // 'image', 'video', 'audio', 'doc'
-  String _directionFilter = 'all'; // 'all', 'sent', 'received'
-  String _searchQuery = '';
-  bool _isMediaExpanded = false;
+  // Paginated / searchable members state
+  final TextEditingController _memberSearchController = TextEditingController();
+  Timer? _memberSearchDebounce;
+  List<UserModel> _paginatedMembers = [];
+  bool _loadingMembers = false;
+  bool _loadingMoreMembers = false;
+  bool _hasMoreMembers = false;
+  int _membersPage = 1;
+  bool _usingPaginatedMembers = false;
 
-  // Audio player state
-  AudioPlayer? _audioPlayer;
-  String? _currentlyPlayingAudioUrl;
-  bool _isPlayingAudio = false;
+  // Media preview strip state
+  List<_LocalPreviewMedia> _mediaItems = [];
+  bool _loadingMedia = true;
 
   late int _disappearType;
   late bool _isBlocked;
@@ -91,44 +94,923 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
   late bool _isLocked;
   bool _lockingChat = false;
 
+  final List<StreamSubscription> _subs = [];
+
+  int? get _chatId => int.tryParse(widget.conversation.id);
+  bool get _isGroup => _details?.isGroup ?? widget.conversation.isGroup;
+
+  bool get _isMyCreator =>
+      _details?.isCreator ?? widget.conversation.isCreator;
+
+  bool get _isMyAdmin {
+    if (_isMyCreator) return true;
+    final role = (_details?.myRole ?? widget.conversation.myRole)?.toLowerCase();
+    if (role == 'admin') return true;
+    final myId = ServerApiService.instance.currentUserId;
+    if (myId != null && _details != null) {
+      for (final m in _details!.members) {
+        if (m.id == myId) return m.isAdmin;
+      }
+    }
+    return widget.conversation.isGroupAdmin;
+  }
+
+  String get _effectiveJoinMode =>
+      _details?.joinMode ?? widget.conversation.joinMode;
+
+  bool get _canSeeInvite {
+    if (!_isGroup) return false;
+    final hasInvite = (_details?.inviteCode ?? '').isNotEmpty ||
+        (_details?.inviteUrl ?? '').isNotEmpty;
+    if (!hasInvite && !_isMyAdmin) return false;
+    if (_isMyAdmin) return true;
+    return _effectiveJoinMode == 'anyone' &&
+        (_details?.inviteCode ?? '').isNotEmpty;
+  }
+
   @override
   void initState() {
     super.initState();
     _disappearType = widget.conversation.disappearType;
     _isBlocked = widget.conversation.isBlocked;
     _isLocked = widget.conversation.isLocked;
+    _memberSearchController.addListener(_onMemberSearchChanged);
+    _subscribeLiveEvents();
     Future.microtask(() async {
       await _loadDetails();
       await _loadMedia();
     });
   }
 
-  Future<void> _toggleLockChat() async {
-    final chatIdInt = int.tryParse(widget.conversation.id);
-    if (chatIdInt == null || chatIdInt <= 0) return;
-    setState(() => _lockingChat = true);
-    final success = _isLocked
-        ? await ServerChatManager.instance.unlockChat(chatIdInt)
-        : await ServerChatManager.instance.lockChat(chatIdInt);
-    if (mounted) {
+  @override
+  void dispose() {
+    for (final s in _subs) {
+      s.cancel();
+    }
+    _memberSearchDebounce?.cancel();
+    _memberSearchController.removeListener(_onMemberSearchChanged);
+    _memberSearchController.dispose();
+    super.dispose();
+  }
+
+  int? _extractEventChatId(Map<String, dynamic> event) {
+    final raw =
+        event['chat_head_id'] ??
+        event['chatHeadId'] ??
+        event['chat_id'] ??
+        event['chatId'] ??
+        event['id'];
+    return int.tryParse(raw?.toString() ?? '');
+  }
+
+  void _subscribeLiveEvents() {
+    _subs.add(
+      ServerChatManager.instance.onGroupUpdated.listen((event) {
+        if (_extractEventChatId(event) != _chatId || !mounted) return;
+        unawaited(_loadDetails(silent: true));
+      }),
+    );
+    _subs.add(
+      ServerChatManager.instance.onGroupMembersUpdated.listen((event) {
+        if (_extractEventChatId(event) != _chatId || !mounted) return;
+        unawaited(_loadDetails(silent: true));
+      }),
+    );
+    _subs.add(
+      ServerChatManager.instance.onGroupRoleUpdated.listen((event) {
+        if (_extractEventChatId(event) != _chatId || !mounted) return;
+        unawaited(_loadDetails(silent: true));
+      }),
+    );
+    _subs.add(
+      ServerChatManager.instance.onGroupJoinRequest.listen((event) {
+        if (_extractEventChatId(event) != _chatId || !mounted) return;
+        unawaited(_loadDetails(silent: true));
+      }),
+    );
+    _subs.add(
+      ServerChatManager.instance.onGroupJoinRequestReviewed.listen((event) {
+        if (_extractEventChatId(event) != _chatId || !mounted) return;
+        unawaited(_loadDetails(silent: true));
+      }),
+    );
+    _subs.add(
+      ServerChatManager.instance.onGroupRemoved.listen((event) async {
+        if (_extractEventChatId(event) != _chatId || !mounted) return;
+        await LocalChatStorage.instance.deleteConversation(
+          widget.conversation.id,
+        );
+        if (!mounted) return;
+        AppToast.show('You are no longer in this group');
+        Navigator.of(context).pop('left_group');
+      }),
+    );
+    _subs.add(
+      SocketChatService.instance.onReconnected.listen((_) {
+        if (mounted) {
+          unawaited(_loadDetails(silent: true));
+        }
+      }),
+    );
+  }
+
+  void _onMemberSearchChanged() {
+    _memberSearchDebounce?.cancel();
+    _memberSearchDebounce = Timer(const Duration(milliseconds: 280), () {
+      if (!mounted) return;
+      final q = _memberSearchController.text.trim();
+      final total = _details?.totalMembers ?? _details?.members.length ?? 0;
+      if (q.isNotEmpty || total > (_details?.members.length ?? 0)) {
+        unawaited(_loadPaginatedMembers(reset: true));
+      } else {
+        setState(() {
+          _usingPaginatedMembers = false;
+          _paginatedMembers = [];
+        });
+      }
+    });
+  }
+
+  Future<void> _loadDetails({bool silent = false}) async {
+    if (!silent) {
       setState(() {
-        _lockingChat = false;
-        if (success) _isLocked = !_isLocked;
+        _loading = true;
+        _error = null;
       });
-      AppToast.show(
-        success
-            ? (_isLocked ? 'Chat locked' : 'Chat unlocked')
-            : 'Failed to update chat lock.',
-        isError: !success,
+    }
+    final chatId = _chatId;
+    final details = chatId == null
+        ? null
+        : await ServerApiService.instance.getChatDetails(chatId);
+    if (!mounted) return;
+    setState(() {
+      if (details != null) {
+        _details = details;
+        _disappearType = details.disappearType;
+        _isLocked = details.isLocked;
+      }
+      _loading = false;
+      if (details == null && _details == null) {
+        _error = 'Chat information could not be loaded.';
+      }
+    });
+    if (details != null) {
+      unawaited(
+        LocalChatStorage.instance.updateConversation(
+          widget.conversation.id,
+          (cur) => cur.copyWith(
+            name: details.isGroup
+                ? (details.groupName ?? cur.name)
+                : cur.name,
+            avatarUrl: details.isGroup
+                ? (details.groupAvatar ?? '')
+                : cur.avatarUrl,
+            description: details.description,
+            joinMode: details.joinMode,
+            myRole: details.myRole,
+            isCreator: details.isCreator,
+            pendingRequestsCount: details.pendingRequestsCount,
+            disappearType: details.disappearType,
+          ),
+        ),
       );
+      final total = details.totalMembers ?? details.members.length;
+      if (total > details.members.length ||
+          _memberSearchController.text.trim().isNotEmpty) {
+        unawaited(_loadPaginatedMembers(reset: true));
+      }
     }
   }
 
-  @override
-  void dispose() {
-    _audioPlayer?.stop();
-    _audioPlayer?.dispose();
-    super.dispose();
+  Future<void> _loadPaginatedMembers({required bool reset}) async {
+    final chatId = _chatId;
+    if (chatId == null) return;
+    if (reset) {
+      setState(() {
+        _loadingMembers = true;
+        _membersPage = 1;
+        _usingPaginatedMembers = true;
+      });
+    } else {
+      setState(() => _loadingMoreMembers = true);
+    }
+
+    final nextPage = reset ? 1 : (_membersPage + 1);
+    try {
+      final res = await ServerApiService.instance.getGroupMembers(
+        chatId,
+        page: nextPage,
+        limit: 50,
+        search: _memberSearchController.text.trim(),
+      );
+      if (!mounted) return;
+      setState(() {
+        if (reset) {
+          _paginatedMembers = res.members;
+        } else {
+          final seen = _paginatedMembers.map((m) => m.id).toSet();
+          _paginatedMembers = [
+            ..._paginatedMembers,
+            ...res.members.where((m) => !seen.contains(m.id)),
+          ];
+        }
+        _membersPage = res.pagination.page;
+        _hasMoreMembers = res.pagination.hasMore;
+        _loadingMembers = false;
+        _loadingMoreMembers = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loadingMembers = false;
+        _loadingMoreMembers = false;
+      });
+    }
+  }
+
+  List<UserModel> _sortedMembers(List<UserModel> raw) {
+    final copy = List<UserModel>.from(raw);
+    copy.sort((a, b) {
+      if (a.isCreator != b.isCreator) return a.isCreator ? -1 : 1;
+      if (a.isAdmin != b.isAdmin) return a.isAdmin ? -1 : 1;
+      return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+    });
+    return copy;
+  }
+
+  Future<void> _loadMedia() async {
+    if (!mounted) return;
+    setState(() => _loadingMedia = true);
+
+    final List<_LocalPreviewMedia> items = [];
+    final currentUserId = ServerApiService.instance.currentUserId;
+    final chatIdStr = widget.conversation.id;
+    final chatId = _chatId;
+
+    try {
+      final details =
+          _details ??
+          (chatId == null
+              ? null
+              : await ServerApiService.instance.getChatDetails(chatId));
+
+      if (details != null && details.media.isNotEmpty) {
+        for (final m in details.media) {
+          final isMe = m.senderId == currentUserId;
+          final targetUrl = m.url.isNotEmpty ? m.url : m.filePath;
+          final filename = m.fileName.isNotEmpty
+              ? m.fileName
+              : _basename(targetUrl);
+
+          final inferred =
+              inferAttachmentType(
+                fileType: m.fileType,
+                fileName: filename,
+                filePath: targetUrl,
+              ) ??
+              m.fileType;
+          final typeLower = inferred.toLowerCase();
+
+          String folder = 'doc';
+          if (typeLower.startsWith('image') || _isImageExt(filename)) {
+            folder = 'image';
+          } else if (typeLower.startsWith('video') || _isVideoExt(filename)) {
+            folder = 'video';
+          } else if (typeLower.startsWith('audio') || _isAudioExt(filename)) {
+            folder = 'audio';
+          }
+
+          items.add(
+            _LocalPreviewMedia(
+              id: m.id.toString(),
+              fileName: filename,
+              rawUrl: targetUrl,
+              fileType: m.fileType,
+              createdAt:
+                  DateTime.tryParse(m.createdAt)?.toLocal() ?? DateTime.now(),
+              isMe: isMe,
+              folder: folder,
+            ),
+          );
+        }
+      }
+
+      final localMsgs = await LocalChatStorage.instance.loadMessages(chatIdStr);
+      for (final m in localMsgs) {
+        final url = m.mediaUrl;
+        if (url != null && url.isNotEmpty) {
+          final isMe =
+              m.senderId == 'user' || m.senderId == currentUserId?.toString();
+          final typeLower = m.type.toLowerCase();
+          final filename = m.fileName?.isNotEmpty == true
+              ? m.fileName!
+              : _basename(url);
+
+          String folder = 'doc';
+          if (typeLower.startsWith('image') || _isImageExt(filename)) {
+            folder = 'image';
+          } else if (typeLower.startsWith('video') || _isVideoExt(filename)) {
+            folder = 'video';
+          } else if (typeLower.startsWith('audio') || _isAudioExt(filename)) {
+            folder = 'audio';
+          }
+
+          if (!items.any((x) => x.rawUrl == url || x.id == m.id)) {
+            items.add(
+              _LocalPreviewMedia(
+                id: m.id,
+                fileName: filename,
+                rawUrl: url,
+                fileType: m.type,
+                createdAt: m.timestamp,
+                isMe: isMe,
+                folder: folder,
+              ),
+            );
+          }
+        }
+      }
+
+      items.sort((a, b) => b.createdAt.compareTo(a.createdAt));
+    } catch (e) {
+      debugPrint('[CHAT INFO] Load media error: $e');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _mediaItems = items;
+          _loadingMedia = false;
+        });
+      }
+    }
+  }
+
+  bool _isImageExt(String path) {
+    final ext = path
+        .split('?')
+        .first
+        .split('#')
+        .first
+        .split('.')
+        .last
+        .toLowerCase();
+    return ['jpg', 'jpeg', 'png', 'gif', 'webp', 'heic', 'bmp'].contains(ext);
+  }
+
+  bool _isVideoExt(String path) {
+    final ext = path
+        .split('?')
+        .first
+        .split('#')
+        .first
+        .split('.')
+        .last
+        .toLowerCase();
+    return ['mp4', 'mov', 'webm', 'mkv', 'avi', '3gp'].contains(ext);
+  }
+
+  bool _isAudioExt(String path) {
+    final ext = path
+        .split('?')
+        .first
+        .split('#')
+        .first
+        .split('.')
+        .last
+        .toLowerCase();
+    return ['mp3', 'm4a', 'aac', 'wav', 'ogg', 'opus', 'flac'].contains(ext);
+  }
+
+  String _basename(String path) {
+    final clean = path.split('?').first.split('#').first;
+    return clean.split('/').last;
+  }
+
+  Future<void> _openMediaGalleryPage({int initialTab = 0}) async {
+    final chatId = _chatId;
+    if (chatId == null) return;
+    final displayName = _details?.isGroup == true
+        ? (_details?.groupName ?? widget.conversation.name)
+        : widget.conversation.name;
+    final selectedMessageId = await Navigator.of(context).push<String>(
+      MaterialPageRoute(
+        builder: (_) => ChatMediaGalleryPage(
+          chatId: chatId,
+          title: displayName,
+          initialTab: initialTab,
+          initialCounts: _details?.mediaCounts,
+        ),
+      ),
+    );
+    if (selectedMessageId != null && mounted) {
+      Navigator.of(context).pop(selectedMessageId);
+    }
+  }
+
+  Future<void> _openPreviewItem(_LocalPreviewMedia selectedItem) async {
+    if (selectedItem.folder == 'video') {
+      try {
+        final localPath = await ChatMediaDownloader.instance.fetch(
+          mediaUrl: selectedItem.rawUrl,
+          chatId: widget.conversation.id,
+          fileName: selectedItem.fileName,
+          kind: MediaKind.video,
+        );
+        if (!mounted) return;
+        AppVideoPlayerModal.open(
+          context,
+          mediaUrl: localPath,
+          title: selectedItem.fileName,
+        );
+      } catch (e) {
+        AppToast.show(AppToast.userFriendlyMessage(e), isError: true);
+      }
+      return;
+    }
+
+    if (selectedItem.folder == 'image') {
+      final imageItems = _mediaItems.where((x) => x.folder == 'image').toList();
+      final initialIdx = imageItems
+          .indexWhere((x) => x.id == selectedItem.id)
+          .clamp(0, imageItems.length - 1);
+      final photos = imageItems.map((item) {
+        return ChatMessage(
+          id: item.id,
+          senderId: item.isMe
+              ? (ServerApiService.instance.currentUserId?.toString() ?? 'me')
+              : 'peer',
+          content: item.fileName,
+          timestamp: item.createdAt,
+          type: 'image',
+          mediaUrl: item.fullUrl,
+          fileName: item.fileName,
+        );
+      }).toList();
+      if (photos.isNotEmpty) {
+        PhotoGalleryViewer.open(
+          context,
+          photos: photos,
+          initialIndex: initialIdx,
+        );
+      }
+      return;
+    }
+
+    unawaited(_openMediaGalleryPage(initialTab: 1));
+  }
+
+  Future<void> _showEditGroupSheet() async {
+    final details = _details;
+    final chatId = _chatId;
+    if (details == null || chatId == null || !_isMyAdmin) return;
+
+    final updated = await showModalBottomSheet<ServerChatModel>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      backgroundColor: Colors.transparent,
+      barrierColor: AppTheme.overlayScrim(
+        Theme.of(context).brightness == Brightness.dark,
+      ),
+      constraints: const BoxConstraints(maxWidth: 560),
+      builder: (_) => _EditGroupSheet(chatId: chatId, details: details),
+    );
+
+    if (updated != null && mounted) {
+      setState(() => _details = updated);
+      await LocalChatStorage.instance.updateConversation(
+        widget.conversation.id,
+        (cur) => cur.copyWith(
+          name: updated.groupName ?? cur.name,
+          avatarUrl: updated.groupAvatar ?? '',
+          description: updated.description,
+          joinMode: updated.joinMode,
+        ),
+      );
+      unawaited(ServerChatManager.instance.syncChats());
+    }
+  }
+
+  Future<Map<String, String?>?> _performResetInvite() async {
+    final chatId = _chatId;
+    if (chatId == null) return null;
+    final res = await ServerApiService.instance.resetGroupInvite(chatId);
+    unawaited(_loadDetails(silent: true));
+    return res;
+  }
+
+  Future<void> _resetQrWithConfirm() async {
+    if (_resettingInvite || !_isMyAdmin) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogCtx) => AlertDialog(
+        title: const Text('Reset QR Link?'),
+        content: const Text('Old QR codes and links stop working.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogCtx, false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogCtx, true),
+            style: TextButton.styleFrom(foregroundColor: Colors.redAccent),
+            child: const Text('Reset'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    setState(() => _resettingInvite = true);
+    try {
+      await _performResetInvite();
+      if (!mounted) return;
+      AppToast.show('Invite link reset');
+    } on ApiException catch (e) {
+      AppToast.show(e.message, isError: true);
+    } catch (e) {
+      AppToast.show(AppToast.userFriendlyMessage(e), isError: true);
+    } finally {
+      if (mounted) setState(() => _resettingInvite = false);
+    }
+  }
+
+  Future<void> _openShareQr(String displayName, String? avatar) async {
+    final details = _details;
+    if (details == null) return;
+    final inviteUrl =
+        details.inviteUrl ??
+        (details.inviteCode != null
+            ? 'securecalc://join?code=${details.inviteCode}&v=1'
+            : null);
+    if (inviteUrl == null || inviteUrl.isEmpty) {
+      AppToast.show('Invite link is not available for this group.', isError: true);
+      return;
+    }
+
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => ShareQrPage(
+          title: displayName,
+          subtitle: _effectiveJoinMode == 'approval'
+              ? 'Share this QR code or invite link. New members require admin approval.'
+              : 'Share this QR code or link to let people join "$displayName".',
+          shareLink: inviteUrl,
+          shareWebUrl: details.inviteWebUrl,
+          displayName: displayName,
+          avatarPath: avatar,
+          onResetInvite: _isMyAdmin ? _performResetInvite : null,
+        ),
+      ),
+    );
+  }
+
+  Future<void> _copyInviteLink() async {
+    final details = _details;
+    if (details == null) return;
+    final link =
+        (details.inviteWebUrl != null && details.inviteWebUrl!.isNotEmpty)
+        ? details.inviteWebUrl!
+        : (details.inviteUrl ?? '');
+    if (link.isEmpty) return;
+    HapticFeedback.selectionClick();
+    await Clipboard.setData(ClipboardData(text: link));
+    AppToast.show('Invite link copied');
+  }
+
+  Future<void> _openJoinRequests(String displayName) async {
+    final chatId = _chatId;
+    if (chatId == null || !_isMyAdmin) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => JoinRequestsPage(
+          chatId: chatId,
+          groupName: displayName,
+        ),
+      ),
+    );
+    if (mounted) {
+      unawaited(_loadDetails(silent: true));
+    }
+  }
+
+  Future<void> _addMembers() async {
+    final chatId = _chatId;
+    if (chatId == null || _details == null || !_isMyAdmin) return;
+
+    final existingIds = _details!.members.map((m) => m.id).toSet();
+    final selectedIds = await showModalBottomSheet<List<int>>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      backgroundColor: Colors.transparent,
+      barrierColor: AppTheme.overlayScrim(
+        Theme.of(context).brightness == Brightness.dark,
+      ),
+      constraints: const BoxConstraints(maxWidth: 560),
+      builder: (_) => _AddMembersSheet(existingMemberIds: existingIds),
+    );
+    if (selectedIds == null || selectedIds.isEmpty || !mounted) return;
+
+    try {
+      final added = await ServerApiService.instance.addGroupMembersDetailed(
+        chatId: chatId,
+        userIds: selectedIds,
+      );
+      if (!mounted) return;
+      if (added.isEmpty) {
+        AppToast.show('Selected users are already members');
+      } else {
+        AppToast.show(
+          added.length == 1
+              ? '1 member added'
+              : '${added.length} members added',
+        );
+      }
+      await ServerChatManager.instance.syncChats();
+      await _loadDetails(silent: true);
+    } on ApiException catch (e) {
+      AppToast.show(e.message, isError: true);
+    } catch (e) {
+      AppToast.show(AppToast.userFriendlyMessage(e), isError: true);
+    }
+  }
+
+  bool _canToggleRole(UserModel member) {
+    return _isMyAdmin && !member.isCreator;
+  }
+
+  bool _canRemoveMember(UserModel member) {
+    final currentUserId = ServerApiService.instance.currentUserId;
+    if (member.id == currentUserId) return false;
+    if (member.isCreator) return false;
+    if (_isMyCreator) return true;
+    return _isMyAdmin && !member.isAdmin;
+  }
+
+  void _showMemberActions(UserModel member) {
+    final canRole = _canToggleRole(member);
+    final canRemove = _canRemoveMember(member);
+    if (!canRole && !canRemove) return;
+
+    HapticFeedback.selectionClick();
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final nextRole = member.isAdmin ? 'member' : 'admin';
+    final roleLabel = member.isAdmin ? 'Remove Admin' : 'Make Admin';
+
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: isDark ? AppTheme.darkSurface : Colors.white,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+      ),
+      builder: (sheetCtx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 36,
+                height: 4,
+                margin: const EdgeInsets.only(bottom: 10),
+                decoration: BoxDecoration(
+                  color: AppTheme.subtitleGrey.withValues(alpha: 0.35),
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+              ListTile(
+                leading: IosAvatar(
+                  name: member.name,
+                  imagePath: member.avatar,
+                  size: 40,
+                ),
+                title: Text(
+                  member.name,
+                  style: const TextStyle(fontWeight: FontWeight.w700),
+                ),
+                subtitle: Text(
+                  member.isCreator
+                      ? 'Creator'
+                      : (member.isAdmin ? 'Admin' : 'Member'),
+                ),
+              ),
+              const Divider(height: 1),
+              if (canRole)
+                ListTile(
+                  leading: Icon(
+                    member.isAdmin
+                        ? CupertinoIcons.shield_slash
+                        : CupertinoIcons.shield_lefthalf_fill,
+                    color: AppTheme.primaryColor,
+                  ),
+                  title: Text(roleLabel),
+                  onTap: () {
+                    Navigator.pop(sheetCtx);
+                    unawaited(_updateMemberRole(member, nextRole));
+                  },
+                ),
+              if (canRemove)
+                ListTile(
+                  leading: const Icon(
+                    CupertinoIcons.person_badge_minus,
+                    color: Colors.redAccent,
+                  ),
+                  title: const Text(
+                    'Remove from group',
+                    style: TextStyle(color: Colors.redAccent),
+                  ),
+                  onTap: () {
+                    Navigator.pop(sheetCtx);
+                    unawaited(_removeMember(member));
+                  },
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _updateMemberRole(UserModel member, String newRole) async {
+    final chatId = _chatId;
+    if (chatId == null) return;
+    try {
+      await ServerApiService.instance.updateGroupMemberRole(
+        chatId: chatId,
+        userId: member.id,
+        role: newRole,
+      );
+      if (!mounted) return;
+      AppToast.show(
+        newRole == 'admin'
+            ? '${member.name} is now an admin'
+            : '${member.name} is no longer an admin',
+      );
+      await _loadDetails(silent: true);
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      final isLastAdmin =
+          e.statusCode == 400 &&
+          e.message.toLowerCase().contains('at least one admin');
+      AppToast.show(
+        isLastAdmin
+            ? '${e.message} Promote another member first.'
+            : e.message,
+        isError: true,
+      );
+    } catch (e) {
+      AppToast.show(AppToast.userFriendlyMessage(e), isError: true);
+    }
+  }
+
+  Future<void> _removeMember(UserModel member) async {
+    final chatId = _chatId;
+    if (chatId == null) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Remove member?'),
+        content: Text('Remove ${member.name} from this group?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            style: TextButton.styleFrom(foregroundColor: Colors.red),
+            child: const Text('Remove'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      await ServerApiService.instance.removeGroupMemberDetailed(
+        chatId: chatId,
+        userId: member.id,
+      );
+      if (!mounted) return;
+      AppToast.show('${member.name} removed');
+      await ServerChatManager.instance.syncChats();
+      await _loadDetails(silent: true);
+    } on ApiException catch (e) {
+      AppToast.show(e.message, isError: true);
+      if (e.statusCode == 403) unawaited(_loadDetails(silent: true));
+    } catch (e) {
+      AppToast.show(AppToast.userFriendlyMessage(e), isError: true);
+    }
+  }
+
+  Future<void> _leaveGroup() async {
+    final chatId = _chatId;
+    if (chatId == null || _leavingGroup) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogCtx) => AlertDialog(
+        title: const Text('Leave group?'),
+        content: const Text(
+          'You will stop receiving messages from this group.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogCtx, false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogCtx, true),
+            style: TextButton.styleFrom(foregroundColor: Colors.redAccent),
+            child: const Text('Leave'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    setState(() => _leavingGroup = true);
+    try {
+      await ServerApiService.instance.leaveGroup(chatId);
+      await LocalChatStorage.instance.deleteConversation(
+        widget.conversation.id,
+      );
+      if (!mounted) return;
+      AppToast.show('Left group');
+      Navigator.of(context).pop('left_group');
+    } on ApiException catch (e) {
+      AppToast.show(e.message, isError: true);
+    } catch (e) {
+      AppToast.show(AppToast.userFriendlyMessage(e), isError: true);
+    } finally {
+      if (mounted) setState(() => _leavingGroup = false);
+    }
+  }
+
+  Future<void> _deleteGroup() async {
+    final chatId = _chatId;
+    if (chatId == null || _deletingGroup || !_isMyAdmin) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogCtx) => AlertDialog(
+        title: const Text('Delete group?'),
+        content: const Text(
+          'This will permanently delete the group for all members.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogCtx, false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogCtx, true),
+            style: TextButton.styleFrom(foregroundColor: Colors.redAccent),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    setState(() => _deletingGroup = true);
+    final ok = await ServerApiService.instance.deleteGroup(chatId);
+    if (!mounted) return;
+    setState(() => _deletingGroup = false);
+    if (!ok) {
+      AppToast.show('Could not delete group.', isError: true);
+      return;
+    }
+    await LocalChatStorage.instance.deleteConversation(widget.conversation.id);
+    if (!mounted) return;
+    AppToast.show('Group deleted');
+    Navigator.of(context).pop('left_group');
+  }
+
+  Future<void> _toggleLockChat() async {
+    final chatIdInt = _chatId;
+    if (chatIdInt == null || chatIdInt <= 0) return;
+    final displayName = _details?.groupName?.isNotEmpty == true
+        ? _details!.groupName!
+        : widget.conversation.name;
+    setState(() => _lockingChat = true);
+    try {
+      final success = _isLocked
+          ? await LockedChatPinFlow.unlockChatWithFlow(
+              context,
+              chatId: chatIdInt,
+              chatName: displayName,
+            )
+          : await LockedChatPinFlow.lockChatWithFlow(
+              context,
+              chatId: chatIdInt,
+              chatName: displayName,
+            );
+      if (mounted && success) {
+        setState(() => _isLocked = !_isLocked);
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _lockingChat = false);
+      }
+    }
   }
 
   static const Map<int, String> _disappearingLabels = {
@@ -139,6 +1021,10 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
   };
 
   void _showDisappearingPicker() {
+    if (_isGroup && !_isMyAdmin) {
+      AppToast.show('Only group admins can change disappearing messages.');
+      return;
+    }
     showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
@@ -187,9 +1073,8 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
                   title: Text(
                     labelText,
                     style: TextStyle(
-                      fontWeight: isSelected
-                          ? FontWeight.bold
-                          : FontWeight.normal,
+                      fontWeight:
+                          isSelected ? FontWeight.bold : FontWeight.normal,
                       color: isSelected ? AppTheme.primaryColor : null,
                     ),
                   ),
@@ -201,7 +1086,7 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
                       : null,
                   onTap: () async {
                     Navigator.pop(sheetContext);
-                    final chatId = int.tryParse(widget.conversation.id);
+                    final chatId = _chatId;
                     if (chatId == null) return;
                     final res = await ServerApiService.instance
                         .setDisappearingMessagesREST(
@@ -341,8 +1226,6 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
                         ),
                       ),
                       const SizedBox(height: 20),
-
-                      // Live Bubble Preview Card
                       Container(
                         padding: const EdgeInsets.all(14),
                         decoration: BoxDecoration(
@@ -409,10 +1292,7 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
                           ],
                         ),
                       ),
-
                       const SizedBox(height: 20),
-
-                      // Color Palette Swatches
                       Wrap(
                         spacing: 14,
                         runSpacing: 14,
@@ -456,10 +1336,7 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
                           );
                         }).toList(),
                       ),
-
                       const SizedBox(height: 18),
-
-                      // Color Shade / Brightness Slider
                       Row(
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
@@ -495,10 +1372,7 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
                           });
                         },
                       ),
-
                       const SizedBox(height: 24),
-
-                      // Apply Button
                       SizedBox(
                         width: double.infinity,
                         height: 48,
@@ -541,181 +1415,6 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
     );
   }
 
-  Future<void> _loadDetails() async {
-    setState(() {
-      _loading = true;
-      _error = null;
-    });
-    final chatId = int.tryParse(widget.conversation.id);
-    final details = chatId == null
-        ? null
-        : await ServerApiService.instance.getChatDetails(chatId);
-    if (!mounted) return;
-    setState(() {
-      _details = details;
-      if (details != null) {
-        _disappearType = details.disappearType;
-      }
-      _loading = false;
-      if (details == null) _error = 'Chat information could not be loaded.';
-    });
-  }
-
-  Future<void> _loadMedia() async {
-    if (!mounted) return;
-    setState(() => _loadingMedia = true);
-
-    final List<ChatMediaItem> items = [];
-    final currentUserId = ServerApiService.instance.currentUserId;
-    final chatIdStr = widget.conversation.id;
-    final chatId = int.tryParse(chatIdStr);
-
-    try {
-      // 1. Fetch Chat Details from API (GET /api/chats/:chat_id)
-      final details =
-          _details ??
-          (chatId == null
-              ? null
-              : await ServerApiService.instance.getChatDetails(chatId));
-
-      if (details != null && details.media.isNotEmpty) {
-        for (final m in details.media) {
-          final isMe = m.senderId == currentUserId;
-          final targetUrl = m.url.isNotEmpty ? m.url : m.filePath;
-          final filename = m.fileName.isNotEmpty
-              ? m.fileName
-              : _basename(targetUrl);
-
-          final inferred =
-              inferAttachmentType(
-                fileType: m.fileType,
-                fileName: filename,
-                filePath: targetUrl,
-              ) ??
-              m.fileType;
-          final typeLower = inferred.toLowerCase();
-
-          String folder = 'doc';
-          if (typeLower.startsWith('image') || _isImageExt(filename)) {
-            folder = 'image';
-          } else if (typeLower.startsWith('video') || _isVideoExt(filename)) {
-            folder = 'video';
-          } else if (typeLower.startsWith('audio') || _isAudioExt(filename)) {
-            folder = 'audio';
-          }
-
-          items.add(
-            ChatMediaItem(
-              id: m.id.toString(),
-              fileName: filename,
-              rawUrl: targetUrl,
-              fileType: m.fileType,
-              fileSize: 0,
-              createdAt:
-                  DateTime.tryParse(m.createdAt)?.toLocal() ?? DateTime.now(),
-              isMe: isMe,
-              senderName: isMe ? 'You' : widget.conversation.name,
-              folder: folder,
-            ),
-          );
-        }
-      }
-
-      // 2. Load local cached messages (for any unsynced offline items)
-      final localMsgs = await LocalChatStorage.instance.loadMessages(chatIdStr);
-      for (final m in localMsgs) {
-        final url = m.mediaUrl;
-        if (url != null && url.isNotEmpty) {
-          final isMe = m.senderId == currentUserId?.toString();
-          final typeLower = m.type.toLowerCase();
-          final filename = m.fileName?.isNotEmpty == true
-              ? m.fileName!
-              : _basename(url);
-
-          String folder = 'doc';
-          if (typeLower.startsWith('image') || _isImageExt(filename)) {
-            folder = 'image';
-          } else if (typeLower.startsWith('video') || _isVideoExt(filename)) {
-            folder = 'video';
-          } else if (typeLower.startsWith('audio') || _isAudioExt(filename)) {
-            folder = 'audio';
-          }
-
-          if (!items.any((x) => x.rawUrl == url || x.id == m.id)) {
-            items.add(
-              ChatMediaItem(
-                id: m.id,
-                fileName: filename,
-                rawUrl: url,
-                fileType: m.type,
-                fileSize: 0,
-                createdAt: m.timestamp,
-                isMe: isMe,
-                senderName: isMe ? 'You' : widget.conversation.name,
-                folder: folder,
-              ),
-            );
-          }
-        }
-      }
-
-      // Sort newest first
-      items.sort((a, b) => b.createdAt.compareTo(a.createdAt));
-    } catch (e) {
-      debugPrint('[CHAT INFO] Load media error: $e');
-    } finally {
-      if (mounted) {
-        setState(() {
-          _mediaItems = items;
-          _loadingMedia = false;
-        });
-      }
-    }
-  }
-
-  bool _isImageExt(String path) {
-    final ext = path
-        .split('?')
-        .first
-        .split('#')
-        .first
-        .split('.')
-        .last
-        .toLowerCase();
-    return ['jpg', 'jpeg', 'png', 'gif', 'webp', 'heic', 'bmp'].contains(ext);
-  }
-
-  bool _isVideoExt(String path) {
-    final ext = path
-        .split('?')
-        .first
-        .split('#')
-        .first
-        .split('.')
-        .last
-        .toLowerCase();
-    return ['mp4', 'mov', 'webm', 'mkv', 'avi', '3gp'].contains(ext);
-  }
-
-  bool _isAudioExt(String path) {
-    final ext = path
-        .split('?')
-        .first
-        .split('#')
-        .first
-        .split('.')
-        .last
-        .toLowerCase();
-    return ['mp3', 'm4a', 'aac', 'wav', 'ogg', 'opus', 'flac'].contains(ext);
-  }
-
-  String _basename(String path) {
-    final clean = path.split('?').first.split('#').first;
-    return clean.split('/').last;
-  }
-
-
-
   Future<void> _clearChat() async {
     final shouldClear = await showDialog<bool>(
       context: context,
@@ -738,18 +1437,14 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
       ),
     );
     if (shouldClear != true || !mounted) return;
-    final chatId = int.tryParse(widget.conversation.id);
+    final chatId = _chatId;
     if (chatId == null) return;
     setState(() => _clearingChat = true);
     final cleared = await ServerApiService.instance.clearChatREST(chatId);
     if (!mounted) return;
     if (!cleared) {
       setState(() => _clearingChat = false);
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Could not clear this chat. Please try again.'),
-        ),
-      );
+      AppToast.show('Could not clear this chat. Please try again.', isError: true);
       return;
     }
     await LocalChatStorage.instance.clearChatMessages(widget.conversation.id);
@@ -766,14 +1461,17 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
   }
 
   Future<void> _blockUser() async {
-    final peerUserId = widget.conversation.peerUserId ?? int.tryParse(widget.conversation.id);
+    final peerUserId =
+        widget.conversation.peerUserId ?? int.tryParse(widget.conversation.id);
     if (peerUserId == null || peerUserId <= 0) return;
 
     final confirm = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Block User'),
-        content: Text('Are you sure you want to block ${widget.conversation.name}? They will not be able to send you messages.'),
+        content: Text(
+          'Are you sure you want to block ${widget.conversation.name}? They will not be able to send you messages.',
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(ctx).pop(false),
@@ -781,7 +1479,10 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
           ),
           TextButton(
             onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('Block', style: TextStyle(color: Colors.redAccent)),
+            child: const Text(
+              'Block',
+              style: TextStyle(color: Colors.redAccent),
+            ),
           ),
         ],
       ),
@@ -801,7 +1502,8 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
   }
 
   Future<void> _unblockUser() async {
-    final peerUserId = widget.conversation.peerUserId ?? int.tryParse(widget.conversation.id);
+    final peerUserId =
+        widget.conversation.peerUserId ?? int.tryParse(widget.conversation.id);
     if (peerUserId == null || peerUserId <= 0) return;
 
     setState(() => _blockingUser = true);
@@ -812,193 +1514,6 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
         if (success) _isBlocked = false;
       });
       AppToast.show(success ? 'User unblocked' : 'Failed to unblock user');
-    }
-  }
-
-  Future<void> _addMembers() async {
-    final chatId = int.tryParse(widget.conversation.id);
-    if (chatId == null || _details == null) return;
-    setState(() => _updatingMembers = true);
-    try {
-      final allUsers = await ServerApiService.instance.getUsers();
-      if (!mounted) return;
-      final existingIds = _details!.members.map((member) => member.id).toSet();
-      final candidates = allUsers
-          .where(
-            (user) =>
-                user.id != ServerApiService.instance.currentUserId &&
-                !existingIds.contains(user.id),
-          )
-          .toList();
-      if (candidates.isEmpty) {
-        setState(() => _updatingMembers = false);
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('There are no users available to add.')),
-        );
-        return;
-      }
-      final selectedIds = <int>{};
-      final ids = await showModalBottomSheet<List<int>>(
-        context: context,
-        isScrollControlled: true,
-        builder: (sheetContext) => StatefulBuilder(
-          builder: (context, setSheetState) => SafeArea(
-            child: SizedBox(
-              height: MediaQuery.sizeOf(context).height * 0.72,
-              child: Column(
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: Row(
-                      children: [
-                        const Expanded(
-                          child: Text(
-                            'Add members',
-                            style: TextStyle(
-                              fontSize: 20,
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                        ),
-                        TextButton(
-                          onPressed: selectedIds.isEmpty
-                              ? null
-                              : () => Navigator.pop(
-                                  sheetContext,
-                                  selectedIds.toList(),
-                                ),
-                          child: Text('Add (${selectedIds.length})'),
-                        ),
-                      ],
-                    ),
-                  ),
-                  Expanded(
-                    child: ListView.builder(
-                      itemCount: candidates.length,
-                      itemBuilder: (context, index) {
-                        final user = candidates[index];
-                        return CheckboxListTile(
-                          value: selectedIds.contains(user.id),
-                          title: Text(user.name),
-                          subtitle: Text(user.phone ?? user.email ?? 'Member'),
-                          secondary: IosAvatar(
-                            name: user.name,
-                            imagePath: user.avatar,
-                            size: 42,
-                          ),
-                          onChanged: (checked) => setSheetState(() {
-                            if (checked == true) {
-                              selectedIds.add(user.id);
-                            } else {
-                              selectedIds.remove(user.id);
-                            }
-                          }),
-                        );
-                      },
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      );
-      if (ids == null || ids.isEmpty || !mounted) {
-        if (mounted) setState(() => _updatingMembers = false);
-        return;
-      }
-      final added = await ServerApiService.instance.addGroupMembers(
-        chatId: chatId,
-        userIds: ids,
-      );
-      if (!mounted) return;
-      if (!added) {
-        setState(() => _updatingMembers = false);
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Could not add group members.')),
-        );
-        return;
-      }
-      await ServerChatManager.instance.syncChats();
-      if (mounted) setState(() => _updatingMembers = false);
-      await _loadDetails();
-    } catch (error) {
-      if (mounted) {
-        setState(() => _updatingMembers = false);
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              AppToast.userFriendlyMessage('Could not add members: $error'),
-            ),
-          ),
-        );
-      }
-    }
-  }
-
-  Future<void> _removeMember(UserModel member) async {
-    final chatId = int.tryParse(widget.conversation.id);
-    if (chatId == null) return;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Remove member?'),
-        content: Text('Remove ${member.name} from this group?'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, true),
-            style: TextButton.styleFrom(foregroundColor: Colors.red),
-            child: const Text('Remove'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true || !mounted) return;
-    final removed = await ServerApiService.instance.removeGroupMember(
-      chatId: chatId,
-      userId: member.id,
-    );
-    if (!mounted) return;
-    if (removed) {
-      await ServerChatManager.instance.syncChats();
-      await _loadDetails();
-    } else {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Could not remove this member.')),
-      );
-    }
-  }
-
-  void _openImageGallery(ChatMediaItem selectedItem) {
-    final imageItems = _mediaItems.where((x) => x.folder == 'image').toList();
-    final initialIdx = imageItems
-        .indexWhere((x) => x.id == selectedItem.id)
-        .clamp(0, imageItems.length - 1);
-
-    final photos = imageItems.map((item) {
-      return ChatMessage(
-        id: item.id,
-        senderId: item.isMe
-            ? (ServerApiService.instance.currentUserId?.toString() ?? 'me')
-            : 'peer',
-        content: item.fileName,
-        timestamp: item.createdAt,
-        type: 'image',
-        mediaUrl: item.fullUrl,
-        fileName: item.fileName,
-      );
-    }).toList();
-
-    if (photos.isNotEmpty) {
-      PhotoGalleryViewer.open(
-        context,
-        photos: photos,
-        initialIndex: initialIdx,
-      );
     }
   }
 
@@ -1017,35 +1532,59 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
             .toList() ??
         const <UserModel>[];
     final firstPeer = peers.isNotEmpty ? peers.first : null;
-    final members = details?.members ?? const <UserModel>[];
-    final creators = members
-        .where((member) => member.id == details?.createdBy)
-        .toList();
-    final creatorName = creators.isEmpty ? 'Group admin' : creators.first.name;
-    final displayName = details?.isGroup == true
-        ? details?.groupName ?? widget.conversation.name
-        : peers.isNotEmpty
-        ? peers.first.name
-        : widget.conversation.name;
 
-    final avatar = details?.isGroup == true
-        ? details?.groupAvatar ?? widget.conversation.avatarUrl
+    final rawMembers = _usingPaginatedMembers
+        ? _paginatedMembers
+        : (details?.members ?? const <UserModel>[]);
+    final members = _sortedMembers(rawMembers);
+    final totalMembers = details?.totalMembers ?? details?.members.length ?? 0;
+
+    final displayName = _isGroup
+        ? details?.groupName ?? widget.conversation.name
+        : (peers.isNotEmpty ? peers.first.name : widget.conversation.name);
+
+    final avatar = _isGroup
+        ? (details != null
+              ? (details.groupAvatar ?? '')
+              : widget.conversation.avatarUrl)
         : (peers.isNotEmpty &&
                   peers.first.avatar != null &&
                   peers.first.avatar!.isNotEmpty
               ? peers.first.avatar!
               : widget.conversation.avatarUrl);
 
+    final description = (details?.description ?? widget.conversation.description)
+        ?.trim();
+    final pendingCount =
+        details?.pendingRequestsCount ??
+        widget.conversation.pendingRequestsCount;
+    final showMemberSearch =
+        _isGroup && (totalMembers > 8 || _usingPaginatedMembers);
+
     return Scaffold(
       backgroundColor: background,
       appBar: AppBar(
         toolbarHeight: 56,
         title: Text(
-          details?.isGroup == true ? 'Group info' : 'Contact info',
+          _isGroup ? 'Group info' : 'Contact info',
           style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
         ),
         backgroundColor: surface,
         surfaceTintColor: Colors.transparent,
+        actions: [
+          if (_isGroup && _isMyAdmin && details != null)
+            TextButton(
+              onPressed: _showEditGroupSheet,
+              child: const Text(
+                'Edit',
+                style: TextStyle(
+                  color: AppTheme.primaryColor,
+                  fontSize: 15.5,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+        ],
       ),
       body: _loading && details == null
           ? const Center(child: CircularProgressIndicator())
@@ -1055,7 +1594,7 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
                 await _loadMedia();
               },
               child: ListView(
-                padding: const EdgeInsets.fromLTRB(16, 18, 16, 32),
+                padding: const EdgeInsets.fromLTRB(16, 18, 16, 36),
                 children: [
                   // Main Contact / Group Header
                   Container(
@@ -1077,9 +1616,10 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
                           child: IosAvatar(
                             name: displayName,
                             imagePath: avatar,
-                            isOnline: firstPeer?.isOnline ?? false,
+                            isOnline: _isGroup ? false : (firstPeer?.isOnline ?? false),
                             size: 96,
-                            showOnline: details?.isGroup != true,
+                            showOnline: !_isGroup,
+                            isGroup: _isGroup,
                           ),
                         ),
                         const SizedBox(height: 14),
@@ -1096,8 +1636,8 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
                         ),
                         const SizedBox(height: 5),
                         Text(
-                          details?.isGroup == true
-                              ? '${details?.totalMembers ?? members.length} members'
+                          _isGroup
+                              ? '$totalMembers ${totalMembers == 1 ? 'member' : 'members'}'
                               : (firstPeer?.isOnline == true
                                     ? 'online'
                                     : firstPeer?.phone ??
@@ -1108,6 +1648,57 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
                             fontSize: 14,
                           ),
                         ),
+                        if (_isGroup) ...[
+                          const SizedBox(height: 10),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 5,
+                            ),
+                            decoration: BoxDecoration(
+                              color: AppTheme.primaryColor.withValues(
+                                alpha: isDark ? 0.16 : 0.10,
+                              ),
+                              borderRadius: BorderRadius.circular(99),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  _effectiveJoinMode == 'approval'
+                                      ? CupertinoIcons.lock_shield_fill
+                                      : CupertinoIcons.qrcode,
+                                  size: 13,
+                                  color: AppTheme.primaryColor,
+                                ),
+                                const SizedBox(width: 5),
+                                Text(
+                                  _effectiveJoinMode == 'approval'
+                                      ? 'Admin approval required'
+                                      : 'Anyone with QR/link can join',
+                                  style: const TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                    color: AppTheme.primaryColor,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          if (description != null &&
+                              description.isNotEmpty) ...[
+                            const SizedBox(height: 12),
+                            Text(
+                              description,
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                fontSize: 13.5,
+                                height: 1.35,
+                                color: AppTheme.secondaryText(isDark),
+                              ),
+                            ),
+                          ],
+                        ],
                         if (_loading) ...[
                           const SizedBox(height: 14),
                           const LinearProgressIndicator(minHeight: 2),
@@ -1132,8 +1723,8 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
 
                   const SizedBox(height: 16),
 
-                  // Phone / Email Info Card
-                  if (details?.isGroup != true && peers.isNotEmpty)
+                  // 1-to-1 Phone / Email Info Card
+                  if (!_isGroup && peers.isNotEmpty) ...[
                     _InfoCard(
                       surface: surface,
                       children: [
@@ -1142,27 +1733,147 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
                             icon: Icons.phone_outlined,
                             label: 'Phone',
                             value: peers.first.phone!,
+                            last: (peers.first.email ?? '').isEmpty,
                           ),
                         if ((peers.first.email ?? '').isNotEmpty)
                           _InfoRow(
                             icon: Icons.email_outlined,
                             label: 'Email',
                             value: peers.first.email!,
+                            last: true,
                           ),
-                        // if ((peers.first.phone ?? '').isEmpty &&
-                        //     (peers.first.email ?? '').isEmpty)
-                        //   const _InfoRow(
-                        //     icon: Icons.person_outline_rounded,
-                        //     label: 'Contact',
-                        //     value: 'Calculator Chat user',
-                        //     last: true,
-                        //   ),
                       ],
                     ),
+                    const SizedBox(height: 16),
+                  ],
 
-                  const SizedBox(height: 16),
+                  // Group Invite / QR & Join Requests
+                  if (_isGroup && (_canSeeInvite || _isMyAdmin)) ...[
+                    _InfoCard(
+                      surface: surface,
+                      children: [
+                        if (_canSeeInvite) ...[
+                          ListTile(
+                            leading: const Icon(
+                              CupertinoIcons.qrcode,
+                              color: AppTheme.primaryColor,
+                            ),
+                            title: const Text(
+                              'Group QR & Invite Link',
+                              style: TextStyle(
+                                color: AppTheme.primaryColor,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            subtitle: Text(
+                              _effectiveJoinMode == 'approval'
+                                  ? 'Requires admin approval to join'
+                                  : 'Anyone with this code can join',
+                              style: const TextStyle(fontSize: 12.5),
+                            ),
+                            trailing: const Icon(
+                              Icons.chevron_right_rounded,
+                              color: AppTheme.subtitleGrey,
+                            ),
+                            onTap: () => _openShareQr(displayName, avatar),
+                          ),
+                          if ((details?.inviteWebUrl ?? details?.inviteUrl ?? '')
+                              .isNotEmpty) ...[
+                            const Divider(height: 1, indent: 56, endIndent: 16),
+                            ListTile(
+                              leading: const Icon(
+                                CupertinoIcons.link,
+                                color: AppTheme.primaryColor,
+                              ),
+                              title: const Text('Copy Invite Link'),
+                              onTap: _copyInviteLink,
+                            ),
+                          ],
+                          if (_isMyAdmin) ...[
+                            const Divider(height: 1, indent: 56, endIndent: 16),
+                            ListTile(
+                              enabled: !_resettingInvite,
+                              leading: _resettingInvite
+                                  ? const SizedBox(
+                                      width: 20,
+                                      height: 20,
+                                      child: CupertinoActivityIndicator(),
+                                    )
+                                  : const Icon(
+                                      CupertinoIcons.refresh,
+                                      color: Colors.orange,
+                                    ),
+                              title: const Text('Reset QR Link'),
+                              subtitle: const Text(
+                                'Invalidate old QR codes and links',
+                                style: TextStyle(fontSize: 12),
+                              ),
+                              onTap: _resettingInvite
+                                  ? null
+                                  : _resetQrWithConfirm,
+                            ),
+                          ],
+                        ],
+                        if (_isMyAdmin) ...[
+                          if (_canSeeInvite)
+                            const Divider(
+                              height: 1,
+                              indent: 56,
+                              endIndent: 16,
+                            ),
+                          ListTile(
+                            leading: const Icon(
+                              CupertinoIcons.person_badge_plus,
+                              color: AppTheme.primaryColor,
+                            ),
+                            title: const Text(
+                              'Join Requests',
+                              style: TextStyle(fontWeight: FontWeight.w600),
+                            ),
+                            subtitle: Text(
+                              pendingCount > 0
+                                  ? '$pendingCount waiting for approval'
+                                  : 'Review pending requests',
+                              style: const TextStyle(fontSize: 12.5),
+                            ),
+                            trailing: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (pendingCount > 0)
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                      vertical: 3,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: AppTheme.primaryColor,
+                                      borderRadius: BorderRadius.circular(99),
+                                    ),
+                                    child: Text(
+                                      '$pendingCount',
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                  ),
+                                const SizedBox(width: 4),
+                                const Icon(
+                                  Icons.chevron_right_rounded,
+                                  color: AppTheme.subtitleGrey,
+                                ),
+                              ],
+                            ),
+                            onTap: () => _openJoinRequests(displayName),
+                          ),
+                        ],
+                      ],
+                    ),
+                    const SizedBox(height: 16),
+                  ],
 
-                  // ─── MEDIA, DOCS & FILES SECTION ───────────────────────────
+                  // ─── MEDIA, DOCS & LINKS SECTION ──────────────────────────
                   _buildMediaSection(surface, isDark),
 
                   const SizedBox(height: 16),
@@ -1206,12 +1917,16 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
                         ),
                         title: const Text('Disappearing Messages'),
                         subtitle: Text(
-                          _disappearingLabels[_disappearType] ?? 'off',
+                          _isGroup && !_isMyAdmin
+                              ? '${_disappearingLabels[_disappearType] ?? 'off'} • Admins only'
+                              : (_disappearingLabels[_disappearType] ?? 'off'),
                         ),
-                        trailing: const Icon(
-                          Icons.chevron_right_rounded,
-                          color: AppTheme.subtitleGrey,
-                        ),
+                        trailing: (!_isGroup || _isMyAdmin)
+                            ? const Icon(
+                                Icons.chevron_right_rounded,
+                                color: AppTheme.subtitleGrey,
+                              )
+                            : null,
                         onTap: _showDisappearingPicker,
                       ),
                     ],
@@ -1285,59 +2000,8 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
                     ],
                   ),
 
-                  // Group Details Section
-                  if (details?.isGroup == true) ...[
-                    const SizedBox(height: 16),
-                    _InfoCard(
-                      surface: surface,
-                      children: [
-                        _InfoRow(
-                          icon: Icons.groups_2_outlined,
-                          label: 'Group name',
-                          value: displayName,
-                        ),
-                        _InfoRow(
-                          icon: Icons.person_outline_rounded,
-                          label: 'Created by',
-                          value: creatorName,
-                          last: true,
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 16),
-                    _InfoCard(
-                      surface: surface,
-                      children: [
-                        ListTile(
-                          leading: const Icon(
-                            Icons.qr_code_2_rounded,
-                            color: AppTheme.primaryColor,
-                          ),
-                          title: const Text(
-                            'Share Group Link',
-                            style: TextStyle(
-                              color: AppTheme.primaryColor,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          onTap: () {
-                            if (details != null) {
-                              Navigator.of(context).push(
-                                MaterialPageRoute(
-                                  builder: (_) => ShareQrPage(
-                                    title: 'Invite to Group',
-                                    subtitle:
-                                        'Share this QR code or link to invite friends to join "$displayName".',
-                                    shareLink:
-                                        'securecalc://join?group_id=${details.id}',
-                                  ),
-                                ),
-                              );
-                            }
-                          },
-                        ),
-                      ],
-                    ),
+                  // Group Members Section
+                  if (_isGroup) ...[
                     const SizedBox(height: 18),
                     Padding(
                       padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
@@ -1345,58 +2009,110 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
                         children: [
                           Expanded(
                             child: Text(
-                              'Members · ${details?.totalMembers ?? members.length}',
+                              'Members · $totalMembers',
                               style: const TextStyle(
                                 color: AppTheme.subtitleGrey,
                                 fontWeight: FontWeight.w600,
                               ),
                             ),
                           ),
-                          TextButton.icon(
-                            onPressed: _updatingMembers ? null : _addMembers,
-                            icon: _updatingMembers
-                                ? const SizedBox(
-                                    width: 16,
-                                    height: 16,
-                                    child: CircularProgressIndicator(
-                                      strokeWidth: 2,
-                                    ),
-                                  )
-                                : const Icon(Icons.person_add_alt_1_rounded),
-                            label: const Text('Add'),
-                          ),
+                          if (_isMyAdmin)
+                            TextButton.icon(
+                              onPressed: _addMembers,
+                              icon: const Icon(Icons.person_add_alt_1_rounded),
+                              label: const Text('Add'),
+                            ),
                         ],
                       ),
                     ),
+                    if (showMemberSearch) ...[
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 10),
+                        child: TextField(
+                          controller: _memberSearchController,
+                          decoration: InputDecoration(
+                            hintText: 'Search members...',
+                            prefixIcon: const Icon(
+                              CupertinoIcons.search,
+                              size: 18,
+                            ),
+                            suffixIcon: _memberSearchController.text.isNotEmpty
+                                ? IconButton(
+                                    icon: const Icon(
+                                      CupertinoIcons.xmark_circle_fill,
+                                      size: 18,
+                                    ),
+                                    onPressed: () {
+                                      _memberSearchController.clear();
+                                    },
+                                  )
+                                : null,
+                            filled: true,
+                            fillColor: surface,
+                            isDense: true,
+                            contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 10,
+                            ),
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(14),
+                              borderSide: BorderSide.none,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
                     _InfoCard(
                       surface: surface,
                       children: [
-                        for (var i = 0; i < members.length; i++)
-                          ListTile(
-                            leading: IosAvatar(
-                              name: members[i].name,
-                              imagePath: members[i].avatar,
-                              isOnline: members[i].isOnline,
-                              size: 42,
+                        if (_loadingMembers && members.isEmpty)
+                          const Padding(
+                            padding: EdgeInsets.all(20),
+                            child: Center(child: CupertinoActivityIndicator()),
+                          )
+                        else if (members.isEmpty)
+                          const Padding(
+                            padding: EdgeInsets.all(20),
+                            child: Center(
+                              child: Text(
+                                'No matching members found',
+                                style: TextStyle(color: AppTheme.subtitleGrey),
+                              ),
                             ),
-                            title: Text(members[i].name),
-                            subtitle: Text(members[i].role ?? 'member'),
-                            trailing: members[i].id == currentUserId
-                                ? const Text(
-                                    'You',
-                                    style: TextStyle(
-                                      color: AppTheme.primaryColor,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  )
-                                : IconButton(
-                                    tooltip: 'Remove member',
-                                    onPressed: () => _removeMember(members[i]),
-                                    icon: const Icon(
-                                      Icons.remove_circle_outline_rounded,
-                                      color: Colors.redAccent,
-                                    ),
-                                  ),
+                          )
+                        else
+                          for (var i = 0; i < members.length; i++) ...[
+                            if (i > 0)
+                              const Divider(
+                                height: 1,
+                                indent: 70,
+                                endIndent: 16,
+                              ),
+                            _buildMemberTile(
+                              members[i],
+                              currentUserId,
+                              isDark,
+                            ),
+                          ],
+                        if (_hasMoreMembers)
+                          InkWell(
+                            onTap: _loadingMoreMembers
+                                ? null
+                                : () => _loadPaginatedMembers(reset: false),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 14),
+                              child: Center(
+                                child: _loadingMoreMembers
+                                    ? const CupertinoActivityIndicator()
+                                    : const Text(
+                                        'Load more members',
+                                        style: TextStyle(
+                                          color: AppTheme.primaryColor,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                              ),
+                            ),
                           ),
                       ],
                     ),
@@ -1442,8 +2158,8 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
                   ),
                   const SizedBox(height: 18),
 
-                  // Block / Unblock Card
-                  if (!widget.conversation.isGroup) ...[
+                  // Block / Unblock Card (1-to-1 only)
+                  if (!_isGroup) ...[
                     _InfoCard(
                       surface: surface,
                       children: [
@@ -1458,13 +2174,19 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
                                   ),
                                 )
                               : Icon(
-                                  _isBlocked ? Icons.lock_open_rounded : Icons.block_rounded,
-                                  color: _isBlocked ? AppTheme.primaryColor : Colors.redAccent,
+                                  _isBlocked
+                                      ? Icons.lock_open_rounded
+                                      : Icons.block_rounded,
+                                  color: _isBlocked
+                                      ? AppTheme.primaryColor
+                                      : Colors.redAccent,
                                 ),
                           title: Text(
                             _isBlocked ? 'Unblock user' : 'Block user',
                             style: TextStyle(
-                              color: _isBlocked ? AppTheme.primaryColor : Colors.redAccent,
+                              color: _isBlocked
+                                  ? AppTheme.primaryColor
+                                  : Colors.redAccent,
                               fontWeight: FontWeight.w600,
                             ),
                           ),
@@ -1473,7 +2195,9 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
                                 ? 'Allow sending and receiving messages'
                                 : 'Prevent this user from messaging you',
                           ),
-                          onTap: _blockingUser ? null : (_isBlocked ? _unblockUser : _blockUser),
+                          onTap: _blockingUser
+                              ? null
+                              : (_isBlocked ? _unblockUser : _blockUser),
                         ),
                       ],
                     ),
@@ -1507,14 +2231,170 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
                       ),
                     ],
                   ),
+
+                  // Leave Group & Admin-only Delete Group
+                  if (_isGroup) ...[
+                    const SizedBox(height: 18),
+                    _InfoCard(
+                      surface: surface,
+                      children: [
+                        ListTile(
+                          enabled: !_leavingGroup,
+                          leading: _leavingGroup
+                              ? const SizedBox(
+                                  width: 22,
+                                  height: 22,
+                                  child: CupertinoActivityIndicator(),
+                                )
+                              : const Icon(
+                                  Icons.exit_to_app_rounded,
+                                  color: Colors.redAccent,
+                                ),
+                          title: const Text(
+                            'Leave group',
+                            style: TextStyle(
+                              color: Colors.redAccent,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          subtitle: const Text(
+                            'Remove yourself from this group',
+                          ),
+                          onTap: _leavingGroup ? null : _leaveGroup,
+                        ),
+                        if (_isMyAdmin) ...[
+                          const Divider(height: 1, indent: 56, endIndent: 16),
+                          ListTile(
+                            enabled: !_deletingGroup,
+                            leading: _deletingGroup
+                                ? const SizedBox(
+                                    width: 22,
+                                    height: 22,
+                                    child: CupertinoActivityIndicator(),
+                                  )
+                                : const Icon(
+                                    CupertinoIcons.trash,
+                                    color: Colors.redAccent,
+                                  ),
+                            title: const Text(
+                              'Delete group',
+                              style: TextStyle(
+                                color: Colors.redAccent,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            subtitle: const Text(
+                              'Permanently delete group for all members',
+                            ),
+                            onTap: _deletingGroup ? null : _deleteGroup,
+                          ),
+                        ],
+                      ],
+                    ),
+                  ],
                 ],
               ),
             ),
     );
   }
 
+  Widget _buildMemberTile(
+    UserModel member,
+    int? currentUserId,
+    bool isDark,
+  ) {
+    final isSelf = member.id == currentUserId;
+    final hasActions = _canToggleRole(member) || _canRemoveMember(member);
+    final roleBadge = member.isCreator
+        ? 'Creator'
+        : (member.isAdmin ? 'Admin' : null);
+
+    return ListTile(
+      leading: IosAvatar(
+        name: member.name,
+        imagePath: member.avatar,
+        isOnline: member.isOnline,
+        size: 42,
+      ),
+      title: Row(
+        children: [
+          Flexible(
+            child: Text(
+              member.name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontWeight: FontWeight.w600),
+            ),
+          ),
+          if (isSelf) ...[
+            const SizedBox(width: 6),
+            Text(
+              '(You)',
+              style: TextStyle(
+                fontSize: 12.5,
+                color: AppTheme.primaryColor,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+        ],
+      ),
+      subtitle: Text(
+        (member.phone ?? '').isNotEmpty
+            ? member.phone!
+            : (member.isOnline ? 'online' : 'member'),
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(fontSize: 12.5, color: AppTheme.secondaryText(isDark)),
+      ),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (roleBadge != null)
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+              decoration: BoxDecoration(
+                color: (member.isCreator
+                        ? const Color(0xFFFF9F0A)
+                        : AppTheme.primaryColor)
+                    .withValues(alpha: isDark ? 0.22 : 0.12),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Text(
+                roleBadge,
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  color: member.isCreator
+                      ? const Color(0xFFFF9F0A)
+                      : AppTheme.primaryColor,
+                ),
+              ),
+            ),
+          if (hasActions) ...[
+            const SizedBox(width: 4),
+            IconButton(
+              tooltip: 'Member options',
+              icon: const Icon(
+                CupertinoIcons.ellipsis_vertical,
+                size: 18,
+                color: AppTheme.subtitleGrey,
+              ),
+              onPressed: () => _showMemberActions(member),
+            ),
+          ],
+        ],
+      ),
+      onTap: hasActions ? () => _showMemberActions(member) : null,
+      onLongPress: hasActions ? () => _showMemberActions(member) : null,
+    );
+  }
+
   // ─── MEDIA BUILDER WIDGET ──────────────────────────────────────────────────
   Widget _buildMediaSection(Color surface, bool isDark) {
+    final counts = _details?.mediaCounts;
+    final totalBadge = counts?.total ?? _mediaItems.length;
+
     return Container(
       decoration: BoxDecoration(
         color: surface,
@@ -1524,51 +2404,59 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // Header Row
-          Row(
-            children: [
-              const Icon(
-                Icons.perm_media_rounded,
-                color: AppTheme.primaryColor,
-                size: 20,
-              ),
-              const SizedBox(width: 8),
-              const Expanded(
-                child: Text(
-                  'Media, Docs & Links',
-                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+          InkWell(
+            onTap: () => _openMediaGalleryPage(),
+            borderRadius: BorderRadius.circular(10),
+            child: Row(
+              children: [
+                const Icon(
+                  Icons.perm_media_rounded,
+                  color: AppTheme.primaryColor,
+                  size: 20,
                 ),
-              ),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                decoration: BoxDecoration(
-                  color: AppTheme.primaryColor.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(10),
-                ),
-                child: Text(
-                  '${_mediaItems.length}',
-                  style: const TextStyle(
-                    color: AppTheme.primaryColor,
-                    fontSize: 12,
-                    fontWeight: FontWeight.bold,
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'Media, Docs & Links',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      if (counts != null)
+                        Text(
+                          '${counts.media} Media • ${counts.documents} Docs • ${counts.links} Links',
+                          style: const TextStyle(
+                            fontSize: 11.5,
+                            color: AppTheme.subtitleGrey,
+                          ),
+                        ),
+                    ],
                   ),
                 ),
-              ),
-              const SizedBox(width: 8),
-              GestureDetector(
-                onTap: () {
-                  Navigator.push(
-                    context,
-                    MaterialPageRoute(
-                      builder: (context) => ChatMediaGalleryPage(
-                        title: widget.conversation.name,
-                        mediaItems: _mediaItems,
-                        messages: widget.conversation.messages,
-                      ),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: AppTheme.primaryColor.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Text(
+                    '$totalBadge',
+                    style: const TextStyle(
+                      color: AppTheme.primaryColor,
+                      fontSize: 12,
+                      fontWeight: FontWeight.bold,
                     ),
-                  );
-                },
-                child: const Row(
+                  ),
+                ),
+                const SizedBox(width: 8),
+                const Row(
                   children: [
                     Text(
                       'View All',
@@ -1585,10 +2473,9 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
                     ),
                   ],
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
-
           const SizedBox(height: 12),
           _buildCompactMediaRow(isDark),
         ],
@@ -1639,7 +2526,7 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
             itemBuilder: (context, index) {
               if (index == recentItems.length) {
                 return GestureDetector(
-                  onTap: () => setState(() => _isMediaExpanded = true),
+                  onTap: () => _openMediaGalleryPage(),
                   child: Container(
                     width: 76,
                     height: 76,
@@ -1679,16 +2566,7 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
               final item = recentItems[index];
 
               return GestureDetector(
-                onTap: () {
-                  if (item.folder == 'image' || item.folder == 'video') {
-                    _openImageGallery(item);
-                  } else {
-                    setState(() {
-                      _selectedFolder = item.folder;
-                      _isMediaExpanded = true;
-                    });
-                  }
-                },
+                onTap: () => _openPreviewItem(item),
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(12),
                   child: Container(
@@ -1702,7 +2580,13 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
                       children: [
                         if (item.folder == 'image' ||
                             item.folder == 'video') ...[
-                          _ChatMediaThumbnail(rawUrl: item.rawUrl),
+                          EncryptedChatMediaThumbnail(
+                            chatId: widget.conversation.id,
+                            mediaUrl: item.rawUrl,
+                            fileName: item.fileName,
+                            fileType: item.fileType,
+                            isVideo: item.folder == 'video',
+                          ),
                           if (item.folder == 'video')
                             Center(
                               child: Container(
@@ -1763,163 +2647,483 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
   }
 }
 
-/// Resolves attachment-cache entries before falling back to the authenticated
-/// network URL, so media thumbnails use the same source as the full viewer.
-class _ChatMediaThumbnail extends StatefulWidget {
-  final String rawUrl;
+class _EditGroupSheet extends StatefulWidget {
+  final int chatId;
+  final ServerChatModel details;
 
-  const _ChatMediaThumbnail({required this.rawUrl});
+  const _EditGroupSheet({required this.chatId, required this.details});
 
   @override
-  State<_ChatMediaThumbnail> createState() => _ChatMediaThumbnailState();
+  State<_EditGroupSheet> createState() => _EditGroupSheetState();
 }
 
-class _ChatMediaThumbnailState extends State<_ChatMediaThumbnail>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _shimmerController;
-  String? _resolvedPath;
-  bool _isResolving = true;
+class _EditGroupSheetState extends State<_EditGroupSheet> {
+  late final TextEditingController _nameController;
+  late final TextEditingController _descController;
+  late String _joinMode;
+  File? _newAvatarFile;
+  bool _removeAvatar = false;
+  bool _saving = false;
 
   @override
   void initState() {
     super.initState();
-    _shimmerController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 1050),
-    )..repeat();
-    _resolveImage();
-  }
-
-  @override
-  void didUpdateWidget(covariant _ChatMediaThumbnail oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.rawUrl != widget.rawUrl) {
-      _resolvedPath = null;
-      _isResolving = true;
-      _resolveImage();
-    }
+    _nameController = TextEditingController(
+      text: widget.details.groupName ?? '',
+    );
+    _descController = TextEditingController(
+      text: widget.details.description ?? '',
+    );
+    _joinMode = widget.details.joinMode;
+    _nameController.addListener(_refresh);
+    _descController.addListener(_refresh);
   }
 
   @override
   void dispose() {
-    _shimmerController.dispose();
+    _nameController.removeListener(_refresh);
+    _descController.removeListener(_refresh);
+    _nameController.dispose();
+    _descController.dispose();
     super.dispose();
   }
 
-  Future<void> _resolveImage() async {
-    final rawUrl = widget.rawUrl.trim();
-    if (rawUrl.isEmpty) {
-      if (mounted) {
-        setState(() {
-          _resolvedPath = null;
-          _isResolving = false;
-        });
-      }
-      return;
-    }
+  void _refresh() {
+    if (mounted) setState(() {});
+  }
 
-    if (File(rawUrl).existsSync()) {
-      if (mounted) {
-        setState(() {
-          _resolvedPath = rawUrl;
-          _isResolving = false;
-        });
-      }
-      return;
-    }
-
-    final networkUrl = resolveAvatarUrl(rawUrl);
-    var cached = await AttachmentCacheService.instance.resolveLocalPath(rawUrl);
-    cached ??= await AttachmentCacheService.instance.resolveLocalPath(
-      networkUrl,
+  Future<void> _pickPhoto() async {
+    final hasExisting =
+        _newAvatarFile != null ||
+        (!_removeAvatar && (widget.details.groupAvatar ?? '').isNotEmpty);
+    final res = await GroupAvatarPicker.pickGroupAvatar(
+      context,
+      canRemove: hasExisting,
     );
-    if (!mounted || rawUrl != widget.rawUrl.trim()) return;
-
+    if (res == null || !mounted) return;
     setState(() {
-      _resolvedPath = cached ?? networkUrl;
-      _isResolving = false;
+      if (res.removed) {
+        _newAvatarFile = null;
+        _removeAvatar = true;
+      } else if (res.file != null) {
+        _newAvatarFile = res.file;
+        _removeAvatar = false;
+      }
     });
   }
 
-  @override
-  Widget build(BuildContext context) {
-    if (_isResolving) {
-      return _MediaThumbnailShimmer(controller: _shimmerController);
+  Future<void> _save() async {
+    final name = _nameController.text.trim();
+    if (name.isEmpty || name.length > 80) {
+      AppToast.show(
+        'Group name must be between 1 and 80 characters.',
+        isError: true,
+      );
+      return;
+    }
+    final desc = _descController.text.trim();
+    if (desc.length > 500) {
+      AppToast.show('Description max length is 500 characters.', isError: true);
+      return;
     }
 
-    if (_resolvedPath == null) return const _MediaThumbnailUnavailable();
-
-    final path = _resolvedPath!;
-    final isLocal = !path.startsWith('http://') && !path.startsWith('https://');
-    final image = isLocal
-        ? Image.file(
-            File(path),
-            fit: BoxFit.cover,
-            cacheWidth: 240,
-            errorBuilder: (_, __, ___) => const _MediaThumbnailUnavailable(),
-          )
-        : Image.network(
-            path,
-            headers: ServerApiService.instance.authToken != null
-                ? {
-                    'Authorization':
-                        'Bearer ${ServerApiService.instance.authToken}',
-                  }
-                : null,
-            fit: BoxFit.cover,
-            cacheWidth: 240,
-            gaplessPlayback: true,
-            loadingBuilder: (_, child, loadingProgress) =>
-                loadingProgress == null
-                ? child
-                : _MediaThumbnailShimmer(controller: _shimmerController),
-            errorBuilder: (_, __, ___) => const _MediaThumbnailUnavailable(),
-          );
-
-    return SizedBox.expand(child: image);
+    setState(() => _saving = true);
+    try {
+      final updated = await ServerApiService.instance.updateGroup(
+        chatId: widget.chatId,
+        groupName: name,
+        description: desc,
+        joinMode: _joinMode,
+        groupAvatarFile: _newAvatarFile,
+        removeAvatar: _removeAvatar,
+      );
+      if (!mounted) return;
+      AppToast.show('Group updated');
+      Navigator.of(context).pop(updated);
+    } on ApiException catch (e) {
+      AppToast.show(e.message, isError: true);
+    } catch (e) {
+      AppToast.show(AppToast.userFriendlyMessage(e), isError: true);
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
   }
-}
-
-class _MediaThumbnailShimmer extends StatelessWidget {
-  final Animation<double> controller;
-
-  const _MediaThumbnailShimmer({required this.controller});
 
   @override
   Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: controller,
-      builder: (context, _) => ShaderMask(
-        blendMode: BlendMode.srcATop,
-        shaderCallback: (bounds) => LinearGradient(
-          begin: Alignment(-1.5 + (controller.value * 3), -0.3),
-          end: Alignment(-0.5 + (controller.value * 3), 0.3),
-          colors: const [
-            Color(0xFFE3E6EA),
-            Color(0xFFF7F8FA),
-            Color(0xFFE3E6EA),
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final sheetBg = isDark ? AppTheme.darkSurface : const Color(0xFFF2F2F7);
+    final cardBg = isDark ? const Color(0xFF2C2C2E) : Colors.white;
+    final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+
+    final existingAvatar = _removeAvatar ? null : widget.details.groupAvatar;
+
+    return Container(
+      decoration: BoxDecoration(
+        color: sheetBg,
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(26)),
+      ),
+      padding: EdgeInsets.fromLTRB(20, 12, 20, 20 + bottomInset),
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Center(
+              child: Container(
+                width: 36,
+                height: 4,
+                margin: const EdgeInsets.only(bottom: 14),
+                decoration: BoxDecoration(
+                  color: AppTheme.subtitleGrey.withValues(alpha: 0.35),
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+            ),
+            Row(
+              children: [
+                TextButton(
+                  onPressed: _saving ? null : () => Navigator.pop(context),
+                  child: const Text('Cancel'),
+                ),
+                const Expanded(
+                  child: Text(
+                    'Edit Group',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
+                  ),
+                ),
+                TextButton(
+                  onPressed:
+                      _saving || _nameController.text.trim().isEmpty
+                      ? null
+                      : _save,
+                  child: _saving
+                      ? const CupertinoActivityIndicator()
+                      : const Text(
+                          'Save',
+                          style: TextStyle(fontWeight: FontWeight.w700),
+                        ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Center(
+              child: GestureDetector(
+                onTap: _pickPhoto,
+                child: Stack(
+                  alignment: Alignment.bottomRight,
+                  children: [
+                    _newAvatarFile != null
+                        ? ClipOval(
+                            child: Image.file(
+                              _newAvatarFile!,
+                              width: 84,
+                              height: 84,
+                              fit: BoxFit.cover,
+                            ),
+                          )
+                        : IosAvatar(
+                            name: _nameController.text.trim().isNotEmpty
+                                ? _nameController.text.trim()
+                                : 'Group',
+                            imagePath: existingAvatar,
+                            size: 84,
+                          ),
+                    Container(
+                      padding: const EdgeInsets.all(6),
+                      decoration: BoxDecoration(
+                        color: AppTheme.primaryColor,
+                        shape: BoxShape.circle,
+                        border: Border.all(color: sheetBg, width: 2),
+                      ),
+                      child: const Icon(
+                        CupertinoIcons.camera_fill,
+                        size: 14,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 16),
+            Container(
+              decoration: BoxDecoration(
+                color: cardBg,
+                borderRadius: BorderRadius.circular(16),
+              ),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+              child: Column(
+                children: [
+                  TextField(
+                    controller: _nameController,
+                    maxLength: 80,
+                    decoration: const InputDecoration(
+                      labelText: 'Group Name',
+                      border: InputBorder.none,
+                      counterText: '',
+                    ),
+                  ),
+                  const Divider(height: 1),
+                  TextField(
+                    controller: _descController,
+                    maxLength: 500,
+                    maxLines: 3,
+                    minLines: 1,
+                    decoration: const InputDecoration(
+                      labelText: 'Description (optional)',
+                      border: InputBorder.none,
+                      counterText: '',
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 14),
+            Container(
+              decoration: BoxDecoration(
+                color: cardBg,
+                borderRadius: BorderRadius.circular(16),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Padding(
+                    padding: EdgeInsets.fromLTRB(16, 12, 16, 4),
+                    child: Text(
+                      'Join Mode',
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                        color: AppTheme.subtitleGrey,
+                      ),
+                    ),
+                  ),
+                  RadioListTile<String>(
+                    value: 'anyone',
+                    groupValue: _joinMode,
+                    activeColor: AppTheme.primaryColor,
+                    title: const Text('Anyone with the QR/link'),
+                    subtitle: const Text(
+                      'Users join immediately after scanning',
+                      style: TextStyle(fontSize: 12),
+                    ),
+                    onChanged: (v) => setState(() => _joinMode = v ?? 'anyone'),
+                  ),
+                  const Divider(height: 1, indent: 16, endIndent: 16),
+                  RadioListTile<String>(
+                    value: 'approval',
+                    groupValue: _joinMode,
+                    activeColor: AppTheme.primaryColor,
+                    title: const Text('Admin approval required'),
+                    subtitle: const Text(
+                      'Admins approve requests before joining',
+                      style: TextStyle(fontSize: 12),
+                    ),
+                    onChanged: (v) =>
+                        setState(() => _joinMode = v ?? 'approval'),
+                  ),
+                ],
+              ),
+            ),
           ],
-          stops: const [0.0, 0.48, 1.0],
-        ).createShader(bounds),
-        child: const ColoredBox(color: Color(0xFFE3E6EA)),
+        ),
       ),
     );
   }
 }
 
-class _MediaThumbnailUnavailable extends StatelessWidget {
-  const _MediaThumbnailUnavailable();
+class _AddMembersSheet extends StatefulWidget {
+  final Set<int> existingMemberIds;
+
+  const _AddMembersSheet({required this.existingMemberIds});
+
+  @override
+  State<_AddMembersSheet> createState() => _AddMembersSheetState();
+}
+
+class _AddMembersSheetState extends State<_AddMembersSheet> {
+  final TextEditingController _searchController = TextEditingController();
+  final Set<int> _selectedIds = <int>{};
+  List<UserModel> _allUsers = [];
+  List<UserModel> _users = [];
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _searchController.addListener(_applyFilter);
+    _loadMyContacts();
+  }
+
+  @override
+  void dispose() {
+    _searchController.removeListener(_applyFilter);
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  void _applyFilter() {
+    if (!mounted) return;
+    final query = _searchController.text.trim().toLowerCase();
+    setState(() {
+      if (query.isEmpty) {
+        _users = _allUsers;
+      } else {
+        _users = _allUsers
+            .where(
+              (u) =>
+                  u.name.toLowerCase().contains(query) ||
+                  (u.phone?.toLowerCase().contains(query) ?? false) ||
+                  (u.email?.toLowerCase().contains(query) ?? false),
+            )
+            .toList();
+      }
+    });
+  }
+
+  Future<void> _loadMyContacts() async {
+    setState(() => _loading = true);
+    try {
+      final contacts = await ServerChatManager.instance.getMyContactUsers(
+        excludeIds: widget.existingMemberIds,
+      );
+      if (!mounted) return;
+      _allUsers = contacts;
+      _loading = false;
+      _applyFilter();
+    } catch (_) {
+      if (mounted) {
+        setState(() => _loading = false);
+      }
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
-    return const ColoredBox(
-      color: Color(0xFFE9E9EF),
-      child: Center(
-        child: Icon(
-          CupertinoIcons.photo,
-          size: 22,
-          color: AppTheme.subtitleGrey,
-        ),
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final sheetBg = isDark ? AppTheme.darkSurface : Colors.white;
+    final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+
+    return Container(
+      height: MediaQuery.sizeOf(context).height * 0.78,
+      decoration: BoxDecoration(
+        color: sheetBg,
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      padding: EdgeInsets.only(bottom: bottomInset),
+      child: Column(
+        children: [
+          Container(
+            width: 36,
+            height: 4,
+            margin: const EdgeInsets.only(top: 10, bottom: 6),
+            decoration: BoxDecoration(
+              color: AppTheme.subtitleGrey.withValues(alpha: 0.35),
+              borderRadius: BorderRadius.circular(2),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 6, 16, 10),
+            child: Row(
+              children: [
+                TextButton(
+                  onPressed: () => Navigator.pop(context),
+                  child: const Text('Cancel'),
+                ),
+                const Expanded(
+                  child: Text(
+                    'Add Members',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
+                  ),
+                ),
+                TextButton(
+                  onPressed: _selectedIds.isEmpty
+                      ? null
+                      : () => Navigator.pop(context, _selectedIds.toList()),
+                  child: Text(
+                    _selectedIds.isEmpty
+                        ? 'Add'
+                        : 'Add (${_selectedIds.length})',
+                    style: const TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+            child: TextField(
+              controller: _searchController,
+              decoration: InputDecoration(
+                hintText: 'Search contacts...',
+                prefixIcon: const Icon(CupertinoIcons.search, size: 18),
+                filled: true,
+                fillColor: isDark
+                    ? Colors.white.withValues(alpha: 0.07)
+                    : const Color(0xFFF2F2F7),
+                isDense: true,
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  borderSide: BorderSide.none,
+                ),
+              ),
+            ),
+          ),
+          Expanded(
+            child: _loading
+                ? const Center(child: CupertinoActivityIndicator())
+                : _users.isEmpty
+                ? Center(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 24),
+                      child: Text(
+                        _searchController.text.trim().isNotEmpty
+                            ? 'No matching contacts found.'
+                            : 'No other contacts available to add.',
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(color: AppTheme.subtitleGrey),
+                      ),
+                    ),
+                  )
+                : ListView.builder(
+                    itemCount: _users.length,
+                    itemBuilder: (context, index) {
+                      final user = _users[index];
+                      final checked = _selectedIds.contains(user.id);
+                      return CheckboxListTile(
+                        value: checked,
+                        activeColor: AppTheme.primaryColor,
+                        title: Text(user.name),
+                        subtitle: user.isOnline
+                            ? const Text(
+                                'Online',
+                                style: TextStyle(
+                                  color: Colors.green,
+                                  fontSize: 12.5,
+                                ),
+                              )
+                            : null,
+                        secondary: IosAvatar(
+                          name: user.name,
+                          imagePath: user.avatar,
+                          isOnline: user.isOnline,
+                          size: 42,
+                        ),
+                        onChanged: (val) => setState(() {
+                          if (val == true) {
+                            _selectedIds.add(user.id);
+                          } else {
+                            _selectedIds.remove(user.id);
+                          }
+                        }),
+                      );
+                    },
+                  ),
+          ),
+        ],
       ),
     );
   }

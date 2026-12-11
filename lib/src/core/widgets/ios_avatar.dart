@@ -8,7 +8,6 @@ import 'package:securecalc/src/core/theme/app_theme.dart';
 import 'package:securecalc/src/features/chat/domain/services/attachment_cache_service.dart';
 import 'package:securecalc/src/features/chat/domain/services/server_api_service.dart';
 
-/// Opens a full screen profile picture viewer showing the full square/rectangular image with zoom.
 void showFullProfilePictureDialog(
   BuildContext context, {
   required String name,
@@ -274,10 +273,17 @@ class _FullNetworkImageState extends State<_FullNetworkImage> {
 }
 
 String? resolveAvatarUrl(String? raw) {
-  if (raw == null || raw.trim().isEmpty) {
+  if (raw == null) {
     return null;
   }
   final trimmed = raw.trim();
+  if (trimmed.isEmpty) {
+    return null;
+  }
+  final lower = trimmed.toLowerCase();
+  if (lower == 'null' || lower == 'undefined') {
+    return null;
+  }
   if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
     return trimmed;
   }
@@ -329,6 +335,7 @@ class IosAvatar extends StatelessWidget {
   final bool isOnline;
   final double size;
   final bool showOnline;
+  final bool isGroup;
 
   const IosAvatar({
     super.key,
@@ -337,6 +344,7 @@ class IosAvatar extends StatelessWidget {
     this.isOnline = false,
     this.size = 52,
     this.showOnline = true,
+    this.isGroup = false,
   });
 
   @override
@@ -344,6 +352,7 @@ class IosAvatar extends StatelessWidget {
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
     final badgeSize = size > 44 ? 14.0 : 10.0;
+    final effectiveShowOnline = showOnline && !isGroup;
 
     final resolvedImage = resolveAvatarUrl(imagePath);
     final hasNetworkImage = resolvedImage != null &&
@@ -354,7 +363,10 @@ class IosAvatar extends StatelessWidget {
     final baseColor = _getDeterministicColor(name);
     final cleanName = name.trim();
     final initials = _getInitials(cleanName);
-    final showPersonIcon = cleanName.isEmpty || initials == '?' || cleanName.startsWith('User #');
+    final showFallbackIcon =
+        cleanName.isEmpty ||
+        initials == '?' ||
+        (!isGroup && cleanName.startsWith('User #'));
 
     final fallbackInitials = Container(
       width: size,
@@ -378,9 +390,9 @@ class IosAvatar extends StatelessWidget {
         ],
       ),
       alignment: Alignment.center,
-      child: showPersonIcon
+      child: showFallbackIcon
           ? Icon(
-              Icons.person_rounded,
+              isGroup ? Icons.group_rounded : Icons.person_rounded,
               color: Colors.white,
               size: size * 0.54,
             )
@@ -395,7 +407,9 @@ class IosAvatar extends StatelessWidget {
             ),
     );
 
-    final isBot = name.contains('Calnox AI') || name.contains('AI Assistant');
+    final isBot =
+        !isGroup &&
+        (name.contains('Calnox AI') || name.contains('AI Assistant'));
 
     Widget avatarWidget;
 
@@ -453,7 +467,7 @@ class IosAvatar extends StatelessWidget {
         clipBehavior: Clip.none,
         children: [
           avatarWidget,
-          if (showOnline && isOnline)
+          if (effectiveShowOnline && isOnline)
             Positioned(
               right: 0,
               bottom: 0,

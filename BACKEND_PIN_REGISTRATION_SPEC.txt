@@ -1,0 +1,370 @@
+================================================================================
+BACKEND SPECIFICATION: DEVICE REGISTRATION & PIN SYNC FLOW
+Project: SecureCalc (iOS & Android)
+Base API: https://synqerp.com/calculatorchat/api
+================================================================================
+
+GOAL
+----
+Replace the app's hardcoded local fallback PIN ("1234") with a proper
+device-bound registration & PIN persistence flow:
+
+1. New device (`device_key` not registered):
+   App calls `POST /auth/check-device` once -> backend responds
+   `is_registered: false` -> app prompts user to set a PIN and calls
+   `POST /auth/device-register` with `{ device_key, pin_hash, pin_salt }`.
+2. Existing device after uninstall & reinstall:
+   The app's `device_key` (Widevine ID on Android, Keychain ID on iOS) survives
+   uninstall/reinstall. App calls `POST /auth/check-device` once -> backend
+   responds `is_registered: true, has_pin: true` along with `pin_hash`,
+   `pin_salt`, `token`, and `user` -> app caches credentials locally and opens
+   the Calculator screen directly. User unlocks with their previously set PIN.
+3. Normal subsequent app launches:
+   App verifies the PIN 100% locally against the cached `pin_hash` & `pin_salt`
+   and opens the Calculator immediately WITHOUT calling any API.
+
+IMPORTANT SECURITY DESIGN:
+- The backend NEVER receives or stores the plain-text PIN.
+- The client generates a 16-byte random hex `pin_salt` and computes:
+    pin_hash = SHA256(pin_salt + ":" + pin)   // 64-char lowercase hex
+- The backend stores `pin_hash` and `pin_salt` as strings and returns them on
+  `POST /auth/check-device` (and `POST /auth/device-login` / `swap-device`) so
+  the reinstalled app can verify calculator PIN entries offline.
+
+
+--------------------------------------------------------------------------------
+1. DATABASE SCHEMA CHANGES
+--------------------------------------------------------------------------------
+Update the `users` table (or whichever table stores `device_key`):
+
+  ALTER TABLE users
+    ADD COLUMN pin_hash VARCHAR(128) NULL,
+    ADD COLUMN pin_salt VARCHAR(64) NULL,
+    ADD COLUMN duress_pin_hash VARCHAR(128) NULL,
+    ADD COLUMN pin_updated_at TIMESTAMP NULL;
+
+Notes:
+- Ensure `device_key` has a UNIQUE index so one `device_key` maps to a single
+  account record.
+- Existing/legacy users created before this update will have `pin_hash = NULL`
+  and `pin_salt = NULL`. The API handles them gracefully via `has_pin: false`.
+
+
+--------------------------------------------------------------------------------
+2. API ENDPOINTS SPECIFICATION
+--------------------------------------------------------------------------------
+All responses should follow the existing JSON envelope format:
+  { "status": <http_code>, "message": "...", "data": { ... } }
+
+
+--------------------------------------------------------------------------------
+2.1 POST /auth/check-device  (Public, Rate-Limited)
+--------------------------------------------------------------------------------
+Purpose:
+Called ONCE on fresh install or after reinstall (when local app storage is
+empty) to check if `device_key` is already registered and has a PIN.
+
+Request Headers:
+  Content-Type: application/json
+  Accept: application/json
+
+Request Body:
+  {
+    "device_key": "samsungsm-s918b_a1b2c3d4e5f6"
+  }
+
+Validation:
+- `device_key` is required and non-empty (return 400 if missing).
+
+Case A — Device IS registered AND `pin_hash` IS NOT NULL (200 OK):
+  {
+    "status": 200,
+    "data": {
+      "is_registered": true,
+      "has_pin": true,
+      "pin_hash": "8f3c...a91e",
+      "pin_salt": "4d9a...11f0",
+      "duress_pin_hash": "9c2b...7712",   // or null if not set
+      "token": "<jwt_access_token>",
+      "user": {
+        "id": 42,
+        "name": "User #42",
+        "phone": null,
+        "email": null,
+        "avatar": null,
+        "public_key": "..."
+      }
+    }
+  }
+
+Case B — Device IS registered BUT `pin_hash` IS NULL (Legacy user) (200 OK):
+  {
+    "status": 200,
+    "data": {
+      "is_registered": true,
+      "has_pin": false,
+      "pin_hash": null,
+      "pin_salt": null,
+      "duress_pin_hash": null,
+      "token": "<jwt_access_token>",
+      "user": {
+        "id": 42,
+        "name": "User #42"
+      }
+    }
+  }
+  (Frontend will prompt the legacy user to set a PIN once and call `PUT /auth/pin`.)
+
+Case C — Device is NOT registered (New device) (200 OK):
+  {
+    "status": 200,
+    "data": {
+      "is_registered": false,
+      "has_pin": false
+    }
+  }
+  NOTE: Do NOT auto-create a user row inside `/auth/check-device`. This endpoint
+  must be strictly read-only (except updating `last_seen_at` if existing).
+
+
+--------------------------------------------------------------------------------
+2.2 POST /auth/device-register  (Public)
+--------------------------------------------------------------------------------
+Purpose:
+Called when a new device completes the first-time PIN setup screen. Creates the
+account bound to `device_key` and stores its initial `pin_hash` & `pin_salt`.
+
+Request Headers:
+  Content-Type: application/json
+  Accept: application/json
+
+Request Body:
+  {
+    "device_key": "samsungsm-s918b_a1b2c3d4e5f6",
+    "pin_hash": "8f3c...a91e",
+    "pin_salt": "4d9a...11f0",
+    "duress_pin_hash": null,              // optional
+    "public_key": "<e2e_public_key>"      // optional
+  }
+
+Validation & Logic:
+1. Validate `device_key`, `pin_hash`, and `pin_salt` are non-empty strings
+   (return 400 Bad Request if missing).
+2. Look up user by `device_key`:
+   - If user exists AND `pin_hash IS NOT NULL`:
+     Return 409 Conflict:
+     {
+       "status": 409,
+       "message": "Device is already registered."
+     }
+     (CRITICAL: Never overwrite an existing user's PIN from a public endpoint.)
+   - If user exists AND `pin_hash IS NULL` (race/legacy):
+     Save `pin_hash`, `pin_salt`, `duress_pin_hash`, `pin_updated_at = NOW()`.
+   - If user does not exist:
+     Create new user row with `device_key`, `pin_hash`, `pin_salt`,
+     `duress_pin_hash`, `public_key` (if provided), `pin_updated_at = NOW()`.
+3. Issue JWT `token` and return user object.
+
+Success Response (201 Created or 200 OK):
+  {
+    "status": 201,
+    "data": {
+      "is_registered": true,
+      "has_pin": true,
+      "token": "<jwt_access_token>",
+      "user": {
+        "id": 43,
+        "name": "User #43",
+        "phone": null,
+        "email": null,
+        "avatar": null,
+        "public_key": "..."
+      }
+    }
+  }
+
+
+--------------------------------------------------------------------------------
+2.3 PUT /auth/pin  (Authenticated)
+--------------------------------------------------------------------------------
+Purpose:
+1. Used when a user changes their Vault PIN in Personal Settings.
+2. Also used when a legacy user (`has_pin: false`) sets their initial PIN.
+
+Request Headers:
+  Authorization: Bearer <jwt_access_token>
+  Content-Type: application/json
+
+Request Body:
+  {
+    "current_pin_hash": "8f3c...a91e",    // Required if user already has a PIN; null/omitted if legacy user setting first PIN
+    "new_pin_hash": "a1b2...99ff",
+    "new_pin_salt": "77cc...00aa"
+  }
+
+Validation & Logic:
+1. Validate `new_pin_hash` and `new_pin_salt` are non-empty (400 if invalid).
+2. If authenticated user ALREADY has `user.pin_hash != NULL`:
+   - Require `current_pin_hash` in request body.
+   - Compare `current_pin_hash` with `user.pin_hash` using constant-time
+     comparison (e.g., `crypto.timingSafeEqual` in Node.js).
+   - If mismatch -> return 401 Unauthorized:
+     { "status": 401, "message": "Current PIN is incorrect." }
+3. If `user.pin_hash == NULL` (legacy account setting PIN for the first time):
+   - Allow setting `new_pin_hash` and `new_pin_salt` without `current_pin_hash`.
+4. Update DB:
+   - `pin_hash = new_pin_hash`
+   - `pin_salt = new_pin_salt`
+   - `pin_updated_at = NOW()`
+
+Success Response (200 OK):
+  {
+    "status": 200,
+    "message": "PIN updated successfully.",
+    "data": {
+      "has_pin": true,
+      "pin_updated_at": "2026-12-07T05:45:00.000Z"
+    }
+  }
+
+
+--------------------------------------------------------------------------------
+2.4 PUT /auth/duress-pin  (Authenticated — Recommended)
+--------------------------------------------------------------------------------
+Purpose:
+Saves/updates the emergency decoy (duress) PIN hash so it also persists across
+uninstall/reinstall. (Client hashes duress PIN using the same `pin_salt`.)
+
+Request Headers:
+  Authorization: Bearer <jwt_access_token>
+  Content-Type: application/json
+
+Request Body:
+  {
+    "current_pin_hash": "8f3c...a91e",    // Hash of current REAL Vault PIN
+    "duress_pin_hash": "9c2b...7712"
+  }
+
+Validation & Logic:
+1. Verify `current_pin_hash` matches `user.pin_hash` (constant-time compare).
+   Return 401 if invalid.
+2. Ensure `duress_pin_hash !== user.pin_hash` (return 400 if same as real PIN).
+3. Update `duress_pin_hash` in DB.
+
+Success Response (200 OK):
+  {
+    "status": 200,
+    "message": "Duress PIN updated successfully."
+  }
+
+
+--------------------------------------------------------------------------------
+2.5 UPDATE EXISTING: POST /auth/device-login  (Backward Compatibility)
+--------------------------------------------------------------------------------
+Purpose:
+Keep `POST /auth/device-login` working for existing app versions AND for silent
+re-authentication after manual logout.
+
+Required Update:
+Include PIN metadata in the existing response payload:
+  {
+    "status": 200,
+    "data": {
+      "token": "<jwt_access_token>",
+      "has_pin": true,                    // boolean: user.pin_hash != null
+      "pin_hash": "<pin_hash_or_null>",
+      "pin_salt": "<pin_salt_or_null>",
+      "duress_pin_hash": "<or_null>",
+      "user": { ... }
+    }
+  }
+
+
+--------------------------------------------------------------------------------
+2.6 UPDATE EXISTING: POST /auth/swap-device  (Backup Restore)
+--------------------------------------------------------------------------------
+Purpose:
+Currently migrates account data from `old_device_key` to `new_device_key`.
+
+Required Update:
+1. Copy `pin_hash`, `pin_salt`, `duress_pin_hash`, and `pin_updated_at` from
+   the old device account to `new_device_key`.
+2. Return `pin_hash`, `pin_salt`, `duress_pin_hash`, and `has_pin` alongside
+   `token` and `user` in the response so the new device immediately syncs the
+   restored PIN locally.
+
+
+--------------------------------------------------------------------------------
+2.7 DELETE /auth/account  (Authenticated)
+--------------------------------------------------------------------------------
+Purpose:
+When the user selects "Delete Account & Data" in Vault Settings, the client
+calls this endpoint so the device is no longer recognized as registered.
+
+Request Headers:
+  Authorization: Bearer <jwt_access_token>
+
+Logic:
+- Delete the user/device record (or clear `device_key`, `pin_hash`, `pin_salt`,
+  `duress_pin_hash`, and revoke active tokens/FCM tokens).
+- Subsequent `POST /auth/check-device` with the same `device_key` must return
+  `is_registered: false` so the user sets up a fresh account & PIN.
+
+Success Response (200 OK):
+  {
+    "status": 200,
+    "message": "Account deleted successfully."
+  }
+
+
+--------------------------------------------------------------------------------
+3. SECURITY & RATE-LIMITING REQUIREMENTS
+--------------------------------------------------------------------------------
+1. Rate Limiting:
+   - `POST /auth/check-device`: Limit per IP (e.g., max 20 requests / minute)
+     to prevent device_key enumeration.
+   - `POST /auth/device-register`: Limit per IP (e.g., max 10 requests / minute).
+   - `PUT /auth/pin` & `PUT /auth/duress-pin`: Limit per user (e.g., max 5
+     failed attempts per 15 minutes; return 429 Too Many Requests on excess).
+2. Constant-Time Comparison:
+   - Always use constant-time string/buffer comparison when checking
+     `current_pin_hash` against `user.pin_hash`.
+3. Never Log Sensitive Hashes/Tokens:
+   - Do not log request bodies or `pin_hash`/`pin_salt`/`token` in server logs.
+
+
+--------------------------------------------------------------------------------
+4. BACKEND VERIFICATION CHECKLIST (POSTMAN / CURL)
+--------------------------------------------------------------------------------
+[ ] 1. New device check:
+       POST /auth/check-device { "device_key": "test_new_device_001" }
+       -> Returns 200 with { is_registered: false, has_pin: false }.
+       -> Confirm NO row was created in DB.
+[ ] 2. New device registration:
+       POST /auth/device-register { device_key, pin_hash, pin_salt }
+       -> Returns 201 with { is_registered: true, has_pin: true, token, user }.
+[ ] 3. Duplicate registration blocked:
+       POST /auth/device-register with same `device_key` again
+       -> Returns 409 Conflict (existing PIN is NOT overwritten).
+[ ] 4. Reinstall check on registered device:
+       POST /auth/check-device { "device_key": "test_new_device_001" }
+       -> Returns 200 with { is_registered: true, has_pin: true, pin_hash,
+          pin_salt, token, user }.
+[ ] 5. Change PIN with wrong current_pin_hash:
+       PUT /auth/pin with invalid `current_pin_hash`
+       -> Returns 401 Unauthorized.
+[ ] 6. Change PIN with valid current_pin_hash:
+       PUT /auth/pin with valid `current_pin_hash`, `new_pin_hash`, `new_pin_salt`
+       -> Returns 200 OK. Subsequent /auth/check-device returns the NEW
+          `pin_hash` & `pin_salt`.
+[ ] 7. Legacy device without PIN:
+       Simulate user row with `device_key` set and `pin_hash = NULL`.
+       -> POST /auth/check-device returns { is_registered: true, has_pin: false,
+          token, user }.
+       -> PUT /auth/pin without `current_pin_hash` succeeds and sets initial PIN.
+[ ] 8. Swap device migration:
+       POST /auth/swap-device preserves and returns `pin_hash` & `pin_salt`.
+[ ] 9. Account deletion:
+       DELETE /auth/account -> subsequent POST /auth/check-device returns
+       { is_registered: false, has_pin: false }.
+================================================================================

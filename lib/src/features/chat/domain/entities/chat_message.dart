@@ -1,4 +1,4 @@
-enum MessageStatus { sending, sent, delivered, read }
+enum MessageStatus { sending, sent, delivered, read, failed }
 
 /// Domain entity representing a chat message.
 class ChatMessage {
@@ -11,8 +11,11 @@ class ChatMessage {
   final String? fileName;
   final bool isRead;
   final bool isDelivered;
-  final String status; // 'sending', 'sent', 'delivered', 'read'
+  final String status; // 'sending', 'queued', 'failed', 'sent', 'delivered', 'read'
   final DateTime? deliveredAt;
+  final DateTime? readAt;
+  final String? clientId;
+  final bool allDelivered;
   final bool isEdited;
   final bool isDeleted;
   final bool isSaved;
@@ -30,13 +33,21 @@ class ChatMessage {
 
   MessageStatus get messageStatus {
     final s = status.toLowerCase().trim();
-    if (s == 'read' || isRead) return MessageStatus.read;
-    if (s == 'delivered' || isDelivered) return MessageStatus.delivered;
-    if (s == 'sending' || id.startsWith('local_')) return MessageStatus.sending;
+    if (s == 'failed') return MessageStatus.failed;
+    if (s == 'read' || s == 'seen' || isRead) return MessageStatus.read;
+    if ((s == 'delivered' || isDelivered) && allDelivered) {
+      return MessageStatus.delivered;
+    }
+    if (s == 'sending' || s == 'queued' || id.startsWith('local_')) {
+      return MessageStatus.sending;
+    }
     return MessageStatus.sent;
   }
 
+  bool get isSystemMessage => msgType == 'system' || type == 'system';
+
   bool get hasMedia {
+    if (isSystemMessage) return false;
     final t = type.toLowerCase().trim();
     if (t == 'text' || t == 'text/plain' || t == 'call') return false;
     return mediaUrl != null && mediaUrl!.trim().isNotEmpty;
@@ -45,10 +56,11 @@ class ChatMessage {
   bool get isMedia => hasMedia;
 
   bool get isCallMessage =>
-      type == 'call' ||
-      msgType == 'call' ||
-      callStatus != null ||
-      callId != null;
+      !isSystemMessage &&
+      (type == 'call' ||
+          msgType == 'call' ||
+          callStatus != null ||
+          callId != null);
 
   bool get isMissedCall {
     final s = (callStatus ?? '').toLowerCase().trim();
@@ -66,6 +78,9 @@ class ChatMessage {
 
   String get previewText {
     final cleanContent = content.trim();
+    if (isSystemMessage) {
+      return cleanContent.isNotEmpty ? cleanContent : 'Group update';
+    }
     if ((cleanContent.startsWith('{') && (cleanContent.contains('"latitude"') || cleanContent.contains('"location_id"'))) ||
         type == 'location' ||
         type == 'live_location' ||
@@ -165,6 +180,9 @@ class ChatMessage {
     this.isDelivered = false,
     this.status = 'sent',
     this.deliveredAt,
+    this.readAt,
+    this.clientId,
+    this.allDelivered = true,
     this.isEdited = false,
     this.isDeleted = false,
     this.isSaved = false,
@@ -193,6 +211,9 @@ class ChatMessage {
     bool? isDelivered,
     String? status,
     DateTime? deliveredAt,
+    DateTime? readAt,
+    String? clientId,
+    bool? allDelivered,
     bool? isEdited,
     bool? isDeleted,
     bool? isSaved,
@@ -209,16 +230,42 @@ class ChatMessage {
     int? callDuration,
   }) {
     // Status can only move forward: sending (0) -> sent (1) -> delivered (2) -> read (3)
-    final newStatusStr = status ?? this.status;
-    final currentRank = _statusRank(this.status);
-    final newRank = _statusRank(newStatusStr);
-    final finalStatus = newRank >= currentRank ? newStatusStr : this.status;
+    // Special case: 'failed' can supersede 'sending' when local upload/send fails.
+    final nextId = id ?? this.id;
+    final nextAllDelivered = allDelivered ?? this.allDelivered;
 
-    final newIsRead = isRead ?? this.isRead || finalStatus == 'read';
-    final newIsDelivered = isDelivered ?? this.isDelivered || finalStatus == 'delivered' || newIsRead;
+    final currentEffectiveStatus = (this.isRead || _statusRank(this.status) == 3)
+        ? 'read'
+        : ((this.isDelivered && this.allDelivered) || _statusRank(this.status) == 2
+            ? 'delivered'
+            : this.status);
+
+    var requestedStatus = status ?? this.status;
+    if (isRead == true) {
+      requestedStatus = 'read';
+    } else if (isDelivered == true && nextAllDelivered && _statusRank(requestedStatus) < 2) {
+      requestedStatus = 'delivered';
+    }
+
+    // Group messages with allDelivered == false must not be promoted to delivered
+    if (!nextAllDelivered && _statusRank(requestedStatus) == 2) {
+      requestedStatus = 'sent';
+    }
+
+    final currentRank = _statusRank(currentEffectiveStatus);
+    final newRank = _statusRank(requestedStatus);
+    final bool allowFailedTransition =
+        requestedStatus.toLowerCase().trim() == 'failed' && currentRank == 0;
+    final finalStatus = allowFailedTransition
+        ? 'failed'
+        : (newRank >= currentRank ? requestedStatus : currentEffectiveStatus);
+
+    final newIsRead = (isRead ?? this.isRead) || _statusRank(finalStatus) == 3;
+    final newIsDelivered = newIsRead ||
+        (nextAllDelivered && ((isDelivered ?? this.isDelivered) || _statusRank(finalStatus) >= 2));
 
     return ChatMessage(
-      id: id ?? this.id,
+      id: nextId,
       senderId: senderId ?? this.senderId,
       content: content ?? this.content,
       timestamp: timestamp ?? this.timestamp,
@@ -227,8 +274,15 @@ class ChatMessage {
       fileName: fileName ?? this.fileName,
       isRead: newIsRead,
       isDelivered: newIsDelivered,
-      status: finalStatus,
+      status: newIsRead
+          ? 'read'
+          : (newIsDelivered
+              ? 'delivered'
+              : (finalStatus == 'delivered' ? 'sent' : finalStatus)),
       deliveredAt: deliveredAt ?? this.deliveredAt,
+      readAt: readAt ?? this.readAt,
+      clientId: clientId ?? this.clientId,
+      allDelivered: nextAllDelivered || newIsDelivered,
       isEdited: isEdited ?? this.isEdited,
       isDeleted: isDeleted ?? this.isDeleted,
       isSaved: isSaved ?? this.isSaved,
@@ -246,6 +300,95 @@ class ChatMessage {
     );
   }
 
+  /// Monotonic one-way merge with a newer or server snapshot [incoming],
+  /// guaranteeing ticks never downgrade from `read` -> `delivered` -> `sent`.
+  ChatMessage mergeOneWay(ChatMessage incoming) {
+    final incomingRank = _effectiveRank(incoming);
+    final currentRank = _effectiveRank(this);
+
+    final mergedIsRead = isRead || incoming.isRead || incomingRank == 3 || currentRank == 3;
+    final mergedAllDelivered = mergedIsRead ||
+        (allDelivered && isDelivered) ||
+        (incoming.allDelivered && incoming.isDelivered) ||
+        incoming.allDelivered;
+    final mergedIsDelivered = mergedIsRead ||
+        (isDelivered && allDelivered) ||
+        (incoming.isDelivered && incoming.allDelivered);
+
+    final String mergedStatus;
+    if (mergedIsRead) {
+      mergedStatus = 'read';
+    } else if (mergedIsDelivered) {
+      mergedStatus = 'delivered';
+    } else if (incomingRank >= currentRank) {
+      mergedStatus = incoming.status == 'delivered' ? 'sent' : incoming.status;
+    } else {
+      mergedStatus = status == 'delivered' ? 'sent' : status;
+    }
+
+    return incoming.copyWith(
+      content: (incoming.content.trim().isEmpty || incoming.content == '[Attachment]') &&
+              content.trim().isNotEmpty &&
+              content != '[Attachment]'
+          ? content
+          : incoming.content,
+      mediaUrl: (incoming.mediaUrl == null || incoming.mediaUrl!.isEmpty) &&
+              mediaUrl != null &&
+              mediaUrl!.isNotEmpty
+          ? mediaUrl
+          : incoming.mediaUrl,
+      fileName: (incoming.fileName == null || incoming.fileName!.isEmpty)
+          ? fileName
+          : incoming.fileName,
+      isRead: mergedIsRead,
+      isDelivered: mergedIsDelivered,
+      status: mergedStatus,
+      deliveredAt: incoming.deliveredAt ?? deliveredAt,
+      readAt: incoming.readAt ?? readAt,
+      clientId: incoming.clientId ?? clientId,
+      allDelivered: mergedAllDelivered,
+      isSaved: incoming.isSaved || isSaved,
+      isForwarded: incoming.isForwarded || isForwarded,
+    );
+  }
+
+  Map<String, dynamic> toStorageJson() => <String, dynamic>{
+        'id': id,
+        'senderId': senderId,
+        'content': content,
+        'timestamp': timestamp.millisecondsSinceEpoch,
+        'type': type,
+        'mediaUrl': mediaUrl,
+        'fileName': fileName,
+        'isRead': isRead,
+        'isDelivered': isDelivered,
+        'status': status,
+        'deliveredAt': deliveredAt?.toIso8601String(),
+        'readAt': readAt?.toIso8601String(),
+        'clientId': clientId,
+        'allDelivered': allDelivered,
+        'isEdited': isEdited,
+        'isDeleted': isDeleted,
+        'isSaved': isSaved,
+        'isForwarded': isForwarded,
+        'disappearType': disappearType,
+        'expiresAt': expiresAt?.toIso8601String(),
+        'updatedAt': updatedAt?.toIso8601String(),
+        'reaction': reaction,
+        'replyToId': replyToId,
+        'msgType': msgType,
+        'callId': callId,
+        'callType': callType,
+        'callStatus': callStatus,
+        'callDuration': callDuration,
+      };
+
+  static int _effectiveRank(ChatMessage m) {
+    if (m.isRead || _statusRank(m.status) == 3) return 3;
+    if ((m.isDelivered || _statusRank(m.status) == 2) && m.allDelivered) return 2;
+    return _statusRank(m.status);
+  }
+
   static int _statusRank(String s) {
     switch (s.toLowerCase().trim()) {
       case 'read':
@@ -256,6 +399,8 @@ class ChatMessage {
       case 'sent':
         return 1;
       case 'sending':
+      case 'queued':
+      case 'failed':
       default:
         return 0;
     }

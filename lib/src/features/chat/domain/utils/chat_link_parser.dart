@@ -188,4 +188,30 @@ class ChatLinkParser {
       isOnlyLinks: isOnlyLinks,
     );
   }
+
+  static List<Map<String, String>> buildEncryptedLinksPayload(
+    String plaintext,
+    String chatKey, {
+    String Function(String plainUrl, String key)? encryptFn,
+  }) {
+    final parsed = parse(plaintext);
+    if (!parsed.hasLinks) return const [];
+    final results = <Map<String, String>>[];
+    final seen = <String>{};
+    for (final normalized in parsed.normalizedUrls) {
+      if (!seen.add(normalized)) continue;
+      final uri = Uri.tryParse(normalized);
+      if (uri == null || uri.host.isEmpty) continue;
+      final domain = uri.host.replaceFirst(RegExp(r'^www\.'), '').toLowerCase();
+      final encUrl = encryptFn != null
+          ? encryptFn(normalized, chatKey)
+          : normalized;
+      results.add({
+        'url': encUrl,
+        'domain': domain,
+      });
+      if (results.length >= 10) break;
+    }
+    return results;
+  }
 }

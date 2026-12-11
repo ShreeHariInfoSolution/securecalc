@@ -43,6 +43,9 @@ class ChatMessageList extends StatefulWidget {
   final VoidCallback? onVoiceCallTap;
   final VoidCallback? onVideoCallTap;
   final Function(ChatMessage)? onFailedTap;
+  final Function(ChatMessage)? onResendTap;
+  final Function(ChatMessage)? onDiscardFailedTap;
+  final String? Function(ChatMessage)? failedErrorBuilder;
   final double? topInset;
   final double? bottomInset;
   final String? scrollTargetId;
@@ -85,6 +88,9 @@ class ChatMessageList extends StatefulWidget {
     this.onVoiceCallTap,
     this.onVideoCallTap,
     this.onFailedTap,
+    this.onResendTap,
+    this.onDiscardFailedTap,
+    this.failedErrorBuilder,
     this.topInset,
     this.bottomInset,
     this.scrollTargetId,
@@ -173,11 +179,13 @@ class _ChatMessageListState extends State<ChatMessageList> {
         targetIndex >= widget.messages.length) {
       return false;
     }
-    if (widget.messages[targetIndex].senderId == 'user') return false;
+    final target = widget.messages[targetIndex];
+    if (target.senderId == 'user' || target.isSystemMessage) return false;
 
     var peerCount = 0;
     for (int i = widget.messages.length - 1; i >= 0; i--) {
-      if (widget.messages[i].senderId != 'user') {
+      final m = widget.messages[i];
+      if (m.senderId != 'user' && !m.isSystemMessage) {
         peerCount++;
         if (peerCount == widget.initialUnreadCount) {
           return i == targetIndex;
@@ -185,7 +193,8 @@ class _ChatMessageListState extends State<ChatMessageList> {
       }
     }
     for (int i = 0; i < widget.messages.length; i++) {
-      if (widget.messages[i].senderId != 'user') return i == targetIndex;
+      final m = widget.messages[i];
+      if (m.senderId != 'user' && !m.isSystemMessage) return i == targetIndex;
     }
     return false;
   }
@@ -353,7 +362,7 @@ class _ChatMessageListState extends State<ChatMessageList> {
     int latestOutgoingIndex = -1;
     for (var i = widget.messages.length - 1; i >= 0; i--) {
       final m = widget.messages[i];
-      if (m.senderId == 'user' && !m.isDeleted) {
+      if (m.senderId == 'user' && !m.isDeleted && !m.isSystemMessage) {
         latestOutgoingIndex = i;
         break;
       }
@@ -426,9 +435,64 @@ class _ChatMessageListState extends State<ChatMessageList> {
                     widget.messages[messageIndex - 1].timestamp,
                     msg.timestamp,
                   );
-              final previousSender = messageIndex > 0
-                  ? widget.messages[messageIndex - 1].senderId
+
+              if (msg.isSystemMessage) {
+                Widget sysPill = Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 28,
+                    vertical: 6,
+                  ),
+                  child: Center(
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: isDark
+                            ? Colors.white.withValues(alpha: 0.09)
+                            : Colors.black.withValues(alpha: 0.055),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Text(
+                        msg.content.trim().isNotEmpty
+                            ? msg.content.trim()
+                            : 'Group update',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w500,
+                          color: AppTheme.secondaryText(isDark),
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+                if (widget.scrollTargetId != null &&
+                    msg.id == widget.scrollTargetId &&
+                    widget.scrollTargetKey != null) {
+                  sysPill = KeyedSubtree(
+                    key: widget.scrollTargetKey,
+                    child: sysPill,
+                  );
+                }
+                return Column(
+                  key: ValueKey(msgKey),
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (showDateHeader) DateLabel(_dateLabel(msg.timestamp)),
+                    sysPill,
+                  ],
+                );
+              }
+
+              final prevMsg = messageIndex > 0
+                  ? widget.messages[messageIndex - 1]
                   : null;
+              final previousSender =
+                  (prevMsg != null && !prevMsg.isSystemMessage)
+                      ? prevMsg.senderId
+                      : null;
               final showGroupSender =
                   widget.conversation.isGroup && msg.senderId != previousSender;
               final senderId = msg.senderId == 'user'
@@ -556,6 +620,13 @@ class _ChatMessageListState extends State<ChatMessageList> {
                               onVoiceCallTap: widget.onVoiceCallTap,
                               onVideoCallTap: widget.onVideoCallTap,
                               onFailedTap: () => widget.onFailedTap?.call(msg),
+                              onResendTap: widget.onResendTap != null
+                                  ? () => widget.onResendTap!(msg)
+                                  : null,
+                              onDiscardFailedTap: widget.onDiscardFailedTap != null
+                                  ? () => widget.onDiscardFailedTap!(msg)
+                                  : null,
+                              failedErrorText: widget.failedErrorBuilder?.call(msg),
                             ),
                           ),
                         ),

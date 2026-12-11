@@ -1,7 +1,9 @@
 /// Base network exception.
 class NetworkException implements Exception {
   final String message;
-  NetworkException([this.message = 'Network error occurred. Please check your connection.']);
+  NetworkException([
+    this.message = 'Network error occurred. Please check your connection.',
+  ]);
 
   @override
   String toString() => message;
@@ -17,6 +19,11 @@ class ApiException implements Exception {
     required this.message,
   });
 
+  bool get isUnauthorized => statusCode == 401;
+  bool get isConflict => statusCode == 409;
+  bool get isRateLimited => statusCode == 429;
+
   @override
-  String toString() => message.isNotEmpty ? message : 'Server error occurred ($statusCode).';
+  String toString() =>
+      message.isNotEmpty ? message : 'Server error occurred ($statusCode).';
 }

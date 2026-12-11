@@ -100,6 +100,7 @@ private final class LiquidGlassTabBarView: UIView, UITabBarDelegate {
   private var loadedAvatarTask: URLSessionDataTask?
   private var loadedAvatarImage: UIImage?
   private static let avatarCache = NSCache<NSString, UIImage>()
+  private var lastConfiguredWidth: CGFloat = 0
 
   override init(frame: CGRect) {
     super.init(frame: frame)
@@ -123,6 +124,7 @@ private final class LiquidGlassTabBarView: UIView, UITabBarDelegate {
     tabBar.delegate = self
     tabBar.clipsToBounds = false
     tabBar.isTranslucent = true
+    tabBar.itemPositioning = .fill
 
     let chatsItem = UITabBarItem(
       title: "Chats",
@@ -148,8 +150,6 @@ private final class LiquidGlassTabBarView: UIView, UITabBarDelegate {
     profileItem.tag = 2
 
     tabItems = [chatsItem, callsItem, profileItem]
-    tabBar.setItems(tabItems, animated: false)
-    tabBar.selectedItem = chatsItem
 
     addSubview(tabBar)
     applyAppearance()
@@ -158,6 +158,12 @@ private final class LiquidGlassTabBarView: UIView, UITabBarDelegate {
   override func didMoveToWindow() {
     super.didMoveToWindow()
     setNeedsLayout()
+    if window != nil {
+      DispatchQueue.main.async { [weak self] in
+        guard let self = self, self.bounds.width > 0 else { return }
+        self.rebuildItemsLayoutIfNeeded(force: true)
+      }
+    }
   }
 
   override func safeAreaInsetsDidChange() {
@@ -187,6 +193,24 @@ private final class LiquidGlassTabBarView: UIView, UITabBarDelegate {
       width: bounds.width,
       height: barHeight
     )
+
+    if abs(bounds.width - lastConfiguredWidth) > 1 {
+      rebuildItemsLayoutIfNeeded(force: false)
+    }
+  }
+
+  private func rebuildItemsLayoutIfNeeded(force: Bool) {
+    guard bounds.width > 0, !tabItems.isEmpty else { return }
+    if !force && abs(bounds.width - lastConfiguredWidth) <= 1 { return }
+    lastConfiguredWidth = bounds.width
+
+    UIView.performWithoutAnimation {
+      tabBar.setItems(nil, animated: false)
+      tabBar.setItems(tabItems, animated: false)
+      tabBar.selectedItem = tabItems[selectedIndex]
+      tabBar.setNeedsLayout()
+      tabBar.layoutIfNeeded()
+    }
   }
 
   override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
@@ -232,7 +256,9 @@ private final class LiquidGlassTabBarView: UIView, UITabBarDelegate {
 
     if newIndex != selectedIndex || tabBar.selectedItem !== tabItems[newIndex] {
       selectedIndex = newIndex
-      tabBar.selectedItem = tabItems[newIndex]
+      if tabBar.items?.isEmpty == false {
+        tabBar.selectedItem = tabItems[newIndex]
+      }
     }
 
     chatsBadge = max(0, newChatsBadge)
@@ -337,12 +363,24 @@ private final class LiquidGlassTabBarView: UIView, UITabBarDelegate {
       .withRenderingMode(.alwaysOriginal)
     profileItem.selectedImage = renderCircularAvatar(source, size: 22, borderColor: primaryColor)
       .withRenderingMode(.alwaysOriginal)
+    if bounds.width > 0 {
+      UIView.performWithoutAnimation {
+        tabBar.setNeedsLayout()
+        tabBar.layoutIfNeeded()
+      }
+    }
   }
 
   private func resetProfileItemToSymbol() {
     let profileItem = tabItems[2]
     profileItem.image = UIImage(systemName: "person.crop.circle")
     profileItem.selectedImage = UIImage(systemName: "person.crop.circle.fill")
+    if bounds.width > 0 {
+      UIView.performWithoutAnimation {
+        tabBar.setNeedsLayout()
+        tabBar.layoutIfNeeded()
+      }
+    }
   }
 
   private func renderCircularAvatar(_ image: UIImage, size: CGFloat, borderColor: UIColor?) -> UIImage {

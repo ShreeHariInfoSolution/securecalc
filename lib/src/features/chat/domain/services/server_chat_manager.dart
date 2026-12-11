@@ -2,18 +2,40 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 
 import '../../../../core/config/app_preferences.dart';
+import '../../../../core/network/network_exceptions.dart';
 import '../entities/chat_conversation.dart';
 import '../entities/chat_message.dart';
 import '../models/server_models.dart';
+import '../utils/chat_link_parser.dart';
 import '../utils/forward_marker.dart';
+import 'delivery_ack_service.dart';
 import 'e2e_crypto_service.dart';
 import 'local_chat_storage.dart';
+import 'outgoing_attachment_manager.dart';
+import 'outgoing_message_queue_service.dart';
 import 'presence_store.dart';
 import 'server_api_service.dart';
 import 'socket_chat_service.dart';
+
+class SendMessageResult {
+  final ChatMessage? message;
+  final String? error;
+  final bool isOffline;
+  final bool isTimeout;
+  final int? statusCode;
+
+  const SendMessageResult({
+    this.message,
+    this.error,
+    this.isOffline = false,
+    this.isTimeout = false,
+    this.statusCode,
+  });
+}
 
 /// Container for paginated chat message history
 class PaginatedMessagesResult {
@@ -47,6 +69,21 @@ class ServerChatManager {
     onActiveChatIdChanged?.call(val);
   }
 
+  /// In-memory verified Locked Chat PIN for the current unlocked session.
+  /// Never persisted to disk; cleared on logout or when app goes to background.
+  String? _sessionLockPin;
+  String? get sessionLockPin => _sessionLockPin;
+  bool get hasSessionLockPin =>
+      _sessionLockPin != null && _sessionLockPin!.isNotEmpty;
+
+  void setSessionLockPin(String pin) {
+    _sessionLockPin = pin;
+  }
+
+  void clearSessionLockPin() {
+    _sessionLockPin = null;
+  }
+
   int _socketGeneration = 0;
 
   final List<StreamSubscription> _socketSubscriptions = [];
@@ -54,9 +91,36 @@ class ServerChatManager {
   final Set<String> _typingChatIds = {};
   final Map<String, int> _lastAckedMessageIdByChat = {};
 
+  final _groupRemovedController =
+      StreamController<Map<String, dynamic>>.broadcast();
+  final _groupUpdatedController =
+      StreamController<Map<String, dynamic>>.broadcast();
+  final _groupMembersUpdatedController =
+      StreamController<Map<String, dynamic>>.broadcast();
+  final _groupRoleUpdatedController =
+      StreamController<Map<String, dynamic>>.broadcast();
+  final _groupJoinRequestController =
+      StreamController<Map<String, dynamic>>.broadcast();
+  final _groupJoinRequestReviewedController =
+      StreamController<Map<String, dynamic>>.broadcast();
+
+  Stream<Map<String, dynamic>> get onGroupRemoved =>
+      _groupRemovedController.stream;
+  Stream<Map<String, dynamic>> get onGroupUpdated =>
+      _groupUpdatedController.stream;
+  Stream<Map<String, dynamic>> get onGroupMembersUpdated =>
+      _groupMembersUpdatedController.stream;
+  Stream<Map<String, dynamic>> get onGroupRoleUpdated =>
+      _groupRoleUpdatedController.stream;
+  Stream<Map<String, dynamic>> get onGroupJoinRequest =>
+      _groupJoinRequestController.stream;
+  Stream<Map<String, dynamic>> get onGroupJoinRequestReviewed =>
+      _groupJoinRequestReviewedController.stream;
+
   /// Ends the active account session, clears local chat cache, profile preferences, and media attachments.
   Future<void> logout() async {
     _socketGeneration++;
+    clearSessionLockPin();
     for (final sub in _socketSubscriptions) {
       await sub.cancel();
     }
@@ -71,6 +135,8 @@ class ServerChatManager {
     _lastAckedMessageIdByChat.clear();
 
     // Invalidate the in-memory identity, profile, and local chats storage
+    await OutgoingMessageQueueService.instance.clearForLogout();
+    await OutgoingAttachmentManager.instance.clearForLogout();
     await ServerApiService.instance.clearSession();
     await LocalChatStorage.instance.clearChats();
     await AppPreferences.clearAccountProfile();
@@ -96,6 +162,16 @@ class ServerChatManager {
     if (ServerApiService.instance.authToken != null) {
       _listenToSocketEvents();
       SocketChatService.instance.connect();
+      unawaited(
+        OutgoingMessageQueueService.instance.initForAccount(
+          ServerApiService.instance.currentUserId,
+        ),
+      );
+      unawaited(
+        OutgoingAttachmentManager.instance.initForAccount(
+          ServerApiService.instance.currentUserId,
+        ),
+      );
       await syncChats();
     }
   }
@@ -103,6 +179,10 @@ class ServerChatManager {
   final Set<int> _resolvingPeerIds = {};
 
   Future<void> _resolvePeerProfile(int userId, int chatId) async {
+    final existingLocal = LocalChatStorage.instance.conversationsNotifier.value
+        .cast<ChatConversation?>()
+        .firstWhere((c) => c?.id == chatId.toString(), orElse: () => null);
+    if (existingLocal?.isGroup == true) return;
     if (_resolvingPeerIds.contains(userId)) return;
     _resolvingPeerIds.add(userId);
     try {
@@ -162,15 +242,27 @@ class ServerChatManager {
     allServerChats.addAll(pageRes.chats);
 
     Set<String> lockedChatIds = {};
-    try {
-      final lockedPage = await ServerApiService.instance.getLockedChats(limit: 100);
-      for (final lc in lockedPage.chats) {
-        lockedChatIds.add(lc.id.toString());
-        if (!allServerChats.any((sc) => sc.id == lc.id)) {
-          allServerChats.add(lc);
+    bool fetchedLockedChats = false;
+    final activeLockPin = _sessionLockPin;
+    if (activeLockPin != null && activeLockPin.isNotEmpty) {
+      try {
+        final lockedPage = await ServerApiService.instance.getLockedChats(
+          pin: activeLockPin,
+          limit: 100,
+        );
+        fetchedLockedChats = true;
+        for (final lc in lockedPage.chats) {
+          lockedChatIds.add(lc.id.toString());
+          if (!allServerChats.any((sc) => sc.id == lc.id)) {
+            allServerChats.add(lc);
+          }
         }
-      }
-    } catch (_) {}
+      } on ApiException catch (e) {
+        if (e.statusCode == 401 || e.statusCode == 403 || e.statusCode == 429) {
+          clearSessionLockPin();
+        }
+      } catch (_) {}
+    }
 
     if (currentSyncSeq != _syncSequence ||
         syncUserId != ServerApiService.instance.currentUserId ||
@@ -212,87 +304,111 @@ class ServerChatManager {
         sc.lastMessageCreatedAt ?? sc.updatedAt ?? '',
       )?.toLocal();
 
-      // Reconcile delivery/read state on cached outgoing messages from GET /chats snapshot
-      if (sc.lastMessageId != null &&
-          sc.lastMessageSenderId != null &&
-          currentUserId != null &&
-          sc.lastMessageSenderId == currentUserId) {
-        if (sc.lastMessageIsRead == true) {
-          for (var i = 0; i < cachedMessages.length; i++) {
-            final m = cachedMessages[i];
-            if (m.senderId == 'user' &&
-                !m.isRead &&
-                (serverLastMsgTime == null ||
-                    !m.timestamp.isAfter(serverLastMsgTime))) {
-              cachedMessages[i] = m.copyWith(
-                isRead: true,
-                isDelivered: true,
-                status: 'read',
-              );
-            }
+      // Reconcile chat-level watermarks from GET /api/chats across ALL outgoing messages
+      // (even when the peer already replied so last_message is no longer ours).
+      final serverDeliveredWatermark =
+          DateTime.tryParse(sc.lastOutgoingDeliveredAt ?? '')?.toLocal() ??
+              ((sc.lastMessageSenderId == currentUserId &&
+                      sc.lastMessageIsDelivered == true)
+                  ? serverLastMsgTime
+                  : null);
+      final serverReadWatermark =
+          DateTime.tryParse(sc.lastOutgoingReadAt ?? '')?.toLocal() ??
+              ((sc.lastMessageSenderId == currentUserId &&
+                      sc.lastMessageIsRead == true)
+                  ? serverLastMsgTime
+                  : null);
+
+      if (serverReadWatermark != null) {
+        for (var i = 0; i < cachedMessages.length; i++) {
+          final m = cachedMessages[i];
+          if (m.senderId == 'user' &&
+              m.status.toLowerCase() != 'sending' &&
+              m.status.toLowerCase() != 'queued' &&
+              m.status.toLowerCase() != 'failed' &&
+              !m.id.startsWith('local_') &&
+              !m.timestamp.isAfter(serverReadWatermark) &&
+              (!m.isRead || !m.isDelivered || !m.allDelivered)) {
+            cachedMessages[i] = m.copyWith(
+              isRead: true,
+              isDelivered: true,
+              allDelivered: true,
+              readAt: m.readAt ?? serverReadWatermark,
+              deliveredAt: m.deliveredAt ?? serverDeliveredWatermark ?? serverReadWatermark,
+              status: 'read',
+            );
           }
-          unawaited(
-            LocalChatStorage.instance.markAllOutgoingMessagesAsRead(
-              chatIdStr,
-              readThrough: serverLastMsgTime,
-            ),
-          );
-        } else if (sc.lastMessageIsDelivered == true) {
-          for (var i = 0; i < cachedMessages.length; i++) {
-            final m = cachedMessages[i];
-            if (m.senderId == 'user' &&
-                !m.isDelivered &&
-                !m.isRead &&
-                m.status.toLowerCase() != 'sending' &&
-                m.status.toLowerCase() != 'failed' &&
-                !m.id.startsWith('local_') &&
-                (serverLastMsgTime == null ||
-                    !m.timestamp.isAfter(serverLastMsgTime))) {
-              cachedMessages[i] = m.copyWith(
-                isDelivered: true,
-                status: 'delivered',
-              );
-            }
-          }
-          unawaited(
-            LocalChatStorage.instance.markAllOutgoingMessagesAsDelivered(
-              chatIdStr,
-              messageIds: [sc.lastMessageId.toString()],
-              deliveredThrough: serverLastMsgTime,
-            ),
-          );
         }
+        unawaited(
+          LocalChatStorage.instance.markAllOutgoingMessagesAsRead(
+            chatIdStr,
+            readThrough: serverReadWatermark,
+          ),
+        );
+      } else if (serverDeliveredWatermark != null) {
+        for (var i = 0; i < cachedMessages.length; i++) {
+          final m = cachedMessages[i];
+          if (m.senderId == 'user' &&
+              (!m.isDelivered || !m.allDelivered) &&
+              !m.isRead &&
+              m.status.toLowerCase() != 'sending' &&
+              m.status.toLowerCase() != 'queued' &&
+              m.status.toLowerCase() != 'failed' &&
+              !m.id.startsWith('local_') &&
+              !m.timestamp.isAfter(serverDeliveredWatermark)) {
+            cachedMessages[i] = m.copyWith(
+              isDelivered: true,
+              allDelivered: true,
+              deliveredAt: m.deliveredAt ?? serverDeliveredWatermark,
+              status: 'delivered',
+            );
+          }
+        }
+        unawaited(
+          LocalChatStorage.instance.markAllOutgoingMessagesAsDelivered(
+            chatIdStr,
+            deliveredThrough: serverDeliveredWatermark,
+          ),
+        );
       }
 
-      // Recipient catch-up: ACK any chat with unread or undelivered incoming messages
-      final hasPendingIncomingDelivery = sc.unreadCount > 0 ||
-          (sc.lastMessageId != null &&
-              sc.lastMessageSenderId != null &&
-              currentUserId != null &&
-              sc.lastMessageSenderId != currentUserId &&
-              sc.lastMessageIsDelivered == false);
+      // Recipient catch-up: ACK any chat with undelivered incoming messages
+      final isIncomingLastMsg = sc.lastMessageId != null &&
+          sc.lastMessageSenderId != null &&
+          currentUserId != null &&
+          sc.lastMessageSenderId != currentUserId;
+      final hasPendingIncomingDelivery = sc.hasUndeliveredIncoming ||
+          sc.unreadCount > 0 ||
+          (isIncomingLastMsg && sc.lastMessageIsDelivered == false);
       if (sc.id > 0 && hasPendingIncomingDelivery) {
+        final targetMsgId =
+            isIncomingLastMsg && !sc.hasUndeliveredIncoming ? sc.lastMessageId : null;
         final ackMarker = sc.lastMessageId ?? -1;
-        if (_lastAckedMessageIdByChat[chatIdStr] != ackMarker) {
+        if (sc.hasUndeliveredIncoming || _lastAckedMessageIdByChat[chatIdStr] != ackMarker) {
           _lastAckedMessageIdByChat[chatIdStr] = ackMarker;
           unawaited(
-            ServerApiService.instance.markDeliveredREST(
+            DeliveryAckService.instance.ackDelivered(
               chatId: sc.id,
-              messageId: sc.lastMessageId,
+              messageId: targetMsgId,
+              force: sc.hasUndeliveredIncoming,
             ),
           );
           SocketChatService.instance.markDelivered(
             chatHeadId: sc.id,
-            messageId: sc.lastMessageId,
+            messageId: targetMsgId,
           );
         }
       }
-      final otherMembers = sc.members
-          .where((member) => member.id != currentUserId)
-          .toList();
-      final peer = otherMembers.isNotEmpty
-          ? otherMembers.first
-          : (sc.members.isNotEmpty ? sc.members.first : null);
+      final otherMembers = sc.isGroup
+          ? const <UserModel>[]
+          : sc.members
+              .where((member) => member.id != currentUserId)
+              .toList();
+      final peer = sc.isGroup
+          ? null
+          : (otherMembers.isNotEmpty
+              ? otherMembers.first
+              : (sc.members.isNotEmpty ? sc.members.first : null));
 
       // Determine peer display name: PRESERVE valid non-generic name from local if API gives generic
       String peerDisplayName = peer?.name ?? '';
@@ -301,7 +417,7 @@ class ServerChatManager {
           peerDisplayName == 'User' ||
           peerDisplayName.startsWith('User #');
 
-      if (isApiPeerGeneric && liveLocal != null) {
+      if (!sc.isGroup && isApiPeerGeneric && liveLocal != null) {
         final localName = liveLocal.name;
         if (localName.isNotEmpty &&
             !localName.startsWith('User #') &&
@@ -311,7 +427,8 @@ class ServerChatManager {
         }
       }
 
-      if (peerDisplayName.trim().isEmpty || peerDisplayName == 'User') {
+      if (!sc.isGroup &&
+          (peerDisplayName.trim().isEmpty || peerDisplayName == 'User')) {
         if (peer != null && peer.phone?.isNotEmpty == true) {
           peerDisplayName = peer.phone!;
         } else if (peer != null && peer.email?.isNotEmpty == true) {
@@ -324,7 +441,8 @@ class ServerChatManager {
       }
 
       // Trigger background profile resolution if peer display name is generic or avatar is missing
-      if (peer != null &&
+      if (!sc.isGroup &&
+          peer != null &&
           peer.id > 0 &&
           (peerDisplayName.startsWith('User #') ||
               peerDisplayName == 'User' ||
@@ -346,15 +464,22 @@ class ServerChatManager {
                       ? liveLocal!.name
                       : (sc.groupName ?? 'Chat #${sc.id}')));
 
+      String sanitizeAvatar(String? raw) {
+        if (raw == null) return '';
+        final t = raw.trim();
+        if (t.isEmpty) return '';
+        final l = t.toLowerCase();
+        if (l == 'null' || l == 'undefined') return '';
+        return t;
+      }
+
       final avatar = sc.isGroup
-          ? (sc.groupAvatar?.isNotEmpty == true
-                ? sc.groupAvatar!
-                : (liveLocal?.avatarUrl ?? ''))
-          : (peer?.avatar?.isNotEmpty == true
-                ? peer!.avatar!
-                : (liveLocal?.avatarUrl.isNotEmpty == true
-                      ? liveLocal!.avatarUrl
-                      : (sc.groupAvatar ?? '')));
+          ? sanitizeAvatar(sc.groupAvatar)
+          : (sanitizeAvatar(peer?.avatar).isNotEmpty
+                ? sanitizeAvatar(peer?.avatar)
+                : (sanitizeAvatar(liveLocal?.avatarUrl).isNotEmpty
+                      ? sanitizeAvatar(liveLocal?.avatarUrl)
+                      : sanitizeAvatar(sc.groupAvatar)));
 
       // Compare message timestamps to determine whether WebSocket / Local state is newer than API snapshot
       final newestCachedMessage = cachedMessages.isEmpty
@@ -374,11 +499,17 @@ class ServerChatManager {
               localActivityTime.isAtSameMomentAs(serverLastMessageTime));
 
       // Determine last message text (Prioritize real-time WebSocket message text)
+      final bool isApiSystemLastMsg = sc.lastMessageMsgType == 'system';
       String lastMsgText;
       if (isLocalStateNewer &&
           liveLocal != null &&
           liveLocal.lastMessage.isNotEmpty) {
         lastMsgText = liveLocal.lastMessage;
+      } else if (isApiSystemLastMsg) {
+        lastMsgText = cleanMessageContentString(
+          sc.lastMessage ?? sc.lastMessageCiphertext ?? '',
+        );
+        if (lastMsgText.isEmpty) lastMsgText = 'Group update';
       } else {
         var apiText = sc.lastMessage ?? sc.lastMessageCiphertext ?? '';
         if (apiText.isEmpty && sc.lastMessageFilePath != null) {
@@ -433,9 +564,11 @@ class ServerChatManager {
       }
 
       // Transient WebSocket states (typing / presence / pin / mute / archive)
-      final livePresence = peer != null ? PresenceStore.instance.getPresence(peer.id) : null;
+      final livePresence = (!sc.isGroup && peer != null)
+          ? PresenceStore.instance.getPresence(peer.id)
+          : null;
 
-      if (peer != null && livePresence == null) {
+      if (!sc.isGroup && peer != null && livePresence == null) {
         PresenceStore.instance.updatePresence({
           'user_id': peer.id,
           'is_online': peer.isOnline,
@@ -445,23 +578,75 @@ class ServerChatManager {
         });
       }
 
-      final isOnline = livePresence != null
-          ? livePresence.isOnline
-          : (peer?.isOnline == true || (liveLocal?.isOnline ?? false));
-      final peerLastSeen = peer?.lastSeenAt != null
+      final isOnline = sc.isGroup
+          ? false
+          : (livePresence != null
+                ? livePresence.isOnline
+                : (peer?.isOnline == true || (liveLocal?.isOnline ?? false)));
+      final peerLastSeen = (!sc.isGroup && peer?.lastSeenAt != null)
           ? DateTime.tryParse(peer!.lastSeenAt!)?.toLocal()
           : null;
-      final lastSeenAt = peerLastSeen ?? liveLocal?.lastSeenAt;
+      final lastSeenAt = sc.isGroup ? null : (peerLastSeen ?? liveLocal?.lastSeenAt);
 
       final isTyping =
           _typingChatIds.contains(chatIdStr) || (liveLocal?.isTyping ?? false);
       final isPinned = liveLocal?.isPinned ?? false;
       final isMuted = liveLocal?.isMuted ?? false;
       final isArchived = liveLocal?.isArchived ?? false;
-      final isProfileHidden = liveLocal != null
-          ? liveLocal.isProfileHidden
-          : (peer != null ? !peer.profileVisible : false);
+      final isProfileHidden = sc.isGroup
+          ? false
+          : (liveLocal != null
+                ? liveLocal.isProfileHidden
+                : (peer != null ? !peer.profileVisible : false));
       final isLocked = lockedChatIds.contains(chatIdStr) || sc.isLocked;
+
+      final bool lastMsgIsSystem = isLocalStateNewer && newestCachedMessage != null
+          ? newestCachedMessage.isSystemMessage
+          : isApiSystemLastMsg;
+
+      final bool lastMsgIsMe = lastMsgIsSystem
+          ? false
+          : (isLocalStateNewer && newestCachedMessage != null
+              ? newestCachedMessage.senderId == 'user'
+              : (sc.lastMessageSenderId != null &&
+                  currentUserId != null &&
+                  sc.lastMessageSenderId == currentUserId));
+
+      final bool? lastMsgIsRead = lastMsgIsMe
+          ? ((isLocalStateNewer && newestCachedMessage != null)
+              ? newestCachedMessage.isRead
+              : (sc.lastMessageIsRead == true ||
+                  (serverReadWatermark != null &&
+                      serverLastMsgTime != null &&
+                      !serverLastMsgTime.isAfter(serverReadWatermark))))
+          : (lastMsgIsSystem ? null : sc.lastMessageIsRead);
+
+      final bool? lastMsgIsDelivered = lastMsgIsMe
+          ? ((lastMsgIsRead == true) ||
+              ((isLocalStateNewer && newestCachedMessage != null)
+                  ? (newestCachedMessage.isDelivered &&
+                      newestCachedMessage.allDelivered)
+                  : (sc.lastMessageIsDelivered == true ||
+                      (serverDeliveredWatermark != null &&
+                          serverLastMsgTime != null &&
+                          !serverLastMsgTime.isAfter(
+                            serverDeliveredWatermark,
+                          )))))
+          : (lastMsgIsSystem ? null : sc.lastMessageIsDelivered);
+
+      final prevDelivWatermark = liveLocal?.lastOutgoingDeliveredAt;
+      final mergedDelivWatermark = (serverDeliveredWatermark != null &&
+              (prevDelivWatermark == null ||
+                  serverDeliveredWatermark.isAfter(prevDelivWatermark)))
+          ? serverDeliveredWatermark
+          : prevDelivWatermark;
+
+      final prevReadWatermark = liveLocal?.lastOutgoingReadAt;
+      final mergedReadWatermark = (serverReadWatermark != null &&
+              (prevReadWatermark == null ||
+                  serverReadWatermark.isAfter(prevReadWatermark)))
+          ? serverReadWatermark
+          : prevReadWatermark;
 
       final conversation = ChatConversation(
         id: chatIdStr,
@@ -477,7 +662,9 @@ class ServerChatManager {
         peerUserId: sc.isGroup ? null : peer?.id,
         isGroup: sc.isGroup,
         disappearType: sc.disappearType,
-        memberNames: {for (final member in sc.members) member.id: member.name},
+        memberNames: sc.members.isNotEmpty
+            ? {for (final member in sc.members) member.id: member.name}
+            : (liveLocal?.memberNames ?? const {}),
         isPinned: isPinned,
         isMuted: isMuted,
         isArchived: isArchived,
@@ -485,6 +672,22 @@ class ServerChatManager {
         isProfileHidden: isProfileHidden,
         isLocked: isLocked,
         backgroundUrl: sc.backgroundUrl,
+        lastOutgoingDeliveredAt: mergedDelivWatermark,
+        lastOutgoingReadAt: mergedReadWatermark,
+        hasUndeliveredIncoming: sc.hasUndeliveredIncoming,
+        lastMessageSenderId: sc.lastMessageSenderId,
+        lastMessageIsMe: lastMsgIsMe,
+        lastMessageIsDelivered: lastMsgIsDelivered,
+        lastMessageIsRead: lastMsgIsRead,
+        description: sc.description ?? liveLocal?.description,
+        joinMode: sc.joinMode.isNotEmpty
+            ? sc.joinMode
+            : (liveLocal?.joinMode ?? 'anyone'),
+        myRole: sc.myRole ?? liveLocal?.myRole,
+        isCreator: sc.isCreator || (liveLocal?.isCreator ?? false),
+        pendingRequestsCount: sc.pendingRequestsCount > 0
+            ? sc.pendingRequestsCount
+            : (liveLocal?.pendingRequestsCount ?? 0),
         messages: cachedMessages,
       );
 
@@ -501,7 +704,9 @@ class ServerChatManager {
     // so no conversation is ever lost!
     final mergedMap = <String, ChatConversation>{
       for (final c in liveConversations)
-        c.id: c.copyWith(isLocked: lockedChatIds.contains(c.id)),
+        c.id: fetchedLockedChats
+            ? c.copyWith(isLocked: lockedChatIds.contains(c.id))
+            : c,
     };
 
     for (final c in newConversations) {
@@ -518,6 +723,7 @@ class ServerChatManager {
     });
 
     await LocalChatStorage.instance.replaceConversations(finalConversations);
+    OutgoingMessageQueueService.instance.onConnectivityChanged(isLikelyOnline: true);
 
     return finalConversations;
   }
@@ -568,10 +774,6 @@ class ServerChatManager {
     }
 
     try {
-      if (numericId > 0) {
-        unawaited(ServerApiService.instance.markDeliveredREST(chatId: numericId));
-        SocketChatService.instance.markDelivered(chatHeadId: numericId);
-      }
       final pageRes = await ServerApiService.instance.getMessagesPage(
         numericId,
         page: page,
@@ -607,9 +809,7 @@ class ServerChatManager {
 
       final messages = <ChatMessage>[];
       for (final sm in pageRes.messages) {
-        final isMe = currentUserId != null && sm.senderId == currentUserId;
         final targetChatId = sm.chatHeadId > 0 ? sm.chatHeadId : numericId;
-        final plaintext = sm.decryptedContent('chat_key_$targetChatId');
 
         DateTime ts;
         try {
@@ -621,6 +821,44 @@ class ServerChatManager {
         if (clearedAtMs != null && ts.millisecondsSinceEpoch <= clearedAtMs) {
           continue;
         }
+
+        if (sm.msgType == 'system') {
+          final sysText = cleanMessageContentString(
+            sm.message?.isNotEmpty == true ? sm.message : sm.ciphertext,
+          );
+          final sysMsg = ChatMessage(
+            id: sm.id.toString(),
+            senderId: 'system',
+            content: sysText,
+            timestamp: ts,
+            type: 'system',
+            mediaUrl: null,
+            fileName: null,
+            isRead: true,
+            isDelivered: true,
+            status: 'sent',
+            clientId: sm.clientId,
+            allDelivered: true,
+            isEdited: false,
+            isDeleted: sm.isDeleted,
+            isSaved: false,
+            disappearType: sm.disappearType,
+            expiresAt: DateTime.tryParse(sm.expiresAt ?? ''),
+            updatedAt: DateTime.tryParse(sm.updatedAt ?? ''),
+            msgType: 'system',
+          );
+          if (!isMessageExpired(
+            sysMsg,
+            chatDisappearType: chatDisappearType,
+            keepReadSessionMessages: keepReadSessionMessages,
+          )) {
+            messages.add(sysMsg);
+          }
+          continue;
+        }
+
+        final isMe = currentUserId != null && sm.senderId == currentUserId;
+        final plaintext = sm.decryptedContent('chat_key_$targetChatId');
 
         final cachedMessage = cachedById[sm.id.toString()];
         final isSmCall = sm.msgType == 'call' || sm.callStatus != null || sm.callId != null;
@@ -678,6 +916,20 @@ class ServerChatManager {
                 ? rawFilePath
                 : (isGifContent ? msgText : cachedMessage?.mediaUrl));
 
+        final conv = LocalChatStorage.instance.getConversationSync(chatId);
+        final isGroupChat = conv?.isGroup ?? false;
+        final smAllDelivered = isGroupChat
+            ? (sm.allDelivered ?? (sm.isRead || sm.isDelivered))
+            : (sm.allDelivered ?? true);
+        final smEffectiveDelivered = isMe
+            ? (sm.isRead || (sm.isDelivered && smAllDelivered))
+            : true;
+        final smEffectiveStatus = isMe
+            ? (sm.isRead
+                ? 'read'
+                : (smEffectiveDelivered ? 'delivered' : 'sent'))
+            : ((cachedMessage?.isRead ?? sm.isRead) ? 'read' : sm.status);
+
         final msg = ChatMessage(
           id: sm.id.toString(),
           senderId: isMe ? 'user' : sm.senderId.toString(),
@@ -691,8 +943,12 @@ class ServerChatManager {
                   ? sm.fileName
                   : cachedMessage?.fileName),
           isRead: isMe ? sm.isRead : (cachedMessage?.isRead ?? sm.isRead),
-          isDelivered: isMe ? (sm.isDelivered || sm.isRead) : true,
-          status: isMe ? sm.status : ((cachedMessage?.isRead ?? sm.isRead) ? 'read' : sm.status),
+          isDelivered: smEffectiveDelivered,
+          status: smEffectiveStatus,
+          deliveredAt: DateTime.tryParse(sm.deliveredAt ?? '')?.toLocal(),
+          readAt: DateTime.tryParse(sm.readAt ?? '')?.toLocal(),
+          clientId: sm.clientId ?? cachedMessage?.clientId,
+          allDelivered: smAllDelivered,
           isEdited: sm.isEdited,
           isDeleted: sm.isDeleted,
           isSaved: sm.isSaved,
@@ -721,6 +977,22 @@ class ServerChatManager {
 
       messages.sort((a, b) => a.timestamp.compareTo(b.timestamp));
 
+      // Catch-up ACK only when page 1 actually contains undelivered incoming messages
+      if (page == 1 && numericId > 0) {
+        final hasUndelivered = pageRes.messages.any(
+          (sm) =>
+              sm.msgType != 'system' &&
+              currentUserId != null &&
+              sm.senderId != currentUserId &&
+              !sm.isDelivered &&
+              !sm.isRead,
+        );
+        if (hasUndelivered) {
+          unawaited(DeliveryAckService.instance.ackDelivered(chatId: numericId));
+          SocketChatService.instance.markDelivered(chatHeadId: numericId);
+        }
+      }
+
       final mergedById = {
         for (final message in cachedMessages)
           if (!isMessageExpired(
@@ -731,7 +1003,17 @@ class ServerChatManager {
             message.id: message,
       };
       for (final message in messages) {
-        mergedById[message.id] = message;
+        if (message.clientId != null && message.clientId!.isNotEmpty) {
+          mergedById.removeWhere(
+            (key, value) =>
+                key == message.clientId ||
+                (value.id.startsWith('local_') &&
+                    value.clientId == message.clientId),
+          );
+        }
+        final existing = mergedById[message.id];
+        mergedById[message.id] =
+            existing != null ? existing.mergeOneWay(message) : message;
       }
       final mergedAll =
           mergedById.values
@@ -751,8 +1033,13 @@ class ServerChatManager {
         keepReadSessionMessages: keepReadSessionMessages,
       );
 
+      final returnedMessages = messages
+          .map((m) => mergedById[m.id] ?? m)
+          .toList()
+        ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
+
       return PaginatedMessagesResult(
-        messages: messages,
+        messages: returnedMessages,
         page: pageRes.page,
         totalPages: pageRes.totalPages,
         total: pageRes.total,
@@ -781,8 +1068,9 @@ class ServerChatManager {
     return res.messages;
   }
 
-  /// Sends a new message via REST API and Socket.IO
-  Future<ChatMessage?> sendMessage({
+  /// Sends a new message via REST API and returns a detailed result.
+  /// Never marks a message as confirmed `sent` without a server response.
+  Future<SendMessageResult> sendMessageDetailed({
     required String chatId,
     required String peerName,
     required String text,
@@ -793,80 +1081,146 @@ class ServerChatManager {
     int? peerUserId,
     int? replyToId,
     bool forwarded = false,
+    String? clientId,
   }) async {
     final requestUserId = ServerApiService.instance.currentUserId;
     final requestToken = ServerApiService.instance.authToken;
     final numericId = int.tryParse(chatId) ?? 0;
-    ServerMessageModel? serverMessage;
-    final clientId = 'local_${DateTime.now().millisecondsSinceEpoch}';
+    if (numericId <= 0) {
+      return const SendMessageResult(
+        error: 'Invalid chat ID.',
+        statusCode: 400,
+      );
+    }
 
+    final effectiveClientId = (clientId != null && clientId.isNotEmpty)
+        ? clientId
+        : 'local_${DateTime.now().millisecondsSinceEpoch}';
+
+    final chatKey = 'chat_key_$chatId';
     final encryptedText = E2eCryptoService.instance.encryptText(
       forwarded ? addFwdMarker(text) : text,
-      'chat_key_$chatId',
+      chatKey,
     );
 
-    // Persist via REST API (single authoritative source of truth for message creation)
-    if (numericId > 0) {
-      try {
-        serverMessage = await ServerApiService.instance.sendMessageREST(
-          chatId: numericId,
-          message: encryptedText,
-          file: file,
-          filePath: filePath,
-          fileName: fileName,
-          fileType: fileType,
-          replyToId: replyToId,
-          clientId: clientId,
-        );
-      } catch (e) {
-        debugPrint('[SERVER CHAT] Send Message REST Error: $e');
-        // Fallback to Socket.IO ONLY if REST fails and socket is connected
-        if (SocketChatService.instance.isConnected) {
-          try {
-            await SocketChatService.instance.sendMessage(
-              chatId: numericId,
-              message: encryptedText,
-              filePath: filePath,
-              fileName: fileName,
-              fileType: fileType,
-              replyToId: replyToId,
-              clientId: clientId,
-            );
-          } catch (_) {
-            return null;
-          }
-        } else {
-          return null;
-        }
-      }
+    final skipLinkExtraction = fileType == 'location' ||
+        fileType == 'live_location' ||
+        fileType == 'sticker' ||
+        fileType == 'image/gif' ||
+        fileType == 'gif';
+    final linksPayload = skipLinkExtraction
+        ? null
+        : ChatLinkParser.buildEncryptedLinksPayload(
+            text,
+            chatKey,
+            encryptFn: (u, k) => E2eCryptoService.instance.encryptText(u, k),
+          );
+
+    late final ServerMessageModel serverMessage;
+    try {
+      serverMessage = await ServerApiService.instance.sendMessageREST(
+        chatId: numericId,
+        message: encryptedText,
+        file: file,
+        filePath: filePath,
+        fileName: fileName,
+        fileType: fileType,
+        replyToId: replyToId,
+        clientId: effectiveClientId,
+        links: (linksPayload != null && linksPayload.isNotEmpty)
+            ? linksPayload
+            : null,
+      );
+    } on TimeoutException {
+      return const SendMessageResult(
+        error: 'Connection timed out. Please try again.',
+        isTimeout: true,
+      );
+    } on SocketException {
+      return const SendMessageResult(
+        error: 'No internet connection.',
+        isOffline: true,
+      );
+    } on http.ClientException catch (e) {
+      final msg = e.message.toLowerCase();
+      final isNet = msg.contains('lookup') ||
+          msg.contains('socket') ||
+          msg.contains('connection') ||
+          msg.contains('network');
+      return SendMessageResult(
+        error: isNet ? 'No internet connection.' : e.message,
+        isOffline: isNet,
+      );
+    } on NetworkException catch (e) {
+      final lower = e.message.toLowerCase();
+      final isTimeout = lower.contains('timed out') || lower.contains('timeout');
+      return SendMessageResult(
+        error: e.message,
+        isOffline: !isTimeout,
+        isTimeout: isTimeout,
+      );
+    } on ApiException catch (e) {
+      return SendMessageResult(
+        error: e.message,
+        statusCode: e.statusCode,
+      );
+    } catch (e) {
+      debugPrint('[SERVER CHAT] Send Message REST Error: $e');
+      final lower = e.toString().toLowerCase();
+      final isTimeout = lower.contains('timeout') || lower.contains('timed out');
+      final isOffline = lower.contains('socketexception') ||
+          lower.contains('failed host lookup') ||
+          lower.contains('network');
+      return SendMessageResult(
+        error: isOffline
+            ? 'No internet connection.'
+            : (isTimeout ? 'Connection timed out.' : 'Message not sent.'),
+        isOffline: isOffline,
+        isTimeout: isTimeout,
+      );
     }
 
-    DateTime timestamp = DateTime.now();
-    if (serverMessage != null) {
-      timestamp =
-          DateTime.tryParse(serverMessage.createdAt)?.toLocal() ?? timestamp;
-    }
+    final timestamp =
+        DateTime.tryParse(serverMessage.createdAt)?.toLocal() ?? DateTime.now();
 
     if (requestUserId != ServerApiService.instance.currentUserId ||
         requestToken != ServerApiService.instance.authToken) {
-      return null;
+      return const SendMessageResult(error: 'Session changed.');
     }
 
+    final conv = LocalChatStorage.instance.getConversationSync(chatId);
+    final isGroupChat = conv?.isGroup ?? false;
+    final smAllDelivered = isGroupChat
+        ? (serverMessage.allDelivered ??
+            (serverMessage.isRead || serverMessage.isDelivered))
+        : (serverMessage.allDelivered ?? true);
+    final effectiveIsRead = serverMessage.isRead;
+    final effectiveIsDelivered =
+        effectiveIsRead || (serverMessage.isDelivered && smAllDelivered);
+
     final msg = ChatMessage(
-      id:
-          serverMessage?.id.toString() ??
-          'local_${DateTime.now().millisecondsSinceEpoch}',
+      id: serverMessage.id.toString(),
       senderId: 'user',
       content: text,
       timestamp: timestamp,
       type: fileType ?? (filePath != null ? 'image' : 'text'),
-      mediaUrl: filePath,
-      fileName: fileName,
-      isRead: serverMessage?.isRead ?? false,
-      isDelivered: serverMessage?.isDelivered ?? false,
-      status: serverMessage?.status ?? 'sent',
-      isEdited: serverMessage?.isEdited ?? false,
-      replyToId: serverMessage?.replyToId ?? replyToId,
+      mediaUrl: (serverMessage.filePath != null &&
+              serverMessage.filePath!.trim().isNotEmpty)
+          ? serverMessage.filePath
+          : filePath,
+      fileName: serverMessage.fileName ?? fileName,
+      isRead: effectiveIsRead,
+      isDelivered: effectiveIsDelivered,
+      status: effectiveIsRead
+          ? 'read'
+          : (effectiveIsDelivered ? 'delivered' : 'sent'),
+      deliveredAt:
+          DateTime.tryParse(serverMessage.deliveredAt ?? '')?.toLocal(),
+      readAt: DateTime.tryParse(serverMessage.readAt ?? '')?.toLocal(),
+      clientId: serverMessage.clientId ?? effectiveClientId,
+      allDelivered: smAllDelivered,
+      isEdited: serverMessage.isEdited,
+      replyToId: serverMessage.replyToId ?? replyToId,
       isForwarded: forwarded,
     );
 
@@ -880,7 +1234,37 @@ class ServerChatManager {
 
     unawaited(syncChats());
 
-    return msg;
+    return SendMessageResult(message: msg);
+  }
+
+  /// Sends a new message via REST API and returns the confirmed [ChatMessage] or null.
+  Future<ChatMessage?> sendMessage({
+    required String chatId,
+    required String peerName,
+    required String text,
+    File? file,
+    String? filePath,
+    String? fileName,
+    String? fileType,
+    int? peerUserId,
+    int? replyToId,
+    bool forwarded = false,
+    String? clientId,
+  }) async {
+    final res = await sendMessageDetailed(
+      chatId: chatId,
+      peerName: peerName,
+      text: text,
+      file: file,
+      filePath: filePath,
+      fileName: fileName,
+      fileType: fileType,
+      peerUserId: peerUserId,
+      replyToId: replyToId,
+      forwarded: forwarded,
+      clientId: clientId,
+    );
+    return res.message;
   }
 
   /// Marks a chat as read via Socket.IO & REST API
@@ -946,9 +1330,11 @@ class ServerChatManager {
     return await ServerApiService.instance.getBlockedUsers();
   }
 
-  /// Locks a chat by ID and updates local conversation state immediately.
-  Future<bool> lockChat(int chatId) async {
-    final success = await ServerApiService.instance.lockChat(chatId);
+  /// Locks a chat by ID using [pin] and updates local conversation state immediately.
+  Future<bool> lockChat(int chatId, {required String pin}) async {
+    final success = await ServerApiService.instance.lockChat(chatId, pin: pin);
+    if (!success) return false;
+    _sessionLockPin = pin;
     final chatIdStr = chatId.toString();
     final conversations = List<ChatConversation>.from(
       LocalChatStorage.instance.conversationsNotifier.value,
@@ -965,12 +1351,15 @@ class ServerChatManager {
       await LocalChatStorage.instance.replaceConversations(conversations);
     }
     unawaited(syncChats());
-    return success;
+    return true;
   }
 
-  /// Unlocks a chat by ID and updates local conversation state immediately.
-  Future<bool> unlockChat(int chatId) async {
-    final success = await ServerApiService.instance.unlockChat(chatId);
+  /// Unlocks a chat by ID using [pin] and updates local conversation state immediately.
+  Future<bool> unlockChat(int chatId, {required String pin}) async {
+    final success =
+        await ServerApiService.instance.unlockChat(chatId, pin: pin);
+    if (!success) return false;
+    _sessionLockPin = pin;
     final chatIdStr = chatId.toString();
     final conversations = List<ChatConversation>.from(
       LocalChatStorage.instance.conversationsNotifier.value,
@@ -987,7 +1376,7 @@ class ServerChatManager {
       await LocalChatStorage.instance.replaceConversations(conversations);
     }
     unawaited(syncChats());
-    return success;
+    return true;
   }
 
   /// Resolves server chat metadata (peer name, avatar, members) when a new chat event arrives.
@@ -1004,18 +1393,34 @@ class ServerChatManager {
             ? otherMembers.first
             : (details.members.isNotEmpty ? details.members.first : null);
 
-        final name = details.isGroup
-            ? (details.groupName ?? 'Group chat')
-            : (peer?.name ?? 'User #$chatId');
-        final avatar = details.isGroup
-            ? (details.groupAvatar ?? '')
-            : (peer?.avatar ?? details.groupAvatar ?? '');
+        if (details.isGroup) {
+          final groupName = (details.groupName?.trim().isNotEmpty == true)
+              ? details.groupName!.trim()
+              : 'Group chat';
+          final rawGroupAvatar = details.groupAvatar?.trim() ?? '';
+          final groupAvatar =
+              (rawGroupAvatar.toLowerCase() == 'null' ||
+                  rawGroupAvatar.toLowerCase() == 'undefined')
+              ? ''
+              : rawGroupAvatar;
+          await LocalChatStorage.instance.updateConversation(
+            chatIdStr,
+            (cur) => cur.copyWith(
+              name: groupName,
+              avatarUrl: groupAvatar,
+              isGroup: true,
+            ),
+          );
+        } else {
+          final name = peer?.name ?? 'User #$chatId';
+          final avatar = peer?.avatar ?? details.groupAvatar ?? '';
 
-        await LocalChatStorage.instance.updatePeerProfile(
-          deviceId: chatIdStr,
-          displayName: name,
-          avatarUrl: avatar,
-        );
+          await LocalChatStorage.instance.updatePeerProfile(
+            deviceId: chatIdStr,
+            displayName: name,
+            avatarUrl: avatar,
+          );
+        }
       }
     } catch (e) {
       debugPrint('[SERVER CHAT] Resolve details failed for $chatId: $e');
@@ -1287,7 +1692,10 @@ class ServerChatManager {
       SocketChatService.instance.onReconnected.listen((_) {
         if (generation == _socketGeneration &&
             ServerApiService.instance.authToken != null) {
-          debugPrint('[SERVER CHAT] Socket reconnected — syncing chats & pending delivery ACKs.');
+          debugPrint('[SERVER CHAT] Socket reconnected — syncing chats & flushing outgoing queue.');
+          OutgoingMessageQueueService.instance.onConnectivityChanged(
+            isLikelyOnline: true,
+          );
           unawaited(syncChats());
         }
       }),
@@ -1300,6 +1708,57 @@ class ServerChatManager {
         final incomingChatId = sm.chatHeadId.toString();
         _typingTimers.remove(incomingChatId)?.cancel();
         _typingChatIds.remove(incomingChatId);
+        final isSmSystem = sm.msgType == 'system';
+
+        if (isSmSystem) {
+          final sysText = cleanMessageContentString(
+            sm.message?.isNotEmpty == true ? sm.message : sm.ciphertext,
+          );
+          if (sm.id <= 0 || sysText.trim().isEmpty) return;
+
+          final sysMsg = ChatMessage(
+            id: sm.id.toString(),
+            senderId: 'system',
+            content: sysText,
+            timestamp:
+                DateTime.tryParse(sm.createdAt)?.toLocal() ?? DateTime.now(),
+            type: 'system',
+            mediaUrl: null,
+            fileName: null,
+            isRead: true,
+            isDelivered: true,
+            status: 'sent',
+            clientId: sm.clientId,
+            allDelivered: true,
+            isEdited: false,
+            isDeleted: sm.isDeleted,
+            isSaved: false,
+            disappearType: sm.disappearType,
+            expiresAt: DateTime.tryParse(sm.expiresAt ?? ''),
+            updatedAt: DateTime.tryParse(sm.updatedAt ?? ''),
+            msgType: 'system',
+          );
+
+          final conversations =
+              LocalChatStorage.instance.conversationsNotifier.value;
+          final existing = conversations.cast<ChatConversation?>().firstWhere(
+            (c) => c?.id == incomingChatId,
+            orElse: () => null,
+          );
+          final peerName = existing?.name ?? 'Group chat';
+          await LocalChatStorage.instance.saveMessage(
+            deviceId: incomingChatId,
+            peerName: peerName,
+            message: sysMsg,
+            markUnread: false,
+            clearTyping: true,
+          );
+          if (existing == null) {
+            unawaited(_resolveChatDetailsAndSync(sm.chatHeadId));
+          }
+          return;
+        }
+
         final currentUserId = ServerApiService.instance.currentUserId;
         final isMe = currentUserId != null && sm.senderId == currentUserId;
 
@@ -1367,6 +1826,17 @@ class ServerChatManager {
                 ? rawFilePath
                 : (isGifContent ? msgText : null));
 
+        final existingConv = LocalChatStorage.instance.getConversationSync(
+          incomingChatId,
+        );
+        final isGroupChat = existingConv?.isGroup ?? false;
+        final smAllDelivered = isGroupChat
+            ? (sm.allDelivered ?? (sm.isRead || sm.isDelivered))
+            : (sm.allDelivered ?? true);
+        final smEffectiveDelivered = isMe
+            ? (sm.isRead || (sm.isDelivered && smAllDelivered))
+            : true;
+
         final msg = ChatMessage(
           id: sm.id.toString(),
           senderId: isMe ? 'user' : sm.senderId.toString(),
@@ -1381,8 +1851,16 @@ class ServerChatManager {
                   ? sm.fileName
                   : null),
           isRead: isMe ? sm.isRead : false,
-          isDelivered: isMe ? (sm.isDelivered || sm.isRead) : true,
-          status: isMe ? sm.status : 'delivered',
+          isDelivered: smEffectiveDelivered,
+          status: isMe
+              ? (sm.isRead
+                  ? 'read'
+                  : (smEffectiveDelivered ? 'delivered' : 'sent'))
+              : 'delivered',
+          deliveredAt: DateTime.tryParse(sm.deliveredAt ?? '')?.toLocal(),
+          readAt: DateTime.tryParse(sm.readAt ?? '')?.toLocal(),
+          clientId: sm.clientId,
+          allDelivered: smAllDelivered,
           isEdited: sm.isEdited,
           isDeleted: sm.isDeleted,
           isSaved: sm.isSaved,
@@ -1427,8 +1905,16 @@ class ServerChatManager {
         }
 
         if (!isMe && sm.chatHeadId > 0) {
-          unawaited(ServerApiService.instance.markDeliveredREST(chatId: sm.chatHeadId));
-          SocketChatService.instance.markDelivered(chatHeadId: sm.chatHeadId, messageId: sm.id);
+          unawaited(
+            DeliveryAckService.instance.ackDelivered(
+              chatId: sm.chatHeadId,
+              messageId: sm.id,
+            ),
+          );
+          SocketChatService.instance.markDelivered(
+            chatHeadId: sm.chatHeadId,
+            messageId: sm.id,
+          );
         }
 
         // If thread is brand new or has placeholder name, resolve chat details in background
@@ -1534,13 +2020,20 @@ class ServerChatManager {
             data['userId'];
 
         final readerId = int.tryParse(rawReader?.toString() ?? '');
-        final currentUserId = ServerApiService.instance.currentUserId ?? LocalChatStorage.instance.accountId;
-        final conversations = LocalChatStorage.instance.conversationsNotifier.value;
+        final currentUserId =
+            ServerApiService.instance.currentUserId ??
+            LocalChatStorage.instance.accountId;
+        final conversations =
+            LocalChatStorage.instance.conversationsNotifier.value;
         final convMatch = conversations.cast<ChatConversation?>().firstWhere(
           (c) => c?.id == chatId,
           orElse: () => null,
         );
-        final peerUserId = convMatch?.peerUserId ?? (chatId != null ? int.tryParse(chatId) : null);
+        // Never treat group chatId as a 1:1 peerUserId!
+        final peerUserId = (convMatch?.isGroup ?? false)
+            ? null
+            : (convMatch?.peerUserId ??
+                (chatId != null ? int.tryParse(chatId) : null));
 
         if (chatId == null || chatId.isEmpty) return;
 
@@ -1550,10 +2043,36 @@ class ServerChatManager {
           return;
         }
 
-        // Must be triggered by the peer
+        // For 1:1 chats, verify event came from the peer
         if (peerUserId != null && readerId != null && readerId != peerUserId) {
           debugPrint('[SERVER CHAT] Ignoring read event not from peer (readerId=$readerId, peerUserId=$peerUserId)');
           return;
+        }
+
+        // For group chats, respect explicit `all_read: false`
+        final rawAllRead = data['all_read'] ?? data['allRead'];
+        final bool allReadExplicitFalse =
+            rawAllRead == false ||
+            rawAllRead == 0 ||
+            rawAllRead == 'false' ||
+            rawAllRead == '0';
+        if ((convMatch?.isGroup ?? false) && allReadExplicitFalse) {
+          debugPrint('[SERVER CHAT] Group read event has all_read=false; waiting for all members.');
+          return;
+        }
+
+        final readIds = <String>[];
+        final singleReadId =
+            (data['message_id'] ?? data['messageId'] ?? data['id'])?.toString();
+        if (singleReadId != null && singleReadId.isNotEmpty) {
+          readIds.add(singleReadId);
+        }
+        final rawReadList = data['message_ids'] ?? data['messageIds'];
+        if (rawReadList is List) {
+          for (final item in rawReadList) {
+            final s = item?.toString().trim();
+            if (s != null && s.isNotEmpty) readIds.add(s);
+          }
         }
 
         final rawReadAt = data['last_read_at'] ??
@@ -1565,13 +2084,15 @@ class ServerChatManager {
             data['updated_at'] ??
             data['updatedAt'];
 
-        final lastReadAt = DateTime.tryParse(rawReadAt?.toString() ?? '');
+        final lastReadAt =
+            DateTime.tryParse(rawReadAt?.toString() ?? '')?.toLocal();
 
-        debugPrint('[SERVER CHAT] Processing peer read event for chatId=$chatId (readerId=$readerId, lastReadAt=$lastReadAt)');
+        debugPrint('[SERVER CHAT] Processing peer read event for chatId=$chatId (readerId=$readerId, lastReadAt=$lastReadAt, ids=$readIds)');
 
         await LocalChatStorage.instance.markAllOutgoingMessagesAsRead(
           chatId,
           readThrough: lastReadAt,
+          messageIds: readIds.isEmpty ? null : readIds,
         );
       }),
     );
@@ -1603,17 +2124,33 @@ class ServerChatManager {
             data['userId'];
         final actorId = int.tryParse(rawActor?.toString() ?? '');
         final currentUserId =
-            ServerApiService.instance.currentUserId ?? LocalChatStorage.instance.accountId;
+            ServerApiService.instance.currentUserId ??
+            LocalChatStorage.instance.accountId;
         if (currentUserId != null && actorId != null && actorId == currentUserId) {
           return;
         }
 
+        final convMatch = LocalChatStorage.instance.getConversationSync(chatId);
+        final rawAllDelivered =
+            data['all_delivered'] ?? data['allDelivered'];
+        final bool allDeliveredExplicitFalse =
+            rawAllDelivered == false ||
+            rawAllDelivered == 0 ||
+            rawAllDelivered == 'false' ||
+            rawAllDelivered == '0';
+        if ((convMatch?.isGroup ?? false) && allDeliveredExplicitFalse) {
+          debugPrint('[SERVER CHAT] Group delivered event has all_delivered=false; keeping single tick.');
+          return;
+        }
+
         final deliveredIds = <String>[];
-        final singleId = (data['message_id'] ?? data['messageId'] ?? data['id'])?.toString();
+        final singleId =
+            (data['message_id'] ?? data['messageId'] ?? data['id'])?.toString();
         if (singleId != null && singleId.isNotEmpty) {
           deliveredIds.add(singleId);
         }
-        final rawList = data['message_ids'] ?? data['messageIds'] ?? data['delivered'];
+        final rawList =
+            data['message_ids'] ?? data['messageIds'] ?? data['delivered'];
         if (rawList is List) {
           for (final item in rawList) {
             final s = item?.toString().trim();
@@ -1625,12 +2162,14 @@ class ServerChatManager {
             data['deliveredAt'] ??
             data['updated_at'] ??
             data['updatedAt'];
-        final deliveredAt = DateTime.tryParse(rawDeliveredAt?.toString() ?? '')?.toLocal();
+        final deliveredAt =
+            DateTime.tryParse(rawDeliveredAt?.toString() ?? '')?.toLocal();
 
         await LocalChatStorage.instance.markAllOutgoingMessagesAsDelivered(
           chatId,
           messageIds: deliveredIds.isEmpty ? null : deliveredIds,
-          deliveredThrough: deliveredAt,
+          deliveredThrough: deliveredIds.isEmpty ? deliveredAt : null,
+          deliveredAt: deliveredAt,
         );
       }),
     );
@@ -1647,6 +2186,185 @@ class ServerChatManager {
         if (generation == _socketGeneration) {
           unawaited(_handlePresenceEvent(event));
         }
+      }),
+    );
+
+    // 5. Group lifecycle & real-time events
+    String? extractChatId(Map<String, dynamic> event) =>
+        (event['chat_head_id'] ??
+                event['chatHeadId'] ??
+                event['chat_id'] ??
+                event['id'])
+            ?.toString();
+
+    Future<void> handleChatAdded(Map<String, dynamic> event) async {
+      if (generation != _socketGeneration) return;
+      final chatId = extractChatId(event);
+      if (chatId != null && chatId.isNotEmpty) {
+        await LocalChatStorage.instance.clearClearedAt(chatId);
+      }
+      unawaited(syncChats());
+    }
+
+    _socketSubscriptions.add(
+      SocketChatService.instance.onChatCreated.listen(handleChatAdded),
+    );
+    _socketSubscriptions.add(
+      SocketChatService.instance.onGroupCreated.listen(handleChatAdded),
+    );
+    _socketSubscriptions.add(
+      SocketChatService.instance.onGroupAdded.listen(handleChatAdded),
+    );
+
+    _socketSubscriptions.add(
+      SocketChatService.instance.onGroupUpdated.listen((event) async {
+        if (generation != _socketGeneration) return;
+        final chatId = extractChatId(event);
+        if (chatId != null && chatId.isNotEmpty) {
+          final hasAvatarField = event.containsKey('group_avatar') ||
+              event.containsKey('groupAvatar') ||
+              event.containsKey('group_image') ||
+              event.containsKey('groupImage') ||
+              event['remove_avatar'] == true ||
+              event['removeAvatar'] == true;
+          final rawEventAvatar =
+              (event['remove_avatar'] == true || event['removeAvatar'] == true)
+              ? null
+              : (event['group_avatar'] ??
+                    event['groupAvatar'] ??
+                    event['group_image'] ??
+                    event['groupImage']);
+          final cleanEventAvatar = () {
+            if (rawEventAvatar == null) return '';
+            final s = rawEventAvatar.toString().trim();
+            if (s.isEmpty) return '';
+            final lower = s.toLowerCase();
+            if (lower == 'null' || lower == 'undefined') return '';
+            return s;
+          }();
+          final newGroupName =
+              (event['group_name'] ?? event['groupName'])?.toString().trim();
+          await LocalChatStorage.instance.updateConversation(chatId, (cur) {
+            return cur.copyWith(
+              name: (newGroupName != null &&
+                      newGroupName.isNotEmpty &&
+                      newGroupName.toLowerCase() != 'null')
+                  ? newGroupName
+                  : cur.name,
+              avatarUrl: hasAvatarField ? cleanEventAvatar : cur.avatarUrl,
+              description: event.containsKey('description')
+                  ? event['description']?.toString()
+                  : cur.description,
+              joinMode: (event['join_mode'] ?? event['joinMode'])?.toString() ??
+                  cur.joinMode,
+            );
+          });
+        }
+        _groupUpdatedController.add(event);
+        if (event['action'] != null) {
+          unawaited(syncChats());
+        }
+      }),
+    );
+
+    _socketSubscriptions.add(
+      SocketChatService.instance.onChatUpdated.listen((event) {
+        if (generation != _socketGeneration) return;
+        _groupUpdatedController.add(event);
+        unawaited(syncChats());
+      }),
+    );
+
+    _socketSubscriptions.add(
+      SocketChatService.instance.onGroupMembersUpdated.listen((event) {
+        if (generation != _socketGeneration) return;
+        _groupMembersUpdatedController.add(event);
+        unawaited(syncChats());
+      }),
+    );
+
+    _socketSubscriptions.add(
+      SocketChatService.instance.onGroupRoleUpdated.listen((event) async {
+        if (generation != _socketGeneration) return;
+        final chatId = extractChatId(event);
+        final targetUserId =
+            int.tryParse((event['user_id'] ?? event['userId'])?.toString() ?? '');
+        final newRole = event['role']?.toString();
+        final myId = ServerApiService.instance.currentUserId;
+        if (chatId != null &&
+            targetUserId != null &&
+            myId != null &&
+            targetUserId == myId &&
+            newRole != null) {
+          await LocalChatStorage.instance.updateConversation(
+            chatId,
+            (cur) => cur.copyWith(myRole: newRole),
+          );
+        }
+        _groupRoleUpdatedController.add(event);
+      }),
+    );
+
+    _socketSubscriptions.add(
+      SocketChatService.instance.onGroupJoinRequest.listen((event) async {
+        if (generation != _socketGeneration) return;
+        final chatId = extractChatId(event);
+        final pendingCount = int.tryParse(
+          (event['pending_requests_count'] ?? event['pendingRequestsCount'])
+                  ?.toString() ??
+              '',
+        );
+        if (chatId != null && chatId.isNotEmpty) {
+          await LocalChatStorage.instance.updateConversation(
+            chatId,
+            (cur) => cur.copyWith(
+              pendingRequestsCount:
+                  pendingCount ?? (cur.pendingRequestsCount + 1),
+            ),
+          );
+        }
+        _groupJoinRequestController.add(event);
+      }),
+    );
+
+    _socketSubscriptions.add(
+      SocketChatService.instance.onGroupJoinRequestReviewed.listen((event) async {
+        if (generation != _socketGeneration) return;
+        final chatId = extractChatId(event);
+        final pendingCount = int.tryParse(
+          (event['pending_requests_count'] ?? event['pendingRequestsCount'])
+                  ?.toString() ??
+              '',
+        );
+        if (chatId != null && chatId.isNotEmpty && pendingCount != null) {
+          await LocalChatStorage.instance.updateConversation(
+            chatId,
+            (cur) => cur.copyWith(pendingRequestsCount: pendingCount),
+          );
+        }
+        final status = event['status']?.toString();
+        final userId =
+            int.tryParse((event['user_id'] ?? event['userId'])?.toString() ?? '');
+        if (status == 'approved' &&
+            userId != null &&
+            userId == ServerApiService.instance.currentUserId) {
+          if (chatId != null) {
+            await LocalChatStorage.instance.clearClearedAt(chatId);
+          }
+          unawaited(syncChats());
+        }
+        _groupJoinRequestReviewedController.add(event);
+      }),
+    );
+
+    _socketSubscriptions.add(
+      SocketChatService.instance.onGroupRemoved.listen((event) async {
+        if (generation != _socketGeneration) return;
+        final chatId = extractChatId(event);
+        if (chatId != null && chatId.isNotEmpty) {
+          await LocalChatStorage.instance.deleteConversation(chatId);
+        }
+        _groupRemovedController.add(event);
       }),
     );
   }
@@ -1701,5 +2419,47 @@ class ServerChatManager {
       }
     }
     return success;
+  }
+
+  /// Returns only the current user's own 1:1 chat contacts (never the global
+  /// server user directory), deduplicated by peer user ID.
+  Future<List<UserModel>> getMyContactUsers({
+    Set<int> excludeIds = const {},
+  }) async {
+    final currentUserId = ServerApiService.instance.currentUserId;
+    var convs = LocalChatStorage.instance.conversationsNotifier.value;
+    if (convs.isEmpty) {
+      convs = await LocalChatStorage.instance.loadConversations();
+    }
+    final hasAnyDirectPeer = convs.any(
+      (c) => !c.isGroup && c.peerUserId != null && c.peerUserId! > 0,
+    );
+    if (!hasAnyDirectPeer) {
+      try {
+        convs = await syncChats();
+      } catch (_) {
+        // Keep whatever local conversations are available when offline.
+      }
+    }
+
+    final seenIds = <int>{};
+    final contacts = <UserModel>[];
+    for (final c in convs) {
+      if (c.isGroup || c.isLocked || c.isBlocked) continue;
+      final peerId = c.peerUserId;
+      if (peerId == null || peerId <= 0) continue;
+      if (peerId == currentUserId || excludeIds.contains(peerId)) continue;
+      if (!seenIds.add(peerId)) continue;
+      final displayName = c.name.trim().isNotEmpty ? c.name.trim() : 'User $peerId';
+      contacts.add(
+        UserModel(
+          id: peerId,
+          name: displayName,
+          avatar: c.avatarUrl.isNotEmpty ? c.avatarUrl : null,
+          isOnline: c.isOnline,
+        ),
+      );
+    }
+    return contacts;
   }
 }

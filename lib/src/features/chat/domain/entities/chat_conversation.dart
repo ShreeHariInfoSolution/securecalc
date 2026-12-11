@@ -22,6 +22,18 @@ class ChatConversation {
   final bool isProfileHidden;
   final bool isLocked;
   final String? backgroundUrl;
+  final DateTime? lastOutgoingDeliveredAt;
+  final DateTime? lastOutgoingReadAt;
+  final bool hasUndeliveredIncoming;
+  final int? lastMessageSenderId;
+  final bool lastMessageIsMe;
+  final bool? lastMessageIsDelivered;
+  final bool? lastMessageIsRead;
+  final String? description;
+  final String joinMode;
+  final String? myRole;
+  final bool isCreator;
+  final int pendingRequestsCount;
   final List<ChatMessage> messages;
 
   const ChatConversation({
@@ -46,8 +58,23 @@ class ChatConversation {
     this.isProfileHidden = false,
     this.isLocked = false,
     this.backgroundUrl,
+    this.lastOutgoingDeliveredAt,
+    this.lastOutgoingReadAt,
+    this.hasUndeliveredIncoming = false,
+    this.lastMessageSenderId,
+    this.lastMessageIsMe = false,
+    this.lastMessageIsDelivered,
+    this.lastMessageIsRead,
+    this.description,
+    this.joinMode = 'anyone',
+    this.myRole,
+    this.isCreator = false,
+    this.pendingRequestsCount = 0,
     required this.messages,
   });
+
+  bool get isGroupAdmin =>
+      isGroup && (isCreator || myRole?.toLowerCase() == 'admin');
 
   ChatConversation copyWith({
     String? id,
@@ -71,6 +98,18 @@ class ChatConversation {
     bool? isProfileHidden,
     bool? isLocked,
     String? backgroundUrl,
+    DateTime? lastOutgoingDeliveredAt,
+    DateTime? lastOutgoingReadAt,
+    bool? hasUndeliveredIncoming,
+    int? lastMessageSenderId,
+    bool? lastMessageIsMe,
+    bool? lastMessageIsDelivered,
+    bool? lastMessageIsRead,
+    String? description,
+    String? joinMode,
+    String? myRole,
+    bool? isCreator,
+    int? pendingRequestsCount,
     List<ChatMessage>? messages,
   }) {
     return ChatConversation(
@@ -95,6 +134,21 @@ class ChatConversation {
       isProfileHidden: isProfileHidden ?? this.isProfileHidden,
       isLocked: isLocked ?? this.isLocked,
       backgroundUrl: backgroundUrl ?? this.backgroundUrl,
+      lastOutgoingDeliveredAt:
+          lastOutgoingDeliveredAt ?? this.lastOutgoingDeliveredAt,
+      lastOutgoingReadAt: lastOutgoingReadAt ?? this.lastOutgoingReadAt,
+      hasUndeliveredIncoming:
+          hasUndeliveredIncoming ?? this.hasUndeliveredIncoming,
+      lastMessageSenderId: lastMessageSenderId ?? this.lastMessageSenderId,
+      lastMessageIsMe: lastMessageIsMe ?? this.lastMessageIsMe,
+      lastMessageIsDelivered:
+          lastMessageIsDelivered ?? this.lastMessageIsDelivered,
+      lastMessageIsRead: lastMessageIsRead ?? this.lastMessageIsRead,
+      description: description ?? this.description,
+      joinMode: joinMode ?? this.joinMode,
+      myRole: myRole ?? this.myRole,
+      isCreator: isCreator ?? this.isCreator,
+      pendingRequestsCount: pendingRequestsCount ?? this.pendingRequestsCount,
       messages: messages ?? this.messages,
     );
   }

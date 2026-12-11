@@ -3,6 +3,16 @@ import 'dart:convert';
 import '../services/e2e_crypto_service.dart';
 import '../services/server_api_service.dart';
 import '../utils/forward_marker.dart';
+import '../../../subscription/domain/models/subscription_plan.dart';
+
+String? cleanAvatarField(dynamic val) {
+  if (val == null) return null;
+  final s = val.toString().trim();
+  if (s.isEmpty) return null;
+  final lower = s.toLowerCase();
+  if (lower == 'null' || lower == 'undefined') return null;
+  return s;
+}
 
 /// The API stores `chat_react` as JSON text and may return a quoted JSON
 /// string (for example, `"\"👍\""`). Convert it back to the emoji for UI.
@@ -83,6 +93,8 @@ class UserModel {
   final String? publicKey;
   final String? avatar;
   final String? role;
+  final bool isCreator;
+  final String? joinedAt;
   final String? encryptedPrivateKey;
   final String? keySalt;
   final String? keyIv;
@@ -90,9 +102,11 @@ class UserModel {
   final String? lastSeenAt;
   final String? lastSeenText;
   final bool profileVisible;
+  final SubscriptionPlan? plan;
 
   String get username => name;
   String get avatarUrl => avatar ?? '';
+  bool get isAdmin => role?.toLowerCase() == 'admin' || isCreator;
 
   UserModel({
     required this.id,
@@ -102,6 +116,8 @@ class UserModel {
     this.publicKey,
     this.avatar,
     this.role,
+    this.isCreator = false,
+    this.joinedAt,
     this.encryptedPrivateKey,
     this.keySalt,
     this.keyIv,
@@ -109,6 +125,7 @@ class UserModel {
     this.lastSeenAt,
     this.lastSeenText,
     this.profileVisible = true,
+    this.plan,
   });
 
   factory UserModel.fromJson(Map<String, dynamic> json) {
@@ -166,14 +183,19 @@ class UserModel {
       phone: phone,
       email: email,
       publicKey: (json['public_key'] ?? json['publicKey'])?.toString(),
-      avatar:
-          (json['avatar'] ??
-                  json['avatar_url'] ??
-                  json['avatarUrl'] ??
-                  json['profile_pic'] ??
-                  json['profilePic'])
-              ?.toString(),
+      avatar: cleanAvatarField(
+        json['avatar'] ??
+            json['avatar_url'] ??
+            json['avatarUrl'] ??
+            json['profile_pic'] ??
+            json['profilePic'],
+      ),
       role: json['role']?.toString(),
+      isCreator:
+          json['is_creator'] == true ||
+          json['is_creator'] == 1 ||
+          json['isCreator'] == true,
+      joinedAt: (json['joined_at'] ?? json['joinedAt'])?.toString(),
       encryptedPrivateKey:
           (json['encrypted_private_key'] ?? json['encryptedPrivateKey'])
               ?.toString(),
@@ -191,6 +213,9 @@ class UserModel {
       lastSeenAt: (json['last_seen_at'] ?? json['lastSeenAt'])?.toString(),
       lastSeenText: (json['last_seen_text'] ?? json['lastSeenText'])?.toString(),
       profileVisible: profileVisible,
+      plan: SubscriptionPlan.containsPlanFields(json)
+          ? SubscriptionPlan.fromJson(json)
+          : null,
     );
   }
 
@@ -202,12 +227,16 @@ class UserModel {
       'email': email,
       'public_key': publicKey,
       'avatar': avatar,
+      'role': role,
+      'is_creator': isCreator,
+      'joined_at': joinedAt,
       'encrypted_private_key': encryptedPrivateKey,
       'key_salt': keySalt,
       'key_iv': keyIv,
       'is_online': isOnline,
       'last_seen_at': lastSeenAt,
       'profile_visible': profileVisible,
+      if (plan != null) ...plan!.toJson(),
     };
   }
 }
@@ -518,23 +547,419 @@ class ServerChatMediaItemModel {
   }
 }
 
+/// Media tab counts returned by GET /chats/:id and GET /chats/:id/media
+class MediaCountsModel {
+  final int media;
+  final int documents;
+  final int links;
+  final int total;
+
+  const MediaCountsModel({
+    this.media = 0,
+    this.documents = 0,
+    this.links = 0,
+    this.total = 0,
+  });
+
+  factory MediaCountsModel.fromJson(Map<String, dynamic> json) {
+    int readInt(dynamic v) =>
+        v is int ? v : int.tryParse(v?.toString() ?? '') ?? 0;
+    final media = readInt(json['media']);
+    final documents = readInt(json['documents'] ?? json['docs']);
+    final links = readInt(json['links']);
+    final total = json['total'] != null
+        ? readInt(json['total'])
+        : (media + documents + links);
+    return MediaCountsModel(
+      media: media,
+      documents: documents,
+      links: links,
+      total: total,
+    );
+  }
+}
+
+class PaginationMeta {
+  final int page;
+  final int limit;
+  final int total;
+  final bool hasMore;
+
+  const PaginationMeta({
+    this.page = 1,
+    this.limit = 30,
+    this.total = 0,
+    this.hasMore = false,
+  });
+
+  factory PaginationMeta.fromJson(Map<String, dynamic> json) {
+    int readInt(dynamic v, int fallback) =>
+        v is int ? v : int.tryParse(v?.toString() ?? '') ?? fallback;
+    final page = readInt(json['page'], 1);
+    final limit = readInt(json['limit'], 30);
+    final total = readInt(json['total'], 0);
+    final rawHasMore = json['has_more'] ?? json['hasMore'];
+    final hasMore = rawHasMore is bool
+        ? rawHasMore
+        : (rawHasMore?.toString() == 'true'
+            ? true
+            : (rawHasMore?.toString() == 'false'
+                ? false
+                : (page * limit < total)));
+    return PaginationMeta(
+      page: page,
+      limit: limit,
+      total: total,
+      hasMore: hasMore,
+    );
+  }
+}
+
+class PaginatedMembersResponse {
+  final List<UserModel> members;
+  final PaginationMeta pagination;
+
+  const PaginatedMembersResponse({
+    required this.members,
+    required this.pagination,
+  });
+}
+
+class GroupJoinPreviewModel {
+  final int chatHeadId;
+  final String groupName;
+  final String? groupAvatar;
+  final String? description;
+  final int totalMembers;
+  final String joinMode; // 'anyone' | 'approval'
+  final bool isMember;
+  final String myRequestStatus; // 'none' | 'pending' | 'rejected'
+
+  const GroupJoinPreviewModel({
+    required this.chatHeadId,
+    required this.groupName,
+    this.groupAvatar,
+    this.description,
+    this.totalMembers = 0,
+    this.joinMode = 'anyone',
+    this.isMember = false,
+    this.myRequestStatus = 'none',
+  });
+
+  factory GroupJoinPreviewModel.fromJson(Map<String, dynamic> json) {
+    final rawId = json['chat_head_id'] ?? json['chatHeadId'] ?? json['id'];
+    final rawMembers = json['total_members'] ?? json['totalMembers'];
+    return GroupJoinPreviewModel(
+      chatHeadId: rawId is int
+          ? rawId
+          : int.tryParse(rawId?.toString() ?? '') ?? 0,
+      groupName:
+          (json['group_name'] ?? json['groupName'] ?? json['name'])
+              ?.toString() ??
+          'Group',
+      groupAvatar: () {
+        const groupKeys = [
+          'group_avatar',
+          'groupAvatar',
+          'group_image',
+          'groupImage',
+        ];
+        if (groupKeys.any(json.containsKey)) {
+          for (final k in groupKeys) {
+            if (json.containsKey(k)) {
+              final cleaned = cleanAvatarField(json[k]);
+              if (cleaned != null) return cleaned;
+            }
+          }
+          return null;
+        }
+        return cleanAvatarField(json['avatar'] ?? json['icon']);
+      }(),
+      description: json['description']?.toString(),
+      totalMembers: rawMembers is int
+          ? rawMembers
+          : int.tryParse(rawMembers?.toString() ?? '') ?? 0,
+      joinMode:
+          (json['join_mode'] ?? json['joinMode'])?.toString() ?? 'anyone',
+      isMember:
+          json['is_member'] == true ||
+          json['is_member'] == 1 ||
+          json['isMember'] == true,
+      myRequestStatus:
+          (json['my_request_status'] ?? json['myRequestStatus'])?.toString() ??
+          'none',
+    );
+  }
+}
+
+class GroupJoinResultModel {
+  final String status; // 'joined' | 'already_member' | 'pending_approval'
+  final ServerChatModel? chat;
+  final int? requestId;
+
+  const GroupJoinResultModel({
+    required this.status,
+    this.chat,
+    this.requestId,
+  });
+
+  factory GroupJoinResultModel.fromJson(Map<String, dynamic> json) {
+    final rawReqId = json['request_id'] ?? json['requestId'];
+    final chatJson = json['chat'];
+    return GroupJoinResultModel(
+      status: json['status']?.toString() ?? '',
+      chat: chatJson is Map
+          ? ServerChatModel.fromJson(Map<String, dynamic>.from(chatJson))
+          : null,
+      requestId: rawReqId is int
+          ? rawReqId
+          : int.tryParse(rawReqId?.toString() ?? ''),
+    );
+  }
+}
+
+class GroupJoinRequestModel {
+  final int id;
+  final String createdAt;
+  final UserModel user;
+
+  const GroupJoinRequestModel({
+    required this.id,
+    required this.createdAt,
+    required this.user,
+  });
+
+  factory GroupJoinRequestModel.fromJson(Map<String, dynamic> json) {
+    final rawId = json['id'] ?? json['request_id'] ?? json['requestId'];
+    final rawUser = json['user'];
+    return GroupJoinRequestModel(
+      id: rawId is int ? rawId : int.tryParse(rawId?.toString() ?? '') ?? 0,
+      createdAt:
+          (json['created_at'] ?? json['createdAt'])?.toString() ?? '',
+      user: rawUser is Map
+          ? UserModel.fromJson(Map<String, dynamic>.from(rawUser))
+          : UserModel.fromJson(json),
+    );
+  }
+}
+
+class GroupJoinRequestsPageModel {
+  final List<GroupJoinRequestModel> items;
+  final PaginationMeta pagination;
+
+  const GroupJoinRequestsPageModel({
+    required this.items,
+    required this.pagination,
+  });
+}
+
+class ChatMediaTabItem {
+  final int messageId;
+  final int senderId;
+  final String senderName;
+  final String? senderAvatar;
+  final String kind; // 'image' | 'video' | 'audio' | 'doc'
+  final String url;
+  final String fileName;
+  final String? fileType;
+  final int? fileSize;
+  final String createdAt;
+
+  const ChatMediaTabItem({
+    required this.messageId,
+    required this.senderId,
+    required this.senderName,
+    this.senderAvatar,
+    required this.kind,
+    required this.url,
+    required this.fileName,
+    this.fileType,
+    this.fileSize,
+    required this.createdAt,
+  });
+
+  factory ChatMediaTabItem.fromJson(Map<String, dynamic> json) {
+    int readInt(dynamic v, [int fallback = 0]) =>
+        v is int ? v : int.tryParse(v?.toString() ?? '') ?? fallback;
+    final rawSize = json['file_size'] ?? json['fileSize'];
+    return ChatMediaTabItem(
+      messageId: readInt(json['message_id'] ?? json['messageId'] ?? json['id']),
+      senderId: readInt(json['sender_id'] ?? json['senderId']),
+      senderName:
+          (json['sender_name'] ?? json['senderName'])?.toString() ?? 'Member',
+      senderAvatar:
+          (json['sender_avatar'] ?? json['senderAvatar'])?.toString(),
+      kind: json['kind']?.toString() ?? 'doc',
+      url: (json['url'] ?? json['file_path'] ?? json['filePath'])?.toString() ??
+          '',
+      fileName:
+          (json['file_name'] ?? json['fileName'])?.toString() ?? 'File',
+      fileType: (json['file_type'] ?? json['fileType'])?.toString(),
+      fileSize: rawSize == null
+          ? null
+          : (rawSize is int ? rawSize : int.tryParse(rawSize.toString())),
+      createdAt:
+          (json['created_at'] ?? json['createdAt'])?.toString() ?? '',
+    );
+  }
+
+  String get fullUrl {
+    if (url.startsWith('http://') || url.startsWith('https://')) {
+      return url;
+    }
+    final apiBase = ServerApiService.baseUrl.replaceFirst(RegExp(r'/+$'), '');
+    final origin = apiBase.replaceFirst(RegExp(r'/api$'), '');
+    final clean = url.replaceFirst(RegExp(r'^/+'), '');
+    if (clean.isEmpty) return '';
+    if (clean.startsWith('api/')) return '$origin/$clean';
+    if (clean.startsWith('files/')) return '$apiBase/$clean';
+    return '$apiBase/files/$clean';
+  }
+}
+
+class ChatLinkTabItem {
+  final int messageId;
+  final int senderId;
+  final String senderName;
+  final String url;
+  final String? domain;
+  final String? title;
+  final String createdAt;
+
+  const ChatLinkTabItem({
+    required this.messageId,
+    required this.senderId,
+    required this.senderName,
+    required this.url,
+    this.domain,
+    this.title,
+    required this.createdAt,
+  });
+
+  factory ChatLinkTabItem.fromJson(Map<String, dynamic> json) {
+    int readInt(dynamic v, [int fallback = 0]) =>
+        v is int ? v : int.tryParse(v?.toString() ?? '') ?? fallback;
+    return ChatLinkTabItem(
+      messageId: readInt(json['message_id'] ?? json['messageId'] ?? json['id']),
+      senderId: readInt(json['sender_id'] ?? json['senderId']),
+      senderName:
+          (json['sender_name'] ?? json['senderName'])?.toString() ?? 'Member',
+      url: json['url']?.toString() ?? '',
+      domain: json['domain']?.toString(),
+      title: json['title']?.toString(),
+      createdAt:
+          (json['created_at'] ?? json['createdAt'])?.toString() ?? '',
+    );
+  }
+
+  String decryptedUrl(String chatId) {
+    final trimmed = url.trim();
+    if (trimmed.isEmpty) return '';
+    if (trimmed.startsWith('ENC:v1:')) {
+      final dec = stripFwdMarker(
+        E2eCryptoService.instance.decryptText(trimmed, 'chat_key_$chatId'),
+      ).trim();
+      return dec == trimmed ? '' : dec;
+    }
+    return trimmed;
+  }
+}
+
+class ChatMediaTabPageModel {
+  final String tab; // 'media' | 'documents' | 'links'
+  final MediaCountsModel counts;
+  final List<ChatMediaTabItem> mediaItems;
+  final List<ChatLinkTabItem> linkItems;
+  final PaginationMeta pagination;
+
+  const ChatMediaTabPageModel({
+    required this.tab,
+    required this.counts,
+    this.mediaItems = const [],
+    this.linkItems = const [],
+    required this.pagination,
+  });
+
+  factory ChatMediaTabPageModel.fromJson(Map<String, dynamic> json) {
+    final tab = json['tab']?.toString() ?? 'media';
+    final counts = json['counts'] is Map
+        ? MediaCountsModel.fromJson(
+            Map<String, dynamic>.from(json['counts'] as Map),
+          )
+        : const MediaCountsModel();
+    final pagination = json['pagination'] is Map
+        ? PaginationMeta.fromJson(
+            Map<String, dynamic>.from(json['pagination'] as Map),
+          )
+        : const PaginationMeta();
+
+    final rawItems = json['items'] is List ? json['items'] as List : const [];
+    final mediaItems = <ChatMediaTabItem>[];
+    final linkItems = <ChatLinkTabItem>[];
+
+    if (tab == 'links') {
+      for (final item in rawItems) {
+        if (item is Map) {
+          linkItems.add(
+            ChatLinkTabItem.fromJson(Map<String, dynamic>.from(item)),
+          );
+        }
+      }
+    } else {
+      for (final item in rawItems) {
+        if (item is Map) {
+          mediaItems.add(
+            ChatMediaTabItem.fromJson(Map<String, dynamic>.from(item)),
+          );
+        }
+      }
+    }
+
+    return ChatMediaTabPageModel(
+      tab: tab,
+      counts: counts,
+      mediaItems: mediaItems,
+      linkItems: linkItems,
+      pagination: pagination,
+    );
+  }
+}
+
 /// Represents a 1-to-1 or group Chat Head on the server.
 class ServerChatModel {
   final int id;
   final String? groupName;
   final String? groupAvatar;
+  final String? description;
   final bool isGroup;
+  final String joinMode;
+  final String? myRole;
+  final bool isCreator;
+  final String? inviteCode;
+  final String? inviteUrl;
+  final String? inviteWebUrl;
+  final int pendingRequestsCount;
+  final int adminCount;
+  final MediaCountsModel? mediaCounts;
+  final List<int> skippedUserIds;
   final String? lastMessageCiphertext;
   final String? lastMessage;
   final String? lastMessageFilePath;
   final String? lastMessageFileName;
+  final String? lastMessageFileType;
   final int? lastMessageId;
   final int? lastMessageSenderId;
   final String? lastMessageCreatedAt;
   final String? lastMessageMsgType;
+  final bool lastMessageIsDeleted;
+  final String? lastMessageCallType;
+  final String? lastMessageCallStatus;
   final bool? lastMessageIsRead;
   final bool? lastMessageIsDelivered;
   final String? lastMessageStatus;
+  final String? lastOutgoingDeliveredAt;
+  final String? lastOutgoingReadAt;
+  final bool hasUndeliveredIncoming;
   final int unreadCount;
   final int disappearType;
   final List<UserModel> members;
@@ -553,18 +978,36 @@ class ServerChatModel {
     required this.id,
     this.groupName,
     this.groupAvatar,
+    this.description,
     this.isGroup = false,
+    this.joinMode = 'anyone',
+    this.myRole,
+    this.isCreator = false,
+    this.inviteCode,
+    this.inviteUrl,
+    this.inviteWebUrl,
+    this.pendingRequestsCount = 0,
+    this.adminCount = 0,
+    this.mediaCounts,
+    this.skippedUserIds = const [],
     this.lastMessageCiphertext,
     this.lastMessage,
     this.lastMessageFilePath,
     this.lastMessageFileName,
+    this.lastMessageFileType,
     this.lastMessageId,
     this.lastMessageSenderId,
     this.lastMessageCreatedAt,
     this.lastMessageMsgType,
+    this.lastMessageIsDeleted = false,
+    this.lastMessageCallType,
+    this.lastMessageCallStatus,
     this.lastMessageIsRead,
     this.lastMessageIsDelivered,
     this.lastMessageStatus,
+    this.lastOutgoingDeliveredAt,
+    this.lastOutgoingReadAt,
+    this.hasUndeliveredIncoming = false,
     this.unreadCount = 0,
     this.disappearType = 0,
     required this.members,
@@ -646,6 +1089,8 @@ class ServerChatModel {
             publicKey: existing.publicKey ?? extraUser.publicKey,
             avatar: updatedAvatar,
             role: existing.role ?? extraUser.role,
+            isCreator: existing.isCreator || extraUser.isCreator,
+            joinedAt: existing.joinedAt ?? extraUser.joinedAt,
             encryptedPrivateKey:
                 existing.encryptedPrivateKey ?? extraUser.encryptedPrivateKey,
             keySalt: existing.keySalt ?? extraUser.keySalt,
@@ -667,9 +1112,62 @@ class ServerChatModel {
         json['last_msg'] ??
         json['lastMsg'];
 
-    final lastMessageJson = rawLastMessage is Map
-        ? Map<String, dynamic>.from(rawLastMessage)
-        : <String, dynamic>{};
+    Map<String, dynamic> lastMessageJson = {};
+    String? rawLastMessageString;
+    if (rawLastMessage is Map) {
+      lastMessageJson = Map<String, dynamic>.from(rawLastMessage);
+    } else if (rawLastMessage is String) {
+      final trimmed = rawLastMessage.trim();
+      if (trimmed.isNotEmpty && trimmed.toLowerCase() != 'null') {
+        if (trimmed.startsWith('{')) {
+          try {
+            final decoded = jsonDecode(trimmed);
+            if (decoded is Map) {
+              final map = Map<String, dynamic>.from(decoded);
+              final isPureLocation = map.containsKey('latitude') ||
+                  map.containsKey('longitude') ||
+                  map.containsKey('location_id');
+              if (!isPureLocation &&
+                  (map.containsKey('message') ||
+                      map.containsKey('ciphertext') ||
+                      map.containsKey('encrypted_message') ||
+                      map.containsKey('text') ||
+                      map.containsKey('content') ||
+                      map.containsKey('msg_type') ||
+                      map.containsKey('file_path') ||
+                      map.containsKey('sender_id') ||
+                      map.containsKey('chat_head_id'))) {
+                lastMessageJson = map;
+              } else {
+                rawLastMessageString = trimmed;
+              }
+            } else {
+              rawLastMessageString = trimmed;
+            }
+          } catch (_) {
+            rawLastMessageString = trimmed;
+          }
+        } else {
+          rawLastMessageString = trimmed;
+        }
+      }
+    }
+
+    String? cleanOptionalField(dynamic val) {
+      if (val == null) return null;
+      if (val is Map) {
+        final cleaned = cleanMessageContentString(val);
+        return cleaned.isEmpty ? null : cleaned;
+      }
+      final s = val.toString().trim();
+      if (s.isEmpty || s.toLowerCase() == 'null') return null;
+      final cleaned = cleanMessageContentString(s);
+      return cleaned.isEmpty ? null : cleaned;
+    }
+
+    String? cleanSimpleField(dynamic val) {
+      return cleanAvatarField(val);
+    }
 
     final rawId =
         json['id'] ??
@@ -738,6 +1236,23 @@ class ServerChatModel {
         rawLocked == 'true' ||
         rawLocked == '1';
 
+    final rawMediaCounts = json['media_counts'] ?? json['mediaCounts'];
+    final MediaCountsModel? parsedMediaCounts = rawMediaCounts is Map
+        ? MediaCountsModel.fromJson(Map<String, dynamic>.from(rawMediaCounts))
+        : null;
+
+    final rawSkipped = json['skipped_user_ids'] ?? json['skippedUserIds'];
+    final skippedIds = <int>[];
+    if (rawSkipped is List) {
+      for (final item in rawSkipped) {
+        final parsed = item is int ? item : int.tryParse(item?.toString() ?? '');
+        if (parsed != null && parsed > 0) skippedIds.add(parsed);
+      }
+    }
+
+    int parseIntField(dynamic val, [int fallback = 0]) =>
+        val is int ? val : int.tryParse(val?.toString() ?? '') ?? fallback;
+
     return ServerChatModel(
       id: rawId is int ? rawId : (int.tryParse(rawId?.toString() ?? '') ?? 0),
       groupName:
@@ -746,33 +1261,94 @@ class ServerChatModel {
                   json['name'] ??
                   json['title'])
               ?.toString(),
-      groupAvatar:
-          (json['group_avatar'] ??
-                  json['groupAvatar'] ??
-                  json['avatar'] ??
-                  json['icon'])
-              ?.toString(),
+      groupAvatar: () {
+        const groupKeys = [
+          'group_avatar',
+          'groupAvatar',
+          'group_image',
+          'groupImage',
+        ];
+        if (isGroupVal) {
+          if (groupKeys.any(json.containsKey)) {
+            for (final k in groupKeys) {
+              if (json.containsKey(k)) {
+                final cleaned = cleanAvatarField(json[k]);
+                if (cleaned != null) return cleaned;
+              }
+            }
+            return null;
+          }
+          return cleanAvatarField(json['avatar'] ?? json['icon']);
+        }
+        return cleanAvatarField(
+          json['group_avatar'] ??
+              json['groupAvatar'] ??
+              json['avatar'] ??
+              json['icon'],
+        );
+      }(),
+      description: json['description']?.toString(),
       isGroup: isGroupVal,
+      joinMode:
+          (json['join_mode'] ?? json['joinMode'])?.toString() ?? 'anyone',
+      myRole: (json['my_role'] ?? json['myRole'])?.toString(),
+      isCreator:
+          json['is_creator'] == true ||
+          json['is_creator'] == 1 ||
+          json['isCreator'] == true,
+      inviteCode: (json['invite_code'] ?? json['inviteCode'])?.toString(),
+      inviteUrl: (json['invite_url'] ?? json['inviteUrl'])?.toString(),
+      inviteWebUrl:
+          (json['invite_web_url'] ?? json['inviteWebUrl'])?.toString(),
+      pendingRequestsCount: parseIntField(
+        json['pending_requests_count'] ?? json['pendingRequestsCount'],
+      ),
+      adminCount: parseIntField(json['admin_count'] ?? json['adminCount']),
+      mediaCounts: parsedMediaCounts,
+      skippedUserIds: skippedIds,
       lastMessageCiphertext:
-          lastMessageJson['ciphertext']?.toString() ??
-          lastMessageJson['encrypted_message']?.toString() ??
-          json['last_message_ciphertext']?.toString() ??
-          json['lastMessageCiphertext']?.toString() ??
-          json['ciphertext']?.toString(),
-      lastMessage:
-          lastMessageJson['message']?.toString() ??
-          lastMessageJson['text']?.toString() ??
-          lastMessageJson['content']?.toString() ??
-          (rawLastMessage is String ? rawLastMessage : null),
+          cleanOptionalField(lastMessageJson['ciphertext']) ??
+          cleanOptionalField(lastMessageJson['encrypted_message']) ??
+          cleanOptionalField(json['last_message_ciphertext']) ??
+          cleanOptionalField(json['lastMessageCiphertext']) ??
+          cleanOptionalField(json['ciphertext']),
+      lastMessage: () {
+        final rawMsgType =
+            (lastMessageJson['msg_type'] ??
+                    lastMessageJson['msgType'] ??
+                    lastMessageJson['type'] ??
+                    json['last_message_type'])
+                ?.toString();
+        if (rawMsgType == 'location' || rawMsgType == 'live_location') {
+          final ll =
+              lastMessageJson['live_location'] ?? lastMessageJson['location'];
+          if (ll is Map) {
+            return jsonEncode(Map<String, dynamic>.from(ll));
+          }
+        }
+        return cleanOptionalField(lastMessageJson['message']) ??
+            cleanOptionalField(lastMessageJson['text']) ??
+            cleanOptionalField(lastMessageJson['content']) ??
+            cleanOptionalField(rawLastMessageString);
+      }(),
       lastMessageFilePath:
-          lastMessageJson['file_path']?.toString() ??
-          lastMessageJson['filePath']?.toString() ??
-          lastMessageJson['file_url']?.toString() ??
-          lastMessageJson['fileUrl']?.toString(),
+          cleanSimpleField(lastMessageJson['file_path']) ??
+          cleanSimpleField(lastMessageJson['filePath']) ??
+          cleanSimpleField(lastMessageJson['file_url']) ??
+          cleanSimpleField(lastMessageJson['fileUrl']) ??
+          cleanSimpleField(json['last_message_file_path']) ??
+          cleanSimpleField(json['lastMessageFilePath']),
       lastMessageFileName:
-          lastMessageJson['file_name']?.toString() ??
-          lastMessageJson['fileName']?.toString() ??
-          lastMessageJson['name']?.toString(),
+          cleanSimpleField(lastMessageJson['file_name']) ??
+          cleanSimpleField(lastMessageJson['fileName']) ??
+          cleanSimpleField(lastMessageJson['name']) ??
+          cleanSimpleField(json['last_message_file_name']) ??
+          cleanSimpleField(json['lastMessageFileName']),
+      lastMessageFileType:
+          cleanSimpleField(lastMessageJson['file_type']) ??
+          cleanSimpleField(lastMessageJson['fileType']) ??
+          cleanSimpleField(json['last_message_file_type']) ??
+          cleanSimpleField(json['lastMessageFileType']),
       lastMessageId: int.tryParse(lastMessageJson['id']?.toString() ?? ''),
       lastMessageSenderId: int.tryParse(
         (lastMessageJson['sender_id'] ??
@@ -793,6 +1369,14 @@ class ServerChatModel {
                   lastMessageJson['type'] ??
                   json['last_message_type'])
               ?.toString(),
+      lastMessageIsDeleted:
+          lastMessageJson['is_deleted'] == true ||
+          lastMessageJson['is_deleted'] == 1 ||
+          lastMessageJson['isDeleted'] == true,
+      lastMessageCallType:
+          cleanSimpleField(lastMessageJson['call_type'] ?? lastMessageJson['callType']),
+      lastMessageCallStatus:
+          cleanSimpleField(lastMessageJson['call_status'] ?? lastMessageJson['callStatus']),
       lastMessageIsRead: _parseOptionalBool(
         lastMessageJson['is_read'] ??
             lastMessageJson['isRead'] ??
@@ -822,37 +1406,55 @@ class ServerChatModel {
                       'seen'
                   ? true
                   : null)),
-      lastMessageIsDelivered: _parseOptionalBool(
-        lastMessageJson['is_delivered'] ??
-            lastMessageJson['isDelivered'] ??
-            lastMessageJson['delivered'] ??
-            json['last_message_is_delivered'] ??
-            json['lastMessageIsDelivered'],
-      ) ??
-          ((lastMessageJson['delivered_at'] ??
-                      lastMessageJson['deliveredAt']) !=
-                  null &&
-                  (lastMessageJson['delivered_at'] ??
-                          lastMessageJson['deliveredAt'])
-                      .toString()
-                      .trim()
-                      .isNotEmpty &&
-                  (lastMessageJson['delivered_at'] ??
-                          lastMessageJson['deliveredAt'])
+      lastMessageIsDelivered: (_parseOptionalBool(
+                lastMessageJson['all_delivered'] ??
+                    lastMessageJson['allDelivered'] ??
+                    json['all_delivered'] ??
+                    json['allDelivered'],
+              ) ==
+              false)
+          ? false
+          : (_parseOptionalBool(
+                lastMessageJson['is_delivered'] ??
+                    lastMessageJson['isDelivered'] ??
+                    lastMessageJson['delivered'] ??
+                    json['last_message_is_delivered'] ??
+                    json['lastMessageIsDelivered'],
+              ) ??
+              ((lastMessageJson['delivered_at'] ??
+                          lastMessageJson['deliveredAt']) !=
+                      null &&
+                      (lastMessageJson['delivered_at'] ??
+                              lastMessageJson['deliveredAt'])
                           .toString()
-                          .trim() !=
-                      'null'
-              ? true
-              : ((lastMessageJson['status'] ?? json['last_message_status'])
-                          ?.toString()
-                          .toLowerCase()
-                          .trim() ==
-                      'delivered'
+                          .trim()
+                          .isNotEmpty &&
+                      (lastMessageJson['delivered_at'] ??
+                              lastMessageJson['deliveredAt'])
+                              .toString()
+                              .trim() !=
+                          'null'
                   ? true
-                  : null)),
+                  : ((lastMessageJson['status'] ?? json['last_message_status'])
+                              ?.toString()
+                              .toLowerCase()
+                              .trim() ==
+                          'delivered'
+                      ? true
+                      : null))),
       lastMessageStatus:
           (lastMessageJson['status'] ?? json['last_message_status'])
               ?.toString(),
+      lastOutgoingDeliveredAt:
+          (json['last_outgoing_delivered_at'] ?? json['lastOutgoingDeliveredAt'])
+              ?.toString(),
+      lastOutgoingReadAt:
+          (json['last_outgoing_read_at'] ?? json['lastOutgoingReadAt'])
+              ?.toString(),
+      hasUndeliveredIncoming: _parseOptionalBool(
+            json['has_undelivered_incoming'] ?? json['hasUndeliveredIncoming'],
+          ) ??
+          false,
       unreadCount: unreadVal,
       disappearType: disappearVal,
       members: membersList,
@@ -894,15 +1496,45 @@ class ServerChatModel {
 String cleanMessageContentString(dynamic val) {
   if (val == null) return '';
   if (val is Map) {
-    final inner = val['message'] ?? val['ciphertext'] ?? val['text'] ?? val['content'];
-    if (inner != null && inner is! Map) {
+    final inner =
+        val['ciphertext'] ??
+        val['encrypted_message'] ??
+        val['message'] ??
+        val['text'] ??
+        val['content'];
+    if (inner != null && inner.toString().trim().toLowerCase() != 'null') {
       return cleanMessageContentString(inner);
     }
     return '';
   }
 
   final str = val.toString().trim();
-  if (str.isEmpty) return '';
+  if (str.isEmpty || str.toLowerCase() == 'null') return '';
+
+  // Try proper JSON decode first if it looks like a JSON object
+  if (str.startsWith('{') && str.endsWith('}')) {
+    try {
+      final decoded = jsonDecode(str);
+      if (decoded is Map) {
+        final isLocation = decoded.containsKey('latitude') ||
+            decoded.containsKey('longitude') ||
+            decoded.containsKey('location_id');
+        if (!isLocation) {
+          final inner =
+              decoded['ciphertext'] ??
+              decoded['encrypted_message'] ??
+              decoded['message'] ??
+              decoded['text'] ??
+              decoded['content'];
+          if (inner != null && inner.toString().trim().toLowerCase() != 'null') {
+            return cleanMessageContentString(inner);
+          }
+        }
+      }
+    } catch (_) {
+      // Fall through to stringified Map regex extraction
+    }
+  }
 
   // Check if stringified Map or JSON payload object like "{id: 8431, ..., message: ENC:v1:..."
   if (str.startsWith('{') &&
@@ -910,25 +1542,42 @@ String cleanMessageContentString(dynamic val) {
        str.contains('"message":') ||
        str.contains('ciphertext:') ||
        str.contains('"ciphertext":') ||
+       str.contains('encrypted_message:') ||
+       str.contains('"encrypted_message":') ||
        str.contains('chat_head_id:') ||
        str.contains('"chat_head_id":'))) {
-    final regCipher = RegExp(r'(?:ciphertext|"ciphertext")\s*:\s*([^,}]+)');
-    final regMsg = RegExp(r'(?:message|"message")\s*:\s*([^,}]+)');
+    String? stripSurroundingQuotes(String? raw) {
+      if (raw == null) return null;
+      var s = raw.trim();
+      if (s.length >= 2 &&
+          ((s.startsWith('"') && s.endsWith('"')) ||
+              (s.startsWith("'") && s.endsWith("'")))) {
+        s = s.substring(1, s.length - 1).trim();
+      }
+      return s;
+    }
+
+    final regCipher = RegExp(
+      r'(?:ciphertext|"ciphertext"|encrypted_message|"encrypted_message")\s*:\s*([^,}]+)',
+    );
+    final regMsg = RegExp(
+      r'(?:message|"message"|text|"text"|content|"content")\s*:\s*([^,}]+)',
+    );
 
     final matchCipher = regCipher.firstMatch(str);
     final matchMsg = regMsg.firstMatch(str);
 
-    final extractedCipher = matchCipher?.group(1)?.trim();
-    final extractedMsg = matchMsg?.group(1)?.trim();
+    final extractedCipher = stripSurroundingQuotes(matchCipher?.group(1));
+    final extractedMsg = stripSurroundingQuotes(matchMsg?.group(1));
 
     if (extractedCipher != null &&
         extractedCipher.isNotEmpty &&
-        extractedCipher != 'null') {
+        extractedCipher.toLowerCase() != 'null') {
       return cleanMessageContentString(extractedCipher);
     }
     if (extractedMsg != null &&
         extractedMsg.isNotEmpty &&
-        extractedMsg != 'null') {
+        extractedMsg.toLowerCase() != 'null') {
       return cleanMessageContentString(extractedMsg);
     }
   }
@@ -959,6 +1608,10 @@ class ServerMessageModel {
   final bool isDelivered;
   final String status;
   final String? deliveredAt;
+  final String? readAt;
+  final String? clientId;
+  final bool? allDelivered;
+  final bool? allRead;
   final bool isEdited;
   final bool isDeleted;
   final bool isSaved;
@@ -991,6 +1644,10 @@ class ServerMessageModel {
     this.isDelivered = false,
     this.status = 'sent',
     this.deliveredAt,
+    this.readAt,
+    this.clientId,
+    this.allDelivered,
+    this.allRead,
     this.isEdited = false,
     this.isDeleted = false,
     this.isSaved = false,
@@ -1085,9 +1742,24 @@ class ServerMessageModel {
         ?.toString()
         .trim();
 
+    final rawAllDelivered =
+        targetJson['all_delivered'] ?? targetJson['allDelivered'];
+    final bool? allDeliveredVal = ServerChatModel._parseOptionalBool(rawAllDelivered);
+
+    final rawAllRead = targetJson['all_read'] ?? targetJson['allRead'];
+    final bool? allReadVal = ServerChatModel._parseOptionalBool(rawAllRead);
+
+    if (allReadVal == false && rawStatus != 'read' && rawStatus != 'seen') {
+      isReadVal = false;
+    }
+
     bool isDeliveredVal = isReadVal;
     if (!isDeliveredVal) {
-      if (explicitDelivered == true ||
+      if (allDeliveredVal == false) {
+        // Group chat backend marks chats.delivered_at on first recipient;
+        // ignore status: 'delivered' until all_delivered == true.
+        isDeliveredVal = false;
+      } else if (explicitDelivered == true ||
           explicitDelivered == 1 ||
           explicitDelivered == '1' ||
           explicitDelivered == 'true') {
@@ -1114,9 +1786,14 @@ class ServerMessageModel {
             ? 'delivered'
             : (rawStatus != null &&
                     rawStatus.isNotEmpty &&
-                    rawStatus != 'null'
+                    rawStatus != 'null' &&
+                    !(allDeliveredVal == false && rawStatus == 'delivered')
                 ? rawStatus
                 : 'sent'));
+
+    final clientIdStr = (targetJson['client_id'] ?? targetJson['clientId'])
+        ?.toString()
+        .trim();
 
     final rawMsgType = (targetJson['msg_type'] ?? targetJson['msgType'])?.toString();
     final rawCallId = targetJson['call_id'] ?? targetJson['callId'];
@@ -1180,7 +1857,23 @@ class ServerMessageModel {
       isRead: isReadVal,
       isDelivered: isDeliveredVal,
       status: statusVal,
-      deliveredAt: (targetJson['delivered_at'] ?? targetJson['deliveredAt'])?.toString(),
+      deliveredAt: (deliveredAtStr != null &&
+              deliveredAtStr.isNotEmpty &&
+              deliveredAtStr != 'null')
+          ? deliveredAtStr
+          : null,
+      readAt: (readAtStr != null &&
+              readAtStr.isNotEmpty &&
+              readAtStr != 'null')
+          ? readAtStr
+          : null,
+      clientId: (clientIdStr != null &&
+              clientIdStr.isNotEmpty &&
+              clientIdStr != 'null')
+          ? clientIdStr
+          : null,
+      allDelivered: allDeliveredVal,
+      allRead: allReadVal,
       isEdited: targetJson['is_edited'] == true || targetJson['is_edited'] == 1,
       isDeleted: targetJson['is_deleted'] == true || targetJson['is_deleted'] == 1,
       isSaved: targetJson['is_saved'] == true || targetJson['is_saved'] == 1,
@@ -1204,7 +1897,9 @@ class ServerMessageModel {
   }
 
   String _decryptRaw(String secretKey) {
-    if (msgType == 'location' || msgType == 'live_location') {
+    if (msgType == 'system' ||
+        msgType == 'location' ||
+        msgType == 'live_location') {
       return message?.isNotEmpty == true ? message! : ciphertext;
     }
     final raw = cleanMessageContentString(
@@ -1214,10 +1909,12 @@ class ServerMessageModel {
   }
 
   /// True when the sender forwarded this message (marker inside the ciphertext).
-  bool forwardedFlag(String secretKey) => hasFwdMarker(_decryptRaw(secretKey));
+  bool forwardedFlag(String secretKey) =>
+      msgType == 'system' ? false : hasFwdMarker(_decryptRaw(secretKey));
 
-  String decryptedContent(String secretKey) =>
-      stripFwdMarker(_decryptRaw(secretKey));
+  String decryptedContent(String secretKey) => msgType == 'system'
+      ? _decryptRaw(secretKey)
+      : stripFwdMarker(_decryptRaw(secretKey));
 }
 
 /// Response returned by Auth Login/Register endpoints.
@@ -1909,6 +2606,73 @@ class CallHistoryPaginatedResponse {
       total: total,
       totalPages: totalPages,
       hasMore: hasMore,
+    );
+  }
+}
+
+/// Response model for `GET /users/me/lock-pin/status`.
+class LockPinStatusModel {
+  final bool isDefault;
+  final bool isLockedOut;
+  final int failedAttempts;
+  final String? lockedUntil;
+  final int? retryAfterSeconds;
+
+  const LockPinStatusModel({
+    required this.isDefault,
+    this.isLockedOut = false,
+    this.failedAttempts = 0,
+    this.lockedUntil,
+    this.retryAfterSeconds,
+  });
+
+  bool get hasCustomPin => !isDefault;
+
+  factory LockPinStatusModel.fromJson(Map<String, dynamic> json) {
+    final data = json['data'] is Map<String, dynamic>
+        ? json['data'] as Map<String, dynamic>
+        : (json['data'] is Map
+            ? Map<String, dynamic>.from(json['data'] as Map)
+            : json);
+
+    bool parseBool(dynamic v, {bool fallback = false}) {
+      if (v is bool) return v;
+      if (v is num) return v != 0;
+      if (v is String) {
+        final low = v.toLowerCase().trim();
+        if (low == 'true' || low == '1') return true;
+        if (low == 'false' || low == '0') return false;
+      }
+      return fallback;
+    }
+
+    int parseInt(dynamic v, {int fallback = 0}) {
+      if (v is int) return v;
+      if (v is num) return v.toInt();
+      return int.tryParse(v?.toString() ?? '') ?? fallback;
+    }
+
+    final rawIsDefault = data['is_default'] ?? data['isDefault'];
+    final rawHasCustom = data['has_custom_pin'] ??
+        data['hasCustomPin'] ??
+        data['is_set'] ??
+        data['isSet'];
+    final isDefault = rawIsDefault != null
+        ? parseBool(rawIsDefault, fallback: true)
+        : (rawHasCustom != null
+            ? !parseBool(rawHasCustom, fallback: false)
+            : true);
+
+    return LockPinStatusModel(
+      isDefault: isDefault,
+      isLockedOut: parseBool(data['is_locked_out'] ?? data['isLockedOut']),
+      failedAttempts:
+          parseInt(data['failed_attempts'] ?? data['failedAttempts']),
+      lockedUntil: (data['locked_until'] ?? data['lockedUntil'])?.toString(),
+      retryAfterSeconds: data['retry_after_seconds'] != null ||
+              data['retryAfterSeconds'] != null
+          ? parseInt(data['retry_after_seconds'] ?? data['retryAfterSeconds'])
+          : null,
     );
   }
 }

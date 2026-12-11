@@ -39,14 +39,45 @@ class ConversationTile extends StatelessWidget {
         ? conversation.messages.last
         : null;
 
-    final isLastMsgFromMe = lastMsg != null && lastMsg.senderId == 'user';
+    final isLastMsgFromMe = lastMsg != null
+        ? lastMsg.senderId == 'user'
+        : (conversation.lastMessageIsMe == true);
 
     IconData? statusIcon;
     Color? statusColor;
 
     if (isLastMsgFromMe) {
-      final status = lastMsg.messageStatus;
-      if (status == MessageStatus.sending) {
+      MessageStatus status;
+      if (lastMsg != null) {
+        status = lastMsg.messageStatus;
+        if (status != MessageStatus.sending && status != MessageStatus.failed) {
+          if (conversation.lastMessageIsRead == true ||
+              (conversation.lastOutgoingReadAt != null &&
+                  !lastMsg.timestamp.isAfter(conversation.lastOutgoingReadAt!))) {
+            status = MessageStatus.read;
+          } else if (status != MessageStatus.read &&
+              (conversation.lastMessageIsDelivered == true ||
+                  (conversation.lastOutgoingDeliveredAt != null &&
+                      !lastMsg.timestamp.isAfter(
+                        conversation.lastOutgoingDeliveredAt!,
+                      )))) {
+            status = MessageStatus.delivered;
+          }
+        }
+      } else {
+        if (conversation.lastMessageIsRead == true) {
+          status = MessageStatus.read;
+        } else if (conversation.lastMessageIsDelivered == true) {
+          status = MessageStatus.delivered;
+        } else {
+          status = MessageStatus.sent;
+        }
+      }
+
+      if (status == MessageStatus.failed) {
+        statusIcon = Icons.error_outline_rounded;
+        statusColor = const Color(0xFFFF453A);
+      } else if (status == MessageStatus.sending) {
         statusIcon = Icons.access_time_rounded;
         statusColor = AppTheme.secondaryText(isDark);
       } else if (status == MessageStatus.read) {
@@ -80,18 +111,25 @@ class ConversationTile extends StatelessWidget {
                   ValueListenableBuilder<Map<int, PresenceState>>(
                     valueListenable: PresenceStore.instance.presenceNotifier,
                     builder: (context, presenceMap, _) {
-                      final presence = PresenceStore.instance.getPresenceForChat(
-                        peerUserId: conversation.peerUserId,
-                        chatId: conversation.id,
-                        isGroup: conversation.isGroup,
-                      );
-                      final isOnline = presence != null ? presence.isOnline : conversation.isOnline;
+                      final presence = conversation.isGroup
+                          ? null
+                          : PresenceStore.instance.getPresenceForChat(
+                              peerUserId: conversation.peerUserId,
+                              chatId: conversation.id,
+                              isGroup: conversation.isGroup,
+                            );
+                      final isOnline = conversation.isGroup
+                          ? false
+                          : (presence != null
+                              ? presence.isOnline
+                              : conversation.isOnline);
                       return IosAvatar(
                         name: conversation.name,
                         imagePath: conversation.avatarUrl,
                         isOnline: isOnline,
                         size: 54,
-                        showOnline: true,
+                        showOnline: !conversation.isGroup,
+                        isGroup: conversation.isGroup,
                       );
                     },
                   ),

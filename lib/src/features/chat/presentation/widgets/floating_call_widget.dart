@@ -343,14 +343,18 @@ class _FloatingCallWidgetState extends State<FloatingCallWidget> {
                             ),
                           ),
                           Text(
-                            callService.state == CallState.active
-                                ? _formatDuration(callService.duration)
-                                : 'Connecting…',
-                            style: const TextStyle(
-                              color: Color(0xFF34C759),
+                            callService.isOnHold
+                                ? 'On Hold'
+                                : (callService.state == CallState.active
+                                    ? _formatDuration(callService.duration)
+                                    : 'Connecting…'),
+                            style: TextStyle(
+                              color: callService.isOnHold
+                                  ? const Color(0xFFFF9F0A)
+                                  : const Color(0xFF34C759),
                               fontSize: 10,
                               fontWeight: FontWeight.w600,
-                              shadows: [Shadow(color: Colors.black, blurRadius: 4)],
+                              shadows: const [Shadow(color: Colors.black, blurRadius: 4)],
                             ),
                           ),
                         ],
@@ -388,24 +392,41 @@ class _FloatingCallWidgetState extends State<FloatingCallWidget> {
                 child: Row(
                   mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                   children: [
-                    // Mute Toggle
-                    GestureDetector(
-                      onTap: callService.toggleMute,
-                      child: Container(
-                        padding: const EdgeInsets.all(6),
-                        decoration: BoxDecoration(
-                          color: callService.micOn ? Colors.black54 : Colors.white,
-                          shape: BoxShape.circle,
+                    // Unhold or Mute Toggle
+                    if (callService.isOnHold)
+                      GestureDetector(
+                        onTap: () => unawaited(callService.unholdCall()),
+                        child: Container(
+                          padding: const EdgeInsets.all(6),
+                          decoration: const BoxDecoration(
+                            color: Color(0xFF34C759),
+                            shape: BoxShape.circle,
+                          ),
+                          child: const Icon(
+                            CupertinoIcons.play_fill,
+                            color: Colors.white,
+                            size: 13,
+                          ),
                         ),
-                        child: Icon(
-                          callService.micOn
-                              ? CupertinoIcons.mic_fill
-                              : CupertinoIcons.mic_slash_fill,
-                          color: callService.micOn ? Colors.white : Colors.black,
-                          size: 13,
+                      )
+                    else
+                      GestureDetector(
+                        onTap: callService.toggleMute,
+                        child: Container(
+                          padding: const EdgeInsets.all(6),
+                          decoration: BoxDecoration(
+                            color: callService.micOn ? Colors.black54 : Colors.white,
+                            shape: BoxShape.circle,
+                          ),
+                          child: Icon(
+                            callService.micOn
+                                ? CupertinoIcons.mic_fill
+                                : CupertinoIcons.mic_slash_fill,
+                            color: callService.micOn ? Colors.white : Colors.black,
+                            size: 13,
+                          ),
                         ),
                       ),
-                    ),
 
                     // Flip Camera (if camera active)
                     if (callService.camOn)
@@ -478,7 +499,10 @@ class _FloatingCallWidgetState extends State<FloatingCallWidget> {
             child: Container(
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
               decoration: BoxDecoration(
-                color: const Color(0xFF34C759).withValues(alpha: isDark ? 0.92 : 0.96),
+                color: (callService.isOnHold
+                        ? const Color(0xFFD97706)
+                        : const Color(0xFF34C759))
+                    .withValues(alpha: isDark ? 0.92 : 0.96),
                 borderRadius: BorderRadius.circular(24),
                 border: Border.all(
                   color: Colors.white.withValues(alpha: 0.3),
@@ -496,9 +520,11 @@ class _FloatingCallWidgetState extends State<FloatingCallWidget> {
                       color: Colors.white24,
                       shape: BoxShape.circle,
                     ),
-                    child: const Center(
+                    child: Center(
                       child: Icon(
-                        CupertinoIcons.phone_fill,
+                        callService.isOnHold
+                            ? CupertinoIcons.pause_fill
+                            : CupertinoIcons.phone_fill,
                         color: Colors.white,
                         size: 16,
                       ),
@@ -523,9 +549,11 @@ class _FloatingCallWidgetState extends State<FloatingCallWidget> {
                       ),
                       const SizedBox(height: 1),
                       Text(
-                        callService.state == CallState.active
-                            ? _formatDuration(callService.duration)
-                            : 'Connecting…',
+                        callService.isOnHold
+                            ? 'On Hold'
+                            : (callService.state == CallState.active
+                                ? _formatDuration(callService.duration)
+                                : 'Connecting…'),
                         style: const TextStyle(
                           color: Colors.white70,
                           fontSize: 11,
@@ -536,31 +564,38 @@ class _FloatingCallWidgetState extends State<FloatingCallWidget> {
                   ),
                   const SizedBox(width: 12),
 
-                  // Return Button
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                    decoration: BoxDecoration(
-                      color: Colors.white.withValues(alpha: 0.25),
-                      borderRadius: BorderRadius.circular(14),
-                    ),
-                    child: const Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          'Return',
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontSize: 11,
-                            fontWeight: FontWeight.bold,
+                  // Unhold or Return Button
+                  GestureDetector(
+                    onTap: callService.isOnHold
+                        ? () => unawaited(callService.unholdCall())
+                        : widget.onTap,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                      decoration: BoxDecoration(
+                        color: Colors.white.withValues(alpha: 0.25),
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            callService.isOnHold ? 'Unhold' : 'Return',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 11,
+                              fontWeight: FontWeight.bold,
+                            ),
                           ),
-                        ),
-                        SizedBox(width: 3),
-                        Icon(
-                          CupertinoIcons.arrow_up_right,
-                          color: Colors.white,
-                          size: 12,
-                        ),
-                      ],
+                          const SizedBox(width: 3),
+                          Icon(
+                            callService.isOnHold
+                                ? CupertinoIcons.play_fill
+                                : CupertinoIcons.arrow_up_right,
+                            color: Colors.white,
+                            size: 12,
+                          ),
+                        ],
+                      ),
                     ),
                   ),
 

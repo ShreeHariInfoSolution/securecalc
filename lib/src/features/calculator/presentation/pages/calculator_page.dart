@@ -1,7 +1,9 @@
+import 'dart:async';
 import 'dart:math';
 import 'package:flutter/material.dart';
 import '../../../../core/config/app_preferences.dart';
 import '../../../../core/utils/keyboard_dismiss_observer.dart';
+import '../../../auth/domain/services/pin_throttle_service.dart';
 import '../../../auth/presentation/pages/privacy_consent_page.dart';
 import '../../domain/calculator_logic.dart';
 import '../widgets/calculator_button.dart';
@@ -35,7 +37,7 @@ class CalculatorPage extends StatefulWidget {
 
 class _CalculatorPageState extends State<CalculatorPage>
     with WidgetsBindingObserver {
-  final CalculatorLogic _logic = CalculatorLogic();
+  late final CalculatorLogic _logic;
   final ValueNotifier<int> _tick = ValueNotifier(0);
   bool _isNavigating = false;
 
@@ -44,10 +46,24 @@ class _CalculatorPageState extends State<CalculatorPage>
   @override
   void initState() {
     super.initState();
+    _logic = CalculatorLogic(
+      onFailedPinAttempt: () {
+        debugPrint('[PIN_DEBUG][CalculatorPage] onFailedPinAttempt triggered');
+        unawaited(PinThrottleService.instance.recordFailedAttempt());
+      },
+    );
+    debugPrint(
+      '[PIN_DEBUG][CalculatorPage.initState] '
+      'isDeviceReadyLocally=${AppPreferences.isDeviceReadyLocally}, '
+      'hasConsented=${AppPreferences.getHasConsented()}, '
+      'isLockedOut=${PinThrottleService.instance.isLockedOut}, '
+      'failedAttemptsInRound=${PinThrottleService.instance.failedAttempts}, '
+      'stage=${PinThrottleService.instance.lockoutStage}',
+    );
     WidgetsBinding.instance.addObserver(this);
-    CallService.instance.isCalculatorVisibleNotifier.value = true;
     hideKeyboardNow();
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      CallService.instance.isCalculatorVisibleNotifier.value = true;
       hideKeyboardNow();
     });
   }
@@ -82,16 +98,36 @@ class _CalculatorPageState extends State<CalculatorPage>
   }
 
   void _handleButton(String symbol) {
-    if (_isNavigating) return;
+    if (_isNavigating) {
+      debugPrint(
+        '[PIN_DEBUG][CalculatorPage._handleButton] ignored tap because _isNavigating=true',
+      );
+      return;
+    }
 
     final trigger = _logic.input(symbol);
     _refresh();
 
+    final isDigit = RegExp(r'^\d$').hasMatch(symbol);
+    final safeSymbol = isDigit ? '<DIGIT>' : symbol;
+    debugPrint(
+      '[PIN_DEBUG][CalculatorPage._handleButton] symbol=$safeSymbol, '
+      'displayLen=${_logic.displayValue.length}, '
+      'standalone=${_logic.isStandaloneEntry}, '
+      'rawOp=${_logic.rawOperator}, '
+      'trigger=$trigger, '
+      'isDeviceReadyLocally=${AppPreferences.isDeviceReadyLocally}',
+    );
+
     if (trigger == CalculatorTrigger.vault) {
+      unawaited(PinThrottleService.instance.resetOnSuccess());
       _triggerSecretVaultTransition(isDuress: false);
     } else if (trigger == CalculatorTrigger.duress) {
+      unawaited(PinThrottleService.instance.resetOnSuccess());
       _triggerSecretVaultTransition(isDuress: true);
     }
+    // CalculatorTrigger.throttled intentionally behaves as a normal calculator
+    // to preserve disguise and prevent brute-force probing.
   }
 
   void _handleSwipeDelete() {
@@ -101,13 +137,28 @@ class _CalculatorPageState extends State<CalculatorPage>
   }
 
   void _triggerSecretVaultTransition({bool isDuress = false}) {
-    if (_isNavigating) return;
+    if (_isNavigating) {
+      debugPrint(
+        '[PIN_DEBUG][CalculatorPage._triggerSecretVaultTransition] aborted: _isNavigating=true',
+      );
+      return;
+    }
+    if (!AppPreferences.isDeviceReadyLocally) {
+      debugPrint(
+        '[PIN_DEBUG][CalculatorPage._triggerSecretVaultTransition] aborted: isDeviceReadyLocally=false',
+      );
+      return;
+    }
     _isNavigating = true;
 
     _logic.clearAll();
     _refresh();
 
     final hasConsented = AppPreferences.getHasConsented();
+    debugPrint(
+      '[PIN_DEBUG][CalculatorPage._triggerSecretVaultTransition] '
+      'navigating (isDuress=$isDuress, hasConsented=$hasConsented)',
+    );
 
     Navigator.of(context).pushReplacement(
       PageRouteBuilder(
@@ -141,7 +192,7 @@ class _CalculatorPageState extends State<CalculatorPage>
 
             return ValueListenableBuilder<int>(
               valueListenable: _tick,
-              builder: (context, _, __) {
+              builder: (context, _, _) {
                 final String clearLabel = _logic.clearButtonLabel;
                 final String? activeOp = _logic.activeOperator;
 
@@ -169,7 +220,6 @@ class _CalculatorPageState extends State<CalculatorPage>
                               _handleSwipeDelete();
                             }
                           },
-                          onLongPress: _triggerSecretVaultTransition,
                           child: CalculatorDisplay(
                             value: _logic.displayValue,
                             expression: _logic.expression,
@@ -289,7 +339,6 @@ class _CalculatorPageState extends State<CalculatorPage>
                                   _handleSwipeDelete();
                                 }
                               },
-                              onLongPress: _triggerSecretVaultTransition,
                               child: CalculatorDisplay(
                                 value: _logic.displayValue,
                                 expression: _logic.expression,

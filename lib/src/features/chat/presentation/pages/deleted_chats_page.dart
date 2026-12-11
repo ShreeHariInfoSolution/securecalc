@@ -648,6 +648,7 @@ class _DeletedChatsPageState extends State<DeletedChatsPage> {
                     imagePath: avatarUrl,
                     size: 48,
                     showOnline: false,
+                    isGroup: chat.isGroup,
                   ),
                   const SizedBox(width: 14),
                   Expanded(

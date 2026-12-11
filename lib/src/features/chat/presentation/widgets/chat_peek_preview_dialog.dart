@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:ui';
 
 import 'package:flutter/cupertino.dart';
@@ -9,8 +10,6 @@ import 'package:flutter/services.dart';
 import 'package:securecalc/src/core/config/app_preferences.dart';
 import 'package:securecalc/src/core/theme/app_theme.dart';
 import 'package:securecalc/src/core/utils/app_toast.dart';
-import 'package:securecalc/src/core/widgets/glass_kit.dart';
-import 'package:securecalc/src/core/widgets/ios_avatar.dart';
 
 import '../../domain/entities/chat_conversation.dart';
 import '../../domain/entities/chat_message.dart';
@@ -20,9 +19,10 @@ import '../../domain/services/server_api_service.dart';
 import '../../domain/services/server_chat_manager.dart';
 import 'chat_bubble.dart';
 import 'chat_wallpaper_widget.dart';
+import 'locked_chat_pin_sheets.dart';
 import 'sticker_picker_panel.dart';
 
-/// iOS WhatsApp-style frosted glass peek preview dialog on long press in chat list.
+/// iOS & Android Liquid Glass peek preview dialog on long-press in chat list.
 class ChatPeekPreviewDialog extends StatefulWidget {
   final ChatConversation conversation;
   final VoidCallback onOpenChat;
@@ -52,11 +52,25 @@ class _ChatPeekPreviewDialogState extends State<ChatPeekPreviewDialog>
   late final AnimationController _drag = AnimationController.unbounded(
     vsync: this,
   );
+  late final AnimationController _expand = AnimationController(
+    vsync: this,
+    value: 0.0,
+    lowerBound: 0.0,
+    upperBound: 1.0,
+  );
+
+  final ScrollController _menuScrollCtl = ScrollController();
 
   static const _dismissDistance = 110.0;
   static const _spring = SpringDescription(mass: 1, stiffness: 420, damping: 30);
+  static const _expandSpring =
+      SpringDescription(mass: 1, stiffness: 360, damping: 30);
+
   bool _closing = false;
   bool _pastThreshold = false;
+  bool _expandedHapticSent = false;
+  double _lastMenuPointerDy = 0.0;
+  double _menuDragAccum = 0.0;
 
   List<ChatMessage> _last = const []; // newest first
 
@@ -71,6 +85,8 @@ class _ChatPeekPreviewDialogState extends State<ChatPeekPreviewDialog>
   void dispose() {
     _enter.dispose();
     _drag.dispose();
+    _expand.dispose();
+    _menuScrollCtl.dispose();
     super.dispose();
   }
 
@@ -84,7 +100,9 @@ class _ChatPeekPreviewDialogState extends State<ChatPeekPreviewDialog>
     // 1. Load local cached messages first so preview shows immediately
     final localList = await LocalChatStorage.instance.loadMessages(id);
     if (mounted && localList.isNotEmpty) {
-      final tail = localList.length > 8 ? localList.sublist(localList.length - 8) : localList;
+      final tail = localList.length > 14
+          ? localList.sublist(localList.length - 14)
+          : localList;
       setState(() => _last = tail.reversed.toList());
     }
 
@@ -93,17 +111,18 @@ class _ChatPeekPreviewDialogState extends State<ChatPeekPreviewDialog>
       final fresh = await ServerChatManager.instance.loadMessages(id);
       if (!mounted) return;
       if (fresh.isNotEmpty) {
-        final tail = fresh.length > 8 ? fresh.sublist(fresh.length - 8) : fresh;
+        final tail =
+            fresh.length > 14 ? fresh.sublist(fresh.length - 14) : fresh;
         setState(() => _last = tail.reversed.toList());
       }
     } catch (_) {}
   }
 
-  // ---------- Gestures (zero setState) ----------
+  // ---------- Card Drag-to-Dismiss Gestures ----------
   void _onDragUpdate(DragUpdateDetails d) {
     if (_closing) return;
     final v = _drag.value;
-    final resist = (v <= 0 && d.delta.dy < 0) ? 0.25 : 1.0; // rubber band upward
+    final resist = (v <= 0 && d.delta.dy < 0) ? 0.25 : 1.0;
     _drag.value = (v + d.delta.dy * resist).clamp(-24.0, 600.0);
     final past = _drag.value > _dismissDistance;
     if (past != _pastThreshold) {
@@ -120,6 +139,61 @@ class _ChatPeekPreviewDialogState extends State<ChatPeekPreviewDialog>
     } else {
       _drag.animateWith(SpringSimulation(_spring, _drag.value, 0, vy));
     }
+  }
+
+  // ---------- Menu Expand/Collapse Pointer Tracking ----------
+  void _onMenuPointerDown(PointerDownEvent e) {
+    _lastMenuPointerDy = 0.0;
+    _menuDragAccum = 0.0;
+    _expandedHapticSent = _expand.value >= 0.95;
+  }
+
+  void _onMenuPointerMove(PointerMoveEvent e, bool canExpand) {
+    if (_closing || !canExpand) return;
+    final dy = e.delta.dy;
+    _lastMenuPointerDy = dy;
+    _menuDragAccum += dy.abs();
+
+    final atScrollTop =
+        !_menuScrollCtl.hasClients || _menuScrollCtl.offset <= 0.5;
+
+    if (dy < 0 && _expand.value < 1.0) {
+      // Expanding upward: grow menu & shrink preview card simultaneously
+      _expand.value = (_expand.value - dy / 140.0).clamp(0.0, 1.0);
+      if (_menuScrollCtl.hasClients && _menuScrollCtl.offset != 0) {
+        _menuScrollCtl.jumpTo(0);
+      }
+      if (_expand.value >= 0.98 && !_expandedHapticSent) {
+        _expandedHapticSent = true;
+        HapticFeedback.selectionClick();
+      }
+    } else if (dy > 0 && _expand.value > 0.0 && atScrollTop) {
+      // Collapsing downward: shrink menu & restore preview card size
+      _expand.value = (_expand.value - dy / 140.0).clamp(0.0, 1.0);
+      if (_expand.value <= 0.02 && _expandedHapticSent) {
+        _expandedHapticSent = false;
+        HapticFeedback.selectionClick();
+      }
+    }
+  }
+
+  void _onMenuPointerUp(bool canExpand) {
+    if (_closing || !canExpand || _menuDragAccum < 12.0) return;
+    final cur = _expand.value;
+    if (cur <= 0.0 || cur >= 1.0) return;
+    final shouldExpand = cur > 0.30 || _lastMenuPointerDy < -2.5;
+    final target = shouldExpand ? 1.0 : 0.0;
+    if (shouldExpand && !_expandedHapticSent) {
+      HapticFeedback.selectionClick();
+    }
+    _expand.animateWith(
+      SpringSimulation(
+        _expandSpring,
+        cur,
+        target,
+        (-_lastMenuPointerDy * 25.0).clamp(-4.0, 4.0),
+      ),
+    );
   }
 
   Future<void> _dismiss({bool slide = false}) async {
@@ -156,11 +230,44 @@ class _ChatPeekPreviewDialogState extends State<ChatPeekPreviewDialog>
   }
 
   String _formatTime(DateTime date) {
-    final hour24 = date.hour;
+    final local = date.toLocal();
+    final hour24 = local.hour;
     final hour = hour24 > 12 ? hour24 - 12 : (hour24 == 0 ? 12 : hour24);
-    final min = date.minute.toString().padLeft(2, '0');
+    final min = local.minute.toString().padLeft(2, '0');
     final period = hour24 >= 12 ? 'PM' : 'AM';
     return '$hour:$min $period';
+  }
+
+  String _formatDateLabel(DateTime date) {
+    final local = date.toLocal();
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final msgDay = DateTime(local.year, local.month, local.day);
+    final diff = today.difference(msgDay).inDays;
+    if (diff == 0) return 'Today';
+    if (diff == 1) return 'Yesterday';
+    const weekdays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+    const months = [
+      'Jan',
+      'Feb',
+      'Mar',
+      'Apr',
+      'May',
+      'Jun',
+      'Jul',
+      'Aug',
+      'Sep',
+      'Oct',
+      'Nov',
+      'Dec',
+    ];
+    return '${weekdays[local.weekday - 1]}, ${local.day} ${months[local.month - 1]}';
+  }
+
+  bool _isSameDay(DateTime a, DateTime b) {
+    final la = a.toLocal();
+    final lb = b.toLocal();
+    return la.year == lb.year && la.month == lb.month && la.day == lb.day;
   }
 
   String _resolveRemoteMediaUrl(String path) {
@@ -213,6 +320,7 @@ class _ChatPeekPreviewDialogState extends State<ChatPeekPreviewDialog>
         );
       } else {
         final remoteUrl = _resolveRemoteMediaUrl(url);
+        final token = ServerApiService.instance.authToken;
         imgWidget = Image.network(
           remoteUrl,
           fit: BoxFit.cover,
@@ -220,6 +328,9 @@ class _ChatPeekPreviewDialogState extends State<ChatPeekPreviewDialog>
           height: 120,
           cacheWidth: 400,
           cacheHeight: 300,
+          headers: token != null && token.isNotEmpty
+              ? {'Authorization': 'Bearer $token'}
+              : null,
           errorBuilder: (context, error, stackTrace) => Container(
             height: 90,
             color: Colors.black12,
@@ -247,9 +358,9 @@ class _ChatPeekPreviewDialogState extends State<ChatPeekPreviewDialog>
         borderRadius: BorderRadius.circular(26),
         boxShadow: [
           BoxShadow(
-            color: Colors.black.withValues(alpha: 0.30),
-            blurRadius: 30,
-            offset: const Offset(0, 12),
+            color: Colors.black.withValues(alpha: isDark ? 0.36 : 0.22),
+            blurRadius: 32,
+            offset: const Offset(0, 14),
           ),
         ],
       ),
@@ -258,117 +369,150 @@ class _ChatPeekPreviewDialogState extends State<ChatPeekPreviewDialog>
         child: DecoratedBox(
           decoration: BoxDecoration(
             border: Border.all(
-              color: Colors.white.withValues(alpha: isDark ? 0.14 : 0.7),
+              color: Colors.white.withValues(alpha: isDark ? 0.16 : 0.78),
               width: 0.8,
             ),
             borderRadius: BorderRadius.circular(26),
           ),
-          child: Column(
+          child: Stack(
+            fit: StackFit.expand,
             children: [
-              // Glass header
-              Container(
-                height: 56,
-                padding: const EdgeInsets.symmetric(horizontal: 14),
-                decoration: BoxDecoration(
-                  color: AppTheme.glassSurface(isDark),
-                  border: Border(
-                    bottom: BorderSide(
-                      color: AppTheme.glassBorder(isDark),
-                      width: 0.5,
+              // Wallpaper and recent messages fill full card behind translucent header
+              ChatWallpaperWidget(
+                chatId: conv.id,
+                isDark: isDark,
+                backgroundUrl: conv.backgroundUrl,
+              ),
+              if (_last.isEmpty)
+                Center(
+                  child: Padding(
+                    padding: const EdgeInsets.only(top: 48),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 6,
+                      ),
+                      decoration: BoxDecoration(
+                        color: (isDark ? Colors.black : Colors.white)
+                            .withValues(alpha: 0.72),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Text(
+                        'No messages yet',
+                        style: TextStyle(
+                          fontSize: 13,
+                          color: AppTheme.secondaryText(isDark),
+                        ),
+                      ),
                     ),
                   ),
-                ),
-                child: Row(
-                  children: [
-                    IosAvatar(
-                      name: conv.name,
-                      imagePath: conv.avatarUrl,
-                      size: 34,
-                      showOnline: false,
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Text(
-                        conv.name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 16.5,
-                          fontWeight: FontWeight.w600,
-                          color: AppTheme.primaryText(isDark),
-                        ),
-                      ),
-                    ),
-                    Icon(
-                      CupertinoIcons.chevron_right,
-                      size: 15,
-                      color: AppTheme.secondaryText(isDark),
-                    ),
-                  ],
-                ),
-              ),
-              // Wallpaper and last messages
-              Expanded(
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    ChatWallpaperWidget(
-                      chatId: conv.id,
-                      isDark: isDark,
-                      backgroundUrl: conv.backgroundUrl,
-                    ),
-                    if (_last.isEmpty)
-                      Center(
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 14,
-                            vertical: 6,
-                          ),
-                          decoration: BoxDecoration(
-                            color: (isDark ? Colors.black : Colors.white)
-                                .withValues(alpha: 0.7),
-                            borderRadius: BorderRadius.circular(10),
-                          ),
-                          child: Text(
-                            'No messages yet',
-                            style: TextStyle(
-                              fontSize: 13,
-                              color: AppTheme.secondaryText(isDark),
+                )
+              else
+                ShaderMask(
+                  blendMode: BlendMode.dstIn,
+                  shaderCallback: (r) => const LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [Colors.transparent, Colors.black],
+                    stops: [0.06, 0.20],
+                  ).createShader(r),
+                  child: ListView.builder(
+                    reverse: true,
+                    physics: const NeverScrollableScrollPhysics(),
+                    padding: const EdgeInsets.fromLTRB(8, 56, 8, 10),
+                    itemCount: _last.length,
+                    itemBuilder: (_, i) {
+                      final m = _last[i];
+                      final showTail =
+                          i == 0 || _isMe(_last[i - 1]) != _isMe(m);
+                      final showDateChip = i == _last.length - 1 ||
+                          !_isSameDay(m.timestamp, _last[i + 1].timestamp);
+
+                      return Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (showDateChip)
+                            Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 8),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 4,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: isDark
+                                      ? Colors.black.withValues(alpha: 0.42)
+                                      : Colors.white.withValues(alpha: 0.78),
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                child: Text(
+                                  _formatDateLabel(m.timestamp),
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: isDark
+                                        ? Colors.white.withValues(alpha: 0.85)
+                                        : Colors.black87,
+                                  ),
+                                ),
+                              ),
                             ),
+                          _PeekBubble(
+                            msg: m,
+                            isMe: _isMe(m),
+                            isDark: isDark,
+                            showTail: showTail,
+                            maxW: w * 0.74,
+                            chatId: conv.id,
+                            time: _formatTime(m.timestamp),
+                            imageBuilder: _buildImageWidget,
+                          ),
+                        ],
+                      );
+                    },
+                  ),
+                ),
+
+              // Frosted header bar floating at top of preview card
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                height: 48,
+                child: ClipRect(
+                  child: BackdropFilter(
+                    filter: ImageFilter.blur(sigmaX: 20, sigmaY: 20),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 20),
+                      decoration: BoxDecoration(
+                        color: isDark
+                            ? const Color(0xCC222225)
+                            : Colors.white.withValues(alpha: 0.80),
+                        border: Border(
+                          bottom: BorderSide(
+                            color: isDark
+                                ? Colors.white.withValues(alpha: 0.10)
+                                : Colors.black.withValues(alpha: 0.08),
+                            width: 0.5,
                           ),
                         ),
-                      )
-                    else
-                      ShaderMask(
-                        blendMode: BlendMode.dstIn,
-                        shaderCallback: (r) => const LinearGradient(
-                          begin: Alignment.topCenter,
-                          end: Alignment.bottomCenter,
-                          colors: [Colors.transparent, Colors.black],
-                          stops: [0.0, 0.12],
-                        ).createShader(r),
-                        child: ListView.builder(
-                          reverse: true, // newest at the bottom, shows what fits
-                          physics: const NeverScrollableScrollPhysics(),
-                          padding: const EdgeInsets.fromLTRB(8, 18, 8, 10),
-                          itemCount: _last.length,
-                          itemBuilder: (_, i) {
-                            final m = _last[i];
-                            final showTail = i == 0 || _isMe(_last[i - 1]) != _isMe(m);
-                            return _PeekBubble(
-                              msg: m,
-                              isMe: _isMe(m),
-                              isDark: isDark,
-                              showTail: showTail,
-                              maxW: w * 0.74,
-                              chatId: conv.id,
-                              time: _formatTime(m.timestamp),
-                              imageBuilder: _buildImageWidget,
-                            );
-                          },
+                      ),
+                      child: Center(
+                        child: Text(
+                          conv.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            fontSize: 16.5,
+                            fontWeight: FontWeight.w600,
+                            letterSpacing: -0.2,
+                            color: AppTheme.primaryText(isDark),
+                          ),
                         ),
                       ),
-                  ],
+                    ),
+                  ),
                 ),
               ),
             ],
@@ -378,11 +522,11 @@ class _ChatPeekPreviewDialogState extends State<ChatPeekPreviewDialog>
     );
   }
 
-  List<_MenuItem> _menuItems(bool isDark) {
+  List<_MenuItem> _menuItems() {
     final c = widget.conversation;
     final me = ServerApiService.instance.currentUserId;
     final peer = c.peerUserId ?? (c.isGroup ? null : int.tryParse(c.id));
-    final canHide = !c.isGroup && peer != null && peer > 0 && peer != me;
+    final canTargetPeer = !c.isGroup && peer != null && peer > 0 && peer != me;
 
     return [
       _MenuItem(
@@ -393,18 +537,48 @@ class _ChatPeekPreviewDialogState extends State<ChatPeekPreviewDialog>
         () => _act(() => LocalChatStorage.instance.toggleUnreadConversation(c.id)),
       ),
       _MenuItem(
+        c.isPinned ? 'Unpin' : 'Pin',
+        c.isPinned ? CupertinoIcons.pin_slash : CupertinoIcons.pin,
+        () => _act(() => LocalChatStorage.instance.togglePinConversation(c.id)),
+      ),
+      _MenuItem(
         c.isArchived ? 'Unarchive' : 'Archive',
         CupertinoIcons.archivebox,
-        () => _act(() => LocalChatStorage.instance.toggleArchiveConversation(c.id)),
+        () => _act(
+          () => LocalChatStorage.instance.toggleArchiveConversation(c.id),
+        ),
       ),
       _MenuItem(
         c.isMuted ? 'Unmute' : 'Mute',
         c.isMuted ? CupertinoIcons.bell : CupertinoIcons.bell_slash,
         () => _act(() => LocalChatStorage.instance.toggleMuteConversation(c.id)),
       ),
-      if (canHide)
+      _MenuItem(
+        c.isLocked ? 'Unlock chat' : 'Lock chat',
+        c.isLocked ? CupertinoIcons.lock_open : CupertinoIcons.lock,
+        () => _act(() async {
+          final id = int.tryParse(c.id);
+          if (id == null || id <= 0) return;
+          final targetCtx = _dialogContext();
+          if (targetCtx == null) return;
+          if (c.isLocked) {
+            await LockedChatPinFlow.unlockChatWithFlow(
+              targetCtx,
+              chatId: id,
+              chatName: c.name,
+            );
+          } else {
+            await LockedChatPinFlow.lockChatWithFlow(
+              targetCtx,
+              chatId: id,
+              chatName: c.name,
+            );
+          }
+        }),
+      ),
+      if (canTargetPeer)
         _MenuItem(
-          c.isProfileHidden ? 'Show My Profile' : 'Hide My Profile',
+          c.isProfileHidden ? 'Show my profile' : 'Hide my profile',
           c.isProfileHidden ? CupertinoIcons.eye : CupertinoIcons.eye_slash,
           () => _act(() async {
             final hide = !c.isProfileHidden;
@@ -417,25 +591,19 @@ class _ChatPeekPreviewDialogState extends State<ChatPeekPreviewDialog>
             }
           }),
         ),
+      if (canTargetPeer)
+        _MenuItem(
+          c.isBlocked ? 'Unblock ${c.name}' : 'Block ${c.name}',
+          c.isBlocked ? CupertinoIcons.lock_open : CupertinoIcons.nosign,
+          () => _act(() => _confirmToggleBlock(peer, c.isBlocked)),
+        ),
       _MenuItem(
-        c.isLocked ? 'Unlock chat' : 'Lock chat',
-        c.isLocked ? CupertinoIcons.lock_open : CupertinoIcons.lock,
-        () => _act(() async {
-          final id = int.tryParse(c.id);
-          if (id == null || id <= 0) return;
-          final ok = c.isLocked
-              ? await ServerChatManager.instance.unlockChat(id)
-              : await ServerChatManager.instance.lockChat(id);
-          AppToast.show(
-            ok
-                ? (c.isLocked ? 'Chat unlocked' : 'Chat locked')
-                : 'Failed to ${c.isLocked ? "unlock" : "lock"} chat',
-            isError: !ok,
-          );
-        }),
+        'Clear chat',
+        CupertinoIcons.minus_circle,
+        () => _act(_confirmClear),
       ),
       _MenuItem(
-        'Delete Chat',
+        'Delete chat',
         CupertinoIcons.trash,
         () => _act(_confirmDelete),
         destructive: true,
@@ -443,22 +611,127 @@ class _ChatPeekPreviewDialogState extends State<ChatPeekPreviewDialog>
     ];
   }
 
-  Future<void> _confirmDelete() async {
-    final targetCtx = widget.hostContext ?? context;
-    final ok = await showCupertinoDialog<bool>(
+  BuildContext? _dialogContext() {
+    if (widget.hostContext != null && widget.hostContext!.mounted) {
+      return widget.hostContext!;
+    }
+    if (mounted) return context;
+    return null;
+  }
+
+  Future<void> _confirmToggleBlock(int peerUserId, bool currentlyBlocked) async {
+    final targetCtx = _dialogContext();
+    if (targetCtx == null) return;
+
+    if (currentlyBlocked) {
+      final ok = await ServerChatManager.instance.unblockUser(peerUserId);
+      AppToast.show(
+        ok ? 'User unblocked' : 'Failed to unblock user',
+        isError: !ok,
+      );
+      return;
+    }
+
+    final confirm = await showAdaptiveDialog<bool>(
       context: targetCtx,
-      builder: (ctx) => CupertinoAlertDialog(
-        title: const Text('Delete Chat'),
-        content: Text('Delete conversation with ${widget.conversation.name}?'),
+      builder: (ctx) => AlertDialog.adaptive(
+        title: Text('Block ${widget.conversation.name}?'),
+        content: const Text(
+          'Blocked contacts will no longer be able to call you or send you messages.',
+        ),
         actions: [
-          CupertinoDialogAction(
+          TextButton(
             onPressed: () => Navigator.pop(ctx, false),
             child: const Text('Cancel'),
           ),
-          CupertinoDialogAction(
-            isDestructiveAction: true,
+          TextButton(
             onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Delete'),
+            child: const Text(
+              'Block',
+              style: TextStyle(color: Color(0xFFFF453A)),
+            ),
+          ),
+        ],
+      ),
+    );
+    if (confirm != true) return;
+    final ok = await ServerChatManager.instance.blockUser(peerUserId);
+    AppToast.show(
+      ok ? 'User blocked' : 'Failed to block user',
+      isError: !ok,
+    );
+  }
+
+  Future<void> _confirmClear() async {
+    final targetCtx = _dialogContext();
+    if (targetCtx == null) return;
+    final ok = await showAdaptiveDialog<bool>(
+      context: targetCtx,
+      builder: (ctx) => AlertDialog.adaptive(
+        title: const Text('Clear chat?'),
+        content: Text(
+          'Remove all messages in this chat with ${widget.conversation.name}?',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text(
+              'Clear',
+              style: TextStyle(color: Color(0xFFFF453A)),
+            ),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+
+    final id = int.tryParse(widget.conversation.id);
+    if (id != null && id > 0) {
+      final cleared = await ServerApiService.instance.clearChatREST(id);
+      if (!cleared) {
+        AppToast.show(
+          'Could not clear this chat. Please try again.',
+          isError: true,
+        );
+        return;
+      }
+    }
+    await LocalChatStorage.instance.clearChatMessages(widget.conversation.id);
+    await LocalChatStorage.instance.updateConversation(
+      widget.conversation.id,
+      (conv) => conv.copyWith(
+        lastMessage: 'No messages yet',
+        lastMessageTime: '',
+        unreadCount: 0,
+        messages: const [],
+      ),
+    );
+    AppToast.show('Chat cleared');
+  }
+
+  Future<void> _confirmDelete() async {
+    final targetCtx = _dialogContext();
+    if (targetCtx == null) return;
+    final ok = await showAdaptiveDialog<bool>(
+      context: targetCtx,
+      builder: (ctx) => AlertDialog.adaptive(
+        title: const Text('Delete chat?'),
+        content: Text('Delete conversation with ${widget.conversation.name}?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text(
+              'Delete',
+              style: TextStyle(color: Color(0xFFFF453A)),
+            ),
           ),
         ],
       ),
@@ -477,26 +750,41 @@ class _ChatPeekPreviewDialogState extends State<ChatPeekPreviewDialog>
     final size = MediaQuery.sizeOf(context);
     final safe = MediaQuery.paddingOf(context);
 
-    final items = _menuItems(isDark);
-    final menuH = items.length * 46.0;
-    final previewW = (size.width - 28.0).clamp(300.0, 420.0);
-    final available = size.height - safe.top - safe.bottom - 24.0;
-    final previewH = (available - menuH - 12.0).clamp(220.0, 420.0);
-    final menuW = (size.width * 0.68).clamp(230.0, 275.0);
-    final top = safe.top + 12.0;
+    final items = _menuItems();
+    const rowH = 46.0;
+    const menuPadV = 8.0;
+    final fullMenuH = items.length * rowH + menuPadV * 2;
 
-    // Center offset from origin tile rect
-    final originCenter = (widget.originRect != null && widget.originRect != Rect.zero)
-        ? widget.originRect!.center
-        : Offset(size.width / 2, size.height / 2);
+    final topMargin = safe.top + 10.0;
+    final bottomMargin = safe.bottom + 14.0;
+    final available = (size.height - topMargin - bottomMargin).clamp(400.0, 1400.0);
+
+    final previewW = (size.width - 28.0).clamp(280.0, 430.0);
+    final leftEdge = (size.width - previewW) / 2;
+    final compactPreviewH = (available * 0.56).clamp(230.0, 440.0);
+    final compactMenuH =
+        math.min(fullMenuH, (available - compactPreviewH - 12.0).clamp(180.0, 292.0));
+    final menuW = (size.width * 0.72).clamp(245.0, 295.0);
+
+    final canExpand = fullMenuH > compactMenuH + 4.0;
+    final maxExpandedMenuH = math.min(fullMenuH, available * 0.66);
+    final expandedScale = canExpand
+        ? ((available - maxExpandedMenuH - 12.0) / compactPreviewH)
+            .clamp(0.56, 0.74)
+        : 1.0;
+
+    // Origin offset relative to preview card's final top-left position
+    final originCenter =
+        (widget.originRect != null && widget.originRect != Rect.zero)
+            ? widget.originRect!.center
+            : Offset(size.width / 2, size.height / 2);
 
     final fromOffset = originCenter -
-        Offset(size.width / 2, top + previewH / 2);
+        Offset(leftEdge + previewW / 2, topMargin + compactPreviewH / 2);
 
     final previewCard = RepaintBoundary(
-      child: _previewCard(isDark, previewW, previewH),
+      child: _previewCard(isDark, previewW, compactPreviewH),
     );
-    final menu = _GlassMenu(items: items, width: menuW);
 
     return PopScope(
       canPop: false,
@@ -508,98 +796,133 @@ class _ChatPeekPreviewDialogState extends State<ChatPeekPreviewDialog>
         child: Stack(
           fit: StackFit.expand,
           children: [
-            // Backdrop: blur and dim follow enter and drag
+            // 1. Frosted Backdrop (blur & dim follow enter and drag)
+            Positioned.fill(
+              child: AnimatedBuilder(
+                animation: Listenable.merge([_enter, _drag]),
+                builder: (_, _) {
+                  final k = _enter.value *
+                      (1 - (_drag.value.clamp(0.0, 400.0) / 500.0))
+                          .clamp(0.0, 1.0);
+                  return GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: _dismiss,
+                    child: ClipRect(
+                      child: BackdropFilter(
+                        filter: ImageFilter.blur(sigmaX: 22 * k, sigmaY: 22 * k),
+                        child: ColoredBox(
+                          color: Colors.black.withValues(
+                            alpha: (isDark ? 0.44 : 0.28) * k,
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+
+            // 2. Preview Card (anchored top-left so shrinking on menu-expand glides smoothly)
             AnimatedBuilder(
-              animation: Listenable.merge([_enter, _drag]),
-              builder: (_, __) {
-                final k = _enter.value *
-                    (1 - (_drag.value.clamp(0.0, 400.0) / 500.0)).clamp(0.0, 1.0);
-                return GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: _dismiss,
-                  child: BackdropFilter(
-                    filter: ImageFilter.blur(sigmaX: 18 * k, sigmaY: 18 * k),
-                    child: ColoredBox(
-                      color: Colors.black.withValues(alpha: 0.38 * k),
+              animation: Listenable.merge([_enter, _drag, _expand]),
+              child: previewCard,
+              builder: (_, child) {
+                final t = Curves.easeOutBack.transform(_enter.value);
+                final d = _drag.value;
+                final dragShrink =
+                    (d.clamp(0.0, 600.0) / 900.0).clamp(0.0, 0.12);
+                final expandScale =
+                    lerpDouble(1.0, expandedScale, _expand.value)!;
+                final entryScale = lerpDouble(0.35, 1.0, t)!;
+                final scale = entryScale * (1 - dragShrink) * expandScale;
+
+                final off = Offset.lerp(fromOffset, Offset.zero, t)! +
+                    Offset(0, d);
+
+                return Positioned(
+                  top: topMargin,
+                  left: leftEdge,
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.translucent,
+                    onVerticalDragUpdate: _onDragUpdate,
+                    onVerticalDragEnd: _onDragEnd,
+                    onTap: widget.onOpenChat,
+                    child: Opacity(
+                      opacity: (_enter.value *
+                              (1 - (d.clamp(0.0, 400.0) / 420.0)))
+                          .clamp(0.0, 1.0),
+                      child: Transform.translate(
+                        offset: off,
+                        child: Transform.scale(
+                          scale: scale,
+                          alignment: Alignment.topLeft,
+                          child: child,
+                        ),
+                      ),
                     ),
                   ),
                 );
               },
             ),
 
-            Positioned(
-              top: top,
-              left: 0,
-              right: 0,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  // PREVIEW CARD
-                  Center(
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.translucent,
-                      onVerticalDragUpdate: _onDragUpdate,
-                      onVerticalDragEnd: _onDragEnd,
-                      onTap: widget.onOpenChat,
-                      child: AnimatedBuilder(
-                        animation: Listenable.merge([_enter, _drag]),
-                        child: previewCard,
-                        builder: (_, child) {
-                          final t = Curves.easeOutBack.transform(_enter.value);
-                          final d = _drag.value;
-                          final shrink = (d.clamp(0.0, 600.0) / 900.0).clamp(0.0, 0.12);
-                          final scale = lerpDouble(0.35, 1.0, t)! * (1 - shrink);
-                          final off = Offset.lerp(fromOffset, Offset.zero, t)! +
-                              Offset(0, d);
-                          return Opacity(
-                            opacity: (_enter.value *
-                                    (1 - (d.clamp(0.0, 400.0) / 420.0)))
-                                .clamp(0.0, 1.0),
-                            child: Transform.translate(
-                              offset: off,
-                              child: Transform.scale(
-                                scale: scale,
-                                child: child,
-                              ),
+            // 3. Liquid Glass Action Menu (slides up and grows taller as card shrinks)
+            AnimatedBuilder(
+              animation: Listenable.merge([_enter, _drag, _expand]),
+              builder: (_, _) {
+                final land = Curves.easeOut.transform(
+                  ((_enter.value - 0.42) / 0.58).clamp(0.0, 1.0),
+                );
+                final dragFade = (1 - _drag.value.abs() / 60.0).clamp(0.0, 1.0);
+                final m = land * dragFade;
+
+                final currentCardScale =
+                    lerpDouble(1.0, expandedScale, _expand.value)!;
+                final visualPreviewH = compactPreviewH * currentCardScale;
+                final menuTop = topMargin + visualPreviewH + 12.0;
+
+                final maxMenuHere =
+                    (available - visualPreviewH - 12.0).clamp(180.0, fullMenuH);
+                final currentMenuH = math.min(
+                  fullMenuH,
+                  lerpDouble(compactMenuH, maxMenuHere, _expand.value)!,
+                );
+
+                final allowInnerScroll = !canExpand || _expand.value >= 0.98;
+
+                return Positioned(
+                  top: menuTop,
+                  left: leftEdge,
+                  child: IgnorePointer(
+                    ignoring: m < 0.85,
+                    child: Opacity(
+                      opacity: m,
+                      child: Transform.translate(
+                        offset: Offset(0, _drag.value * 0.35 - (1 - m) * 12),
+                        child: Transform.scale(
+                          scale: 0.92 + 0.08 * m,
+                          alignment: Alignment.topLeft,
+                          child: Listener(
+                            onPointerDown: _onMenuPointerDown,
+                            onPointerMove: (e) =>
+                                _onMenuPointerMove(e, canExpand),
+                            onPointerUp: (_) => _onMenuPointerUp(canExpand),
+                            onPointerCancel: (_) => _onMenuPointerUp(canExpand),
+                            child: _LiquidGlassContextMenu(
+                              items: items,
+                              width: menuW,
+                              height: currentMenuH,
+                              isDark: isDark,
+                              scrollController: _menuScrollCtl,
+                              allowInnerScroll: allowInnerScroll,
+                              shouldIgnoreTap: () => _menuDragAccum > 12.0,
                             ),
-                          );
-                        },
+                          ),
+                        ),
                       ),
                     ),
                   ),
-                  const SizedBox(height: 12),
-
-                  // MENU: hides on drag, returns when stable
-                  Padding(
-                    padding: EdgeInsets.only(left: (size.width - previewW) / 2),
-                    child: AnimatedBuilder(
-                      animation: Listenable.merge([_enter, _drag]),
-                      child: menu,
-                      builder: (_, child) {
-                        final land = Curves.easeOut.transform(
-                          ((_enter.value - 0.45) / 0.55).clamp(0.0, 1.0),
-                        );
-                        final dragFade = (1 - _drag.value.abs() / 60.0).clamp(0.0, 1.0);
-                        final m = land * dragFade;
-                        return IgnorePointer(
-                          ignoring: m < 0.9,
-                          child: Opacity(
-                            opacity: m,
-                            child: Transform.translate(
-                              offset: Offset(0, _drag.value * 0.35 - (1 - m) * 12),
-                              child: Transform.scale(
-                                scale: 0.94 + 0.06 * m,
-                                alignment: Alignment.topLeft,
-                                child: child,
-                              ),
-                            ),
-                          ),
-                        );
-                      },
-                    ),
-                  ),
-                ],
-              ),
+                );
+              },
             ),
           ],
         ),
@@ -641,7 +964,8 @@ class _PeekBubble extends StatelessWidget {
         ? AppPreferences.getChatBubbleColor(chatId: chatId)
         : AppTheme.receivedBubble(isDark);
     final fg = isMe ? Colors.white : (isDark ? Colors.white : Colors.black87);
-    final fg2 = isMe ? Colors.white70 : (isDark ? Colors.white54 : Colors.black45);
+    final fg2 =
+        isMe ? Colors.white70 : (isDark ? Colors.white54 : Colors.black45);
     final tail = showTail ? 6.0 : 0.0;
 
     Widget body;
@@ -685,6 +1009,11 @@ class _PeekBubble extends StatelessWidget {
       );
     }
 
+    final statusIcon = msg.isRead || msg.isDelivered
+        ? Icons.done_all
+        : Icons.done;
+    final statusColor = msg.isRead ? const Color(0xFF53BDEB) : fg2;
+
     return Align(
       alignment: isMe ? Alignment.centerRight : Alignment.centerLeft,
       child: Padding(
@@ -719,11 +1048,7 @@ class _PeekBubble extends StatelessWidget {
                     Text(time, style: TextStyle(fontSize: 10, color: fg2)),
                     if (isMe) ...[
                       const SizedBox(width: 3),
-                      Icon(
-                        msg.isRead ? Icons.done_all : Icons.done,
-                        size: 12,
-                        color: fg2,
-                      ),
+                      Icon(statusIcon, size: 12, color: statusColor),
                     ],
                   ],
                 ),
@@ -737,39 +1062,115 @@ class _PeekBubble extends StatelessWidget {
 }
 
 class _MenuItem {
-  const _MenuItem(this.label, this.icon, this.onTap, {this.destructive = false});
+  const _MenuItem(
+    this.label,
+    this.icon,
+    this.onTap, {
+    this.destructive = false,
+  });
   final String label;
   final IconData icon;
   final VoidCallback onTap;
   final bool destructive;
 }
 
-class _GlassMenu extends StatelessWidget {
-  const _GlassMenu({required this.items, required this.width});
+class _LiquidGlassContextMenu extends StatelessWidget {
+  const _LiquidGlassContextMenu({
+    required this.items,
+    required this.width,
+    required this.height,
+    required this.isDark,
+    required this.scrollController,
+    required this.allowInnerScroll,
+    required this.shouldIgnoreTap,
+  });
+
   final List<_MenuItem> items;
   final double width;
+  final double height;
+  final bool isDark;
+  final ScrollController scrollController;
+  final bool allowInnerScroll;
+  final bool Function() shouldIgnoreTap;
 
   @override
   Widget build(BuildContext context) {
-    final dark = Theme.of(context).brightness == Brightness.dark;
-    return SizedBox(
+    final radius = BorderRadius.circular(26);
+
+    return Container(
       width: width,
-      child: GlassSurface(
-        radius: 20,
-        blur: 30,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
+      height: height,
+      decoration: BoxDecoration(
+        borderRadius: radius,
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: isDark ? 0.38 : 0.16),
+            blurRadius: 30,
+            offset: const Offset(0, 12),
+          ),
+        ],
+      ),
+      child: ClipRRect(
+        borderRadius: radius,
+        child: Stack(
           children: [
-            for (var i = 0; i < items.length; i++) ...[
-              _MenuRow(item: items[i]),
-              if (i < items.length - 1)
-                Divider(
-                  height: 0.5,
-                  thickness: 0.5,
-                  color: (dark ? Colors.white : Colors.black)
-                      .withValues(alpha: 0.10),
+            BackdropFilter(
+              filter: ImageFilter.blur(sigmaX: 32, sigmaY: 32),
+              child: Container(
+                decoration: BoxDecoration(
+                  borderRadius: radius,
+                  gradient: LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: isDark
+                        ? [
+                            const Color(0xDE2C2C2F),
+                            const Color(0xC91C1C1F),
+                          ]
+                        : [
+                            Colors.white.withValues(alpha: 0.88),
+                            const Color(0xD8F2F2F7),
+                          ],
+                  ),
+                  border: Border.all(
+                    color: Colors.white.withValues(alpha: isDark ? 0.16 : 0.90),
+                    width: 0.8,
+                  ),
                 ),
-            ],
+                child: ListView.builder(
+                  controller: scrollController,
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  physics: allowInnerScroll
+                      ? const BouncingScrollPhysics()
+                      : const NeverScrollableScrollPhysics(),
+                  itemCount: items.length,
+                  itemBuilder: (_, index) => _MenuRow(
+                    item: items[index],
+                    shouldIgnoreTap: shouldIgnoreTap,
+                  ),
+                ),
+              ),
+            ),
+            // Top Liquid Glass specular edge streak
+            Positioned(
+              top: 0,
+              left: 16,
+              right: 16,
+              height: 1,
+              child: IgnorePointer(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      colors: [
+                        Colors.white.withValues(alpha: 0),
+                        Colors.white.withValues(alpha: isDark ? 0.45 : 0.95),
+                        Colors.white.withValues(alpha: 0),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
           ],
         ),
       ),
@@ -778,8 +1179,12 @@ class _GlassMenu extends StatelessWidget {
 }
 
 class _MenuRow extends StatefulWidget {
-  const _MenuRow({required this.item});
+  const _MenuRow({
+    required this.item,
+    required this.shouldIgnoreTap,
+  });
   final _MenuItem item;
+  final bool Function() shouldIgnoreTap;
   @override
   State<_MenuRow> createState() => _MenuRowState();
 }
@@ -793,27 +1198,42 @@ class _MenuRowState extends State<_MenuRow> {
     final c = widget.item.destructive
         ? const Color(0xFFFF453A)
         : (dark ? Colors.white : Colors.black87);
+
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTapDown: (_) => setState(() => _down = true),
       onTapCancel: () => setState(() => _down = false),
       onTapUp: (_) => setState(() => _down = false),
       onTap: () {
+        if (widget.shouldIgnoreTap()) return;
         HapticFeedback.selectionClick();
         widget.item.onTap();
       },
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 90),
         height: 46,
-        padding: const EdgeInsets.symmetric(horizontal: 16),
-        color: _down
-            ? (dark ? Colors.white : Colors.black).withValues(alpha: 0.10)
-            : Colors.transparent,
+        margin: const EdgeInsets.symmetric(horizontal: 6),
+        padding: const EdgeInsets.symmetric(horizontal: 14),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(14),
+          color: _down
+              ? (dark ? Colors.white : Colors.black).withValues(alpha: 0.10)
+              : Colors.transparent,
+        ),
         child: Row(
           children: [
+            SizedBox(
+              width: 24,
+              child: Center(
+                child: Icon(widget.item.icon, size: 19, color: c),
+              ),
+            ),
+            const SizedBox(width: 12),
             Expanded(
               child: Text(
                 widget.item.label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
                 style: TextStyle(
                   fontSize: 16,
                   color: c,
@@ -821,7 +1241,6 @@ class _MenuRowState extends State<_MenuRow> {
                 ),
               ),
             ),
-            Icon(widget.item.icon, size: 19, color: c),
           ],
         ),
       ),

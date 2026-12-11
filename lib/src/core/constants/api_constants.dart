@@ -17,15 +17,25 @@ class ApiConstants {
   // Authentication Endpoints
   static const String login = '/auth/login';
   static const String register = '/auth/register';
+  static const String checkDevice = '/auth/check-device';
+  static const String deviceRegister = '/auth/device-register';
+  static const String deviceLogin = '/auth/device-login';
+  static const String swapDevice = '/auth/swap-device';
+  static const String pin = '/auth/pin';
+  static const String duressPin = '/auth/duress-pin';
+  static const String account = '/auth/account';
   static const String refreshToken = '/auth/refresh';
   static const String profile = '/auth/profile';
   static const String notificationSound = '/auth/notification-sound';
+  static const String subscriptionStatus = '/subscription/status';
 
   // Chat Endpoints
   static const String rooms = '/chat/rooms';
   static const String messages = '/chat/messages';
   static const String sendMessage = '/chat/send';
   static const String delivered = '/chats/delivered';
+  static String messageInfo(int chatId, int messageId) =>
+      '/chats/$chatId/messages/$messageId/info';
 
   // Headers
   static const String contentTypeHeader = 'Content-Type';

@@ -73,6 +73,11 @@ final class NotificationService: UNNotificationServiceExtension {
       return
     }
 
+    let silentFlag = extractString(from: userInfo, keys: ["silent", "muted", "chat_muted"])?.lowercased()
+    if silentFlag == "true" || silentFlag == "1" {
+      bestAttemptContent.sound = nil
+    }
+
     guard let token = authToken, !token.isEmpty,
           let url = URL(string: "\(baseUrl)/chats/delivered") else {
       finish(with: bestAttemptContent)

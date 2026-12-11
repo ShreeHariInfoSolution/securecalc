@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/location_share_model.dart';
+import '../models/message_info_model.dart';
 import '../models/server_models.dart';
 import 'e2e_crypto_service.dart';
 import 'local_chat_storage.dart';
@@ -16,7 +17,12 @@ import 'socket_chat_service.dart';
 
 import 'package:securecalc/src/core/config/app_preferences.dart';
 import 'package:securecalc/src/core/constants/api_constants.dart';
+import 'package:securecalc/src/core/network/network_exceptions.dart';
+import 'package:securecalc/src/core/storage/secure_storage_service.dart';
+import 'package:securecalc/src/features/auth/domain/models/device_auth_models.dart';
 import 'package:securecalc/src/features/calling/domain/services/device_identity_service.dart';
+import 'package:securecalc/src/features/subscription/domain/models/subscription_plan.dart';
+import 'package:securecalc/src/features/subscription/domain/services/subscription_service.dart';
 
 class MultipartRequestWithProgress extends http.MultipartRequest {
   final void Function(int bytesSent, int totalBytes)? onProgress;
@@ -80,24 +86,49 @@ class ServerApiService {
 
   UserModel? get currentUser => _currentUser;
 
-  /// Restores saved authentication token and user ID from SharedPreferences.
+  /// Restores saved authentication token and user ID from SecureStorage
+  /// (with one-time migration from legacy SharedPreferences).
   Future<void> init() async {
+    await SecureStorageService.instance.init();
     final prefs = await SharedPreferences.getInstance();
-    _authToken = prefs.getString(_authTokenKey);
-    _currentUserId = prefs.getInt(_authUserIdKey);
-    unawaited(
-      PushService.instance.syncNativeSession(
-        authToken: _authToken,
-        userId: _currentUserId?.toString(),
-        baseUrl: baseUrl,
-      ),
-    );
-    LocalChatStorage.instance.setAccountId(_currentUserId);
-    final savedUser = prefs.getString(_authUserKey);
-    if (savedUser != null) {
+
+    String? token = SecureStorageService.instance.token;
+    String? savedUser = SecureStorageService.instance.cachedUser;
+    int? userId = prefs.getInt(_authUserIdKey);
+
+    // One-time migration from legacy SharedPreferences token/user storage
+    if (token == null || token.isEmpty) {
+      final legacyToken = prefs.getString(_authTokenKey);
+      if (legacyToken != null && legacyToken.isNotEmpty) {
+        token = legacyToken;
+        await SecureStorageService.instance.write(
+          SecureStorageService.keyToken,
+          legacyToken,
+        );
+      }
+    }
+    if (savedUser == null || savedUser.isEmpty) {
+      final legacyUser = prefs.getString(_authUserKey);
+      if (legacyUser != null && legacyUser.isNotEmpty) {
+        savedUser = legacyUser;
+        await SecureStorageService.instance.write(
+          SecureStorageService.keyCachedUser,
+          legacyUser,
+        );
+      }
+    }
+
+    _authToken = token;
+    _currentUserId = userId;
+
+    if (savedUser != null && savedUser.isNotEmpty) {
       try {
         _currentUser = UserModel.fromJson(jsonDecode(savedUser));
         if (_currentUser != null) {
+          if (_currentUser!.id > 0) {
+            _currentUserId = _currentUser!.id;
+            await prefs.setInt(_authUserIdKey, _currentUserId!);
+          }
           if (_currentUser!.name.isNotEmpty) {
             await AppPreferences.setDisplayName(_currentUser!.name);
           }
@@ -109,6 +140,23 @@ class ServerApiService {
       } catch (_) {
         _currentUser = null;
       }
+    }
+
+    unawaited(
+      PushService.instance.syncNativeSession(
+        authToken: _authToken,
+        userId: _currentUserId?.toString(),
+        baseUrl: baseUrl,
+      ),
+    );
+    LocalChatStorage.instance.setAccountId(_currentUserId);
+    if (_currentUser?.plan != null) {
+      SubscriptionService.instance.applyPlan(
+        _currentUser!.plan!,
+        userId: _currentUserId,
+      );
+    } else {
+      await SubscriptionService.instance.init(userId: _currentUserId);
     }
   }
 
@@ -135,10 +183,17 @@ class ServerApiService {
     );
     _currentUser = user ?? _currentUser;
     LocalChatStorage.instance.setAccountId(userId);
-    await prefs.setString(_authTokenKey, token);
+    await SecureStorageService.instance.write(
+      SecureStorageService.keyToken,
+      token,
+    );
     await prefs.setInt(_authUserIdKey, userId);
     if (_currentUser != null) {
-      await prefs.setString(_authUserKey, jsonEncode(_currentUser!.toJson()));
+      final encodedUser = jsonEncode(_currentUser!.toJson());
+      await SecureStorageService.instance.write(
+        SecureStorageService.keyCachedUser,
+        encodedUser,
+      );
       if (_currentUser!.name.isNotEmpty) {
         await AppPreferences.setDisplayName(_currentUser!.name);
       }
@@ -146,11 +201,24 @@ class ServerApiService {
         await AppPreferences.setProfileImagePath(_currentUser!.avatar!);
       }
     }
+    // Remove legacy plaintext token/user keys once migrated
+    await prefs.remove(_authTokenKey);
+    await prefs.remove(_authUserKey);
+
     unawaited(ServerChatManager.instance.init());
     unawaited(PushService.instance.registerAfterLogin());
+    if (_currentUser?.plan != null) {
+      SubscriptionService.instance.applyPlan(
+        _currentUser!.plan!,
+        userId: userId,
+      );
+    } else {
+      unawaited(SubscriptionService.instance.init(userId: userId));
+    }
   }
 
   Future<void> clearSession() async {
+    final prevUserId = _currentUserId;
     await PushService.instance.unregisterOnLogout();
     _authToken = null;
     _currentUserId = null;
@@ -163,6 +231,11 @@ class ServerApiService {
     );
     _currentUser = null;
     LocalChatStorage.instance.setAccountId(null);
+    unawaited(SubscriptionService.instance.clear(userId: prevUserId));
+    await SecureStorageService.instance.remove(SecureStorageService.keyToken);
+    await SecureStorageService.instance.remove(
+      SecureStorageService.keyCachedUser,
+    );
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_authTokenKey);
     await prefs.remove(_authUserIdKey);
@@ -438,38 +511,339 @@ class ServerApiService {
     }
   }
 
-  Future<AuthResponseModel> deviceLogin(String deviceKey) async {
+  String _extractErrorMessage(String body, String fallback) {
+    if (body.isEmpty) return fallback;
+    try {
+      final decoded = jsonDecode(body);
+      if (decoded is Map) {
+        return (decoded['message'] ??
+                decoded['error'] ??
+                decoded['msg'] ??
+                fallback)
+            .toString();
+      }
+    } catch (_) {}
+    return fallback;
+  }
+
+  /// Checks whether [deviceKey] is registered and has a PIN configured.
+  /// Called ONLY when local `pin_hash` is absent (fresh install / reinstall).
+  Future<DeviceCheckResult> checkDevice(String deviceKey) async {
+    try {
+      final res = await http
+          .post(
+            Uri.parse('$baseUrl${ApiConstants.checkDevice}'),
+            headers: _headers(requiresAuth: false),
+            body: jsonEncode({'device_key': deviceKey}),
+          )
+          .timeout(ApiConstants.connectTimeout);
+
+      if (res.statusCode == 200 || res.statusCode == 201) {
+        final decoded = jsonDecode(res.body) as Map<String, dynamic>;
+        final parsed = DeviceCheckResult.fromJson(decoded);
+        if (parsed.user?.plan != null) {
+          SubscriptionService.instance.applyPlan(
+            parsed.user!.plan!,
+            userId: parsed.user!.id,
+          );
+        }
+        debugPrint(
+          '[PIN_DEBUG][ServerApi.checkDevice] HTTP ${res.statusCode} | '
+          'isRegistered=${parsed.isRegistered}, hasPin=${parsed.hasPin}, '
+          'pinHashLen=${parsed.pinHash?.length ?? 0}, pinSaltLen=${parsed.pinSalt?.length ?? 0}, '
+          'hasDuress=${parsed.duressPinHash != null}, hasToken=${parsed.token != null}, '
+          'userId=${parsed.user?.id}',
+        );
+        return parsed;
+      }
+
+      debugPrint(
+        '[PIN_DEBUG][ServerApi.checkDevice] HTTP ${res.statusCode} error',
+      );
+      throw ApiException(
+        statusCode: res.statusCode,
+        message: _extractErrorMessage(res.body, 'Device verification failed.'),
+      );
+    } on ApiException {
+      rethrow;
+    } on TimeoutException {
+      throw NetworkException(
+        'Connection timed out. Please check your internet and try again.',
+      );
+    } on SocketException {
+      throw NetworkException(
+        'Connect to the internet to verify your device and continue.',
+      );
+    } catch (e) {
+      if (e is NetworkException) rethrow;
+      throw NetworkException('Unable to reach server. Please try again.');
+    }
+  }
+
+  /// Registers a new device with its initial salted PIN hash.
+  Future<AuthResponseModel> registerDevice({
+    required String deviceKey,
+    required String pinHash,
+    required String pinSalt,
+    String? duressPinHash,
+  }) async {
+    final pubKey = E2eCryptoService.instance.generatePublicKey();
+    final body = <String, dynamic>{
+      'device_key': deviceKey,
+      'pin_hash': pinHash,
+      'pin_salt': pinSalt,
+      if (duressPinHash != null && duressPinHash.isNotEmpty)
+        'duress_pin_hash': duressPinHash,
+      'public_key': pubKey,
+    };
+
+    try {
+      final res = await http
+          .post(
+            Uri.parse('$baseUrl${ApiConstants.deviceRegister}'),
+            headers: _headers(requiresAuth: false),
+            body: jsonEncode(body),
+          )
+          .timeout(ApiConstants.connectTimeout);
+
+      debugPrint(
+        '[PIN_DEBUG][ServerApi.registerDevice] HTTP ${res.statusCode}',
+      );
+      if (res.statusCode == 200 || res.statusCode == 201) {
+        final decoded = jsonDecode(res.body) as Map<String, dynamic>;
+        final auth = AuthResponseModel.fromJson(decoded);
+        await saveSession(auth.token, auth.user.id, user: auth.user);
+        return auth;
+      }
+
+      throw ApiException(
+        statusCode: res.statusCode,
+        message: _extractErrorMessage(res.body, 'Device registration failed.'),
+      );
+    } on ApiException {
+      rethrow;
+    } on TimeoutException {
+      throw NetworkException('Connection timed out. Please try again.');
+    } on SocketException {
+      throw NetworkException('No internet connection. Please try again.');
+    } catch (e) {
+      if (e is NetworkException) rethrow;
+      throw NetworkException('Unable to complete registration.');
+    }
+  }
+
+  /// Updates the user's PIN (or sets initial PIN for a legacy account).
+  Future<bool> updatePin({
+    String? currentPinHash,
+    required String newPinHash,
+    required String newPinSalt,
+    bool retryOn401Token = true,
+  }) async {
+    final body = <String, dynamic>{
+      if (currentPinHash != null && currentPinHash.isNotEmpty)
+        'current_pin_hash': currentPinHash,
+      'new_pin_hash': newPinHash,
+      'new_pin_salt': newPinSalt,
+    };
+
+    try {
+      final res = await http
+          .put(
+            Uri.parse('$baseUrl${ApiConstants.pin}'),
+            headers: _headers(requiresAuth: true),
+            body: jsonEncode(body),
+          )
+          .timeout(ApiConstants.connectTimeout);
+
+      if (res.statusCode == 200 || res.statusCode == 201) {
+        return true;
+      }
+
+      final msg = _extractErrorMessage(res.body, 'Failed to update PIN.');
+      if (res.statusCode == 401 &&
+          retryOn401Token &&
+          !msg.toLowerCase().contains('pin') &&
+          !msg.toLowerCase().contains('passcode')) {
+        final refreshed = await refreshTokenSilentlyOn401();
+        if (refreshed) {
+          return await updatePin(
+            currentPinHash: currentPinHash,
+            newPinHash: newPinHash,
+            newPinSalt: newPinSalt,
+            retryOn401Token: false,
+          );
+        }
+      }
+
+      throw ApiException(statusCode: res.statusCode, message: msg);
+    } on ApiException {
+      rethrow;
+    } on TimeoutException {
+      throw NetworkException('Connection timed out. Please try again.');
+    } on SocketException {
+      throw NetworkException('No internet connection. Please try again.');
+    } catch (e) {
+      if (e is NetworkException) rethrow;
+      throw NetworkException('Unable to update PIN.');
+    }
+  }
+
+  /// Sets or updates the duress/decoy PIN hash on the server.
+  Future<bool> updateDuressPin({
+    required String currentPinHash,
+    required String duressPinHash,
+    bool retryOn401Token = true,
+  }) async {
+    final body = {
+      'current_pin_hash': currentPinHash,
+      'duress_pin_hash': duressPinHash,
+    };
+
+    try {
+      final res = await http
+          .put(
+            Uri.parse('$baseUrl${ApiConstants.duressPin}'),
+            headers: _headers(requiresAuth: true),
+            body: jsonEncode(body),
+          )
+          .timeout(ApiConstants.connectTimeout);
+
+      if (res.statusCode == 200 || res.statusCode == 201) {
+        return true;
+      }
+
+      final msg =
+          _extractErrorMessage(res.body, 'Failed to update decoy PIN.');
+      if (res.statusCode == 401 &&
+          retryOn401Token &&
+          !msg.toLowerCase().contains('pin') &&
+          !msg.toLowerCase().contains('passcode')) {
+        final refreshed = await refreshTokenSilentlyOn401();
+        if (refreshed) {
+          return await updateDuressPin(
+            currentPinHash: currentPinHash,
+            duressPinHash: duressPinHash,
+            retryOn401Token: false,
+          );
+        }
+      }
+
+      throw ApiException(statusCode: res.statusCode, message: msg);
+    } on ApiException {
+      rethrow;
+    } on TimeoutException {
+      throw NetworkException('Connection timed out. Please try again.');
+    } on SocketException {
+      throw NetworkException('No internet connection. Please try again.');
+    } catch (e) {
+      if (e is NetworkException) rethrow;
+      throw NetworkException('Unable to update decoy PIN.');
+    }
+  }
+
+  /// Permanently deletes the account and unbinds `device_key` on the backend.
+  Future<bool> deleteAccount({bool retryOn401Token = true}) async {
+    try {
+      final res = await http
+          .delete(
+            Uri.parse('$baseUrl${ApiConstants.account}'),
+            headers: _headers(requiresAuth: true),
+          )
+          .timeout(ApiConstants.connectTimeout);
+
+      if (res.statusCode == 200 ||
+          res.statusCode == 201 ||
+          res.statusCode == 204) {
+        return true;
+      }
+
+      if (res.statusCode == 401 && retryOn401Token) {
+        final refreshed = await refreshTokenSilentlyOn401();
+        if (refreshed) {
+          return await deleteAccount(retryOn401Token: false);
+        }
+      }
+
+      throw ApiException(
+        statusCode: res.statusCode,
+        message: _extractErrorMessage(
+          res.body,
+          'Failed to delete account on server.',
+        ),
+      );
+    } on ApiException {
+      rethrow;
+    } on TimeoutException {
+      throw NetworkException('Connection timed out. Please try again.');
+    } on SocketException {
+      throw NetworkException('No internet connection. Please try again.');
+    } catch (e) {
+      if (e is NetworkException) rethrow;
+      throw NetworkException('Unable to delete account.');
+    }
+  }
+
+  /// Silent 401 token refresh: ONLY executes when the device is already registered
+  /// locally (`hasLocalPinSetup == true`) because `device-login` creates a user
+  /// if none exists. Replaces `token` & `user` WITHOUT touching local PIN fields.
+  Future<bool> refreshTokenSilentlyOn401() async {
+    if (!SecureStorageService.instance.hasLocalPinSetup) {
+      return false;
+    }
+    try {
+      final deviceId = await DeviceIdentityService.instance.getDeviceId();
+      if (deviceId.isEmpty) return false;
+      await deviceLogin(deviceId, overwriteLocalPin: false);
+      return _authToken != null && _authToken!.isNotEmpty;
+    } catch (e) {
+      debugPrint('[AUTH] Silent 401 token refresh failed: $e');
+      return false;
+    }
+  }
+
+  Future<AuthResponseModel> deviceLogin(
+    String deviceKey, {
+    bool overwriteLocalPin = false,
+  }) async {
     final body = {'device_key': deviceKey};
 
-    final res = await http.post(
-      Uri.parse('$baseUrl/auth/device-login'),
-      headers: _headers(requiresAuth: false),
-      body: jsonEncode(body),
-    );
+    final res = await http
+        .post(
+          Uri.parse('$baseUrl${ApiConstants.deviceLogin}'),
+          headers: _headers(requiresAuth: false),
+          body: jsonEncode(body),
+        )
+        .timeout(ApiConstants.connectTimeout);
 
     if (res.statusCode == 200 || res.statusCode == 201) {
-      final json = jsonDecode(res.body);
+      final json = jsonDecode(res.body) as Map<String, dynamic>;
       final auth = AuthResponseModel.fromJson(json);
       await saveSession(auth.token, auth.user.id, user: auth.user);
+
+      // Only populate PIN fields if explicitly allowed AND local PIN isn't already set
+      if (overwriteLocalPin && !SecureStorageService.instance.hasLocalPinSetup) {
+        final parsed = DeviceCheckResult.fromJson(json);
+        if (parsed.hasPin &&
+            parsed.pinHash != null &&
+            parsed.pinSalt != null) {
+          await AppPreferences.savePinCredentials(
+            pinHash: parsed.pinHash!,
+            pinSalt: parsed.pinSalt!,
+            duressPinHash: parsed.duressPinHash,
+          );
+        }
+      }
       return auth;
     } else {
-      String cleanError = 'Device login failed';
-      try {
-        final decoded = jsonDecode(res.body);
-        if (decoded is Map) {
-          cleanError =
-              decoded['message'] ??
-                  decoded['error'] ??
-                  decoded['msg'] ??
-                  cleanError;
-        }
-      } catch (_) {}
-      throw Exception(cleanError);
+      throw ApiException(
+        statusCode: res.statusCode,
+        message: _extractErrorMessage(res.body, 'Device login failed'),
+      );
     }
   }
 
   /// Swaps/migrates device key on the server (`POST /api/auth/swap-device`).
-  /// Transfers account data from [oldDeviceKey] to [newDeviceKey] and saves the session.
+  /// Transfers account data & PIN fields from [oldDeviceKey] to [newDeviceKey].
   Future<AuthResponseModel> swapDevice({
     required String oldDeviceKey,
     required String newDeviceKey,
@@ -479,43 +853,46 @@ class ServerApiService {
       'new_device_key': newDeviceKey,
     };
 
-    final res = await http.post(
-      Uri.parse('$baseUrl/auth/swap-device'),
-      headers: _headers(requiresAuth: false),
-      body: jsonEncode(body),
-    );
+    final res = await http
+        .post(
+          Uri.parse('$baseUrl${ApiConstants.swapDevice}'),
+          headers: _headers(requiresAuth: false),
+          body: jsonEncode(body),
+        )
+        .timeout(ApiConstants.connectTimeout);
 
     if (res.statusCode == 200 || res.statusCode == 201) {
-      final json = jsonDecode(res.body);
-      AuthResponseModel auth;
+      final json = jsonDecode(res.body) as Map<String, dynamic>;
+      final checkResult = DeviceCheckResult.fromJson(json);
+
+      if (checkResult.hasPin &&
+          checkResult.pinHash != null &&
+          checkResult.pinSalt != null) {
+        await AppPreferences.savePinCredentials(
+          pinHash: checkResult.pinHash!,
+          pinSalt: checkResult.pinSalt!,
+          duressPinHash: checkResult.duressPinHash,
+        );
+      }
+
       try {
-        auth = AuthResponseModel.fromJson(json);
+        final auth = AuthResponseModel.fromJson(json);
         if (auth.token.isNotEmpty) {
           await saveSession(auth.token, auth.user.id, user: auth.user);
           return auth;
         }
       } catch (_) {}
 
-      // Fallback: If swap endpoint returns success status without full token, call deviceLogin with new key
-      auth = await deviceLogin(newDeviceKey);
-      return auth;
+      return await deviceLogin(newDeviceKey, overwriteLocalPin: true);
     } else {
-      String cleanError = 'Device backup restore failed';
-      try {
-        final decoded = jsonDecode(res.body);
-        if (decoded is Map) {
-          cleanError =
-              decoded['message'] ??
-                  decoded['error'] ??
-                  decoded['msg'] ??
-                  cleanError;
-        }
-      } catch (_) {}
-      throw Exception(cleanError);
+      throw ApiException(
+        statusCode: res.statusCode,
+        message: _extractErrorMessage(res.body, 'Device backup restore failed'),
+      );
     }
   }
 
-  Future<UserModel?> getProfile() async {
+  Future<UserModel?> getProfile({bool retryOn401Token = true}) async {
     try {
       final res = await http.get(
         Uri.parse('$baseUrl/auth/me'),
@@ -524,9 +901,17 @@ class ServerApiService {
       if (res.statusCode == 200) {
         final json = jsonDecode(res.body);
         final data = json['data'] is Map<String, dynamic> ? json['data'] : json;
+        if (data is Map<String, dynamic>) {
+          SubscriptionService.instance.applyFromJson(
+            data,
+            userId: _currentUserId,
+          );
+        }
         _currentUser = UserModel.fromJson(data);
-        final prefs = await SharedPreferences.getInstance();
-        await prefs.setString(_authUserKey, jsonEncode(_currentUser!.toJson()));
+        await SecureStorageService.instance.write(
+          SecureStorageService.keyCachedUser,
+          jsonEncode(_currentUser!.toJson()),
+        );
         if (_currentUser!.name.isNotEmpty) {
           await AppPreferences.setDisplayName(_currentUser!.name);
         }
@@ -535,8 +920,52 @@ class ServerApiService {
         }
         return _currentUser;
       }
+      if (res.statusCode == 401 && retryOn401Token) {
+        final refreshed = await refreshTokenSilentlyOn401();
+        if (refreshed) {
+          return await getProfile(retryOn401Token: false);
+        }
+      }
     } catch (e) {
       debugPrint('[API] Get Profile Error: $e');
+    }
+    return null;
+  }
+
+  /// Fetches current user's subscription plan (`0` / `1`), call quota, and ad config.
+  /// `GET /api/subscription/status`
+  Future<SubscriptionPlan?> getSubscriptionStatus({
+    bool retryOn401Token = true,
+  }) async {
+    try {
+      final res = await http
+          .get(
+            Uri.parse('$baseUrl${ApiConstants.subscriptionStatus}'),
+            headers: _headers(),
+          )
+          .timeout(ApiConstants.connectTimeout);
+
+      if (res.statusCode == 200) {
+        final decoded = jsonDecode(res.body);
+        if (decoded is Map) {
+          final map = Map<String, dynamic>.from(decoded);
+          final data = map['data'] is Map
+              ? Map<String, dynamic>.from(map['data'] as Map)
+              : map;
+          return SubscriptionPlan.fromJson(
+            data,
+            fallbackAdConfig: SubscriptionService.instance.current.adConfig,
+          );
+        }
+      }
+      if (res.statusCode == 401 && retryOn401Token) {
+        final refreshed = await refreshTokenSilentlyOn401();
+        if (refreshed) {
+          return await getSubscriptionStatus(retryOn401Token: false);
+        }
+      }
+    } catch (e) {
+      debugPrint('[API] Get Subscription Status Error: $e');
     }
     return null;
   }
@@ -1105,22 +1534,50 @@ class ServerApiService {
   Future<ServerChatModel> createGroup({
     required String groupName,
     List<int>? memberIds,
+    String? description,
+    String joinMode = 'anyone',
+    File? groupAvatarFile,
     String? groupAvatar,
   }) async {
-    final body = {
-      'group_name': groupName,
-      'member_ids': memberIds ?? [],
-      if (groupAvatar != null) 'group_avatar': groupAvatar,
-    };
-
     final url = '$baseUrl/chats/group';
-    debugPrint('[API] POST $url with body: ${jsonEncode(body)}');
+    late final http.Response res;
 
-    final res = await http.post(
-      Uri.parse(url),
-      headers: _headers(),
-      body: jsonEncode(body),
-    );
+    if (groupAvatarFile != null && await groupAvatarFile.exists()) {
+      debugPrint('[API] POST $url (multipart) group=$groupName');
+      final req = http.MultipartRequest('POST', Uri.parse(url));
+      if (_authToken != null && _authToken!.isNotEmpty) {
+        req.headers['Authorization'] = 'Bearer $_authToken';
+      }
+      req.fields['group_name'] = groupName;
+      req.fields['join_mode'] = joinMode;
+      req.fields['member_ids'] = jsonEncode(memberIds ?? const <int>[]);
+      if (description != null && description.trim().isNotEmpty) {
+        req.fields['description'] = description.trim();
+      }
+      req.files.add(
+        await http.MultipartFile.fromPath(
+          'group_avatar',
+          groupAvatarFile.path,
+        ),
+      );
+      final streamed = await req.send();
+      res = await http.Response.fromStream(streamed);
+    } else {
+      final body = <String, dynamic>{
+        'group_name': groupName,
+        'join_mode': joinMode,
+        'member_ids': memberIds ?? const <int>[],
+        if (description != null && description.trim().isNotEmpty)
+          'description': description.trim(),
+        if (groupAvatar != null) 'group_avatar': groupAvatar,
+      };
+      debugPrint('[API] POST $url with body: ${jsonEncode(body)}');
+      res = await http.post(
+        Uri.parse(url),
+        headers: _headers(),
+        body: jsonEncode(body),
+      );
+    }
 
     debugPrint('[API] Create Group Response (${res.statusCode}): ${res.body}');
 
@@ -1130,26 +1587,59 @@ class ServerApiService {
           ? json['data'] as Map<String, dynamic>
           : (json is Map<String, dynamic> ? json : <String, dynamic>{});
 
-      final chatHeadId =
-      (data['chat_head_id'] ?? data['id'] ?? data['chat_id']) is int
-          ? (data['chat_head_id'] ?? data['id'] ?? data['chat_id']) as int
-          : int.tryParse(
-        (data['chat_head_id'] ?? data['id'] ?? data['chat_id'])
-            ?.toString() ??
-            '',
-      ) ??
-          0;
+      final parsed = ServerChatModel.fromJson(data);
+      if (parsed.members.isNotEmpty) {
+        return parsed;
+      }
 
+      final chatHeadId = parsed.id;
       if (chatHeadId > 0) {
         final details = await getChatDetails(chatHeadId);
-        if (details != null) return details;
+        if (details != null) {
+          if (parsed.skippedUserIds.isEmpty) return details;
+          return ServerChatModel(
+            id: details.id,
+            groupName: details.groupName,
+            groupAvatar: details.groupAvatar,
+            description: details.description,
+            isGroup: details.isGroup,
+            joinMode: details.joinMode,
+            myRole: details.myRole,
+            isCreator: details.isCreator,
+            inviteCode: details.inviteCode,
+            inviteUrl: details.inviteUrl,
+            inviteWebUrl: details.inviteWebUrl,
+            pendingRequestsCount: details.pendingRequestsCount,
+            adminCount: details.adminCount,
+            mediaCounts: details.mediaCounts,
+            skippedUserIds: parsed.skippedUserIds,
+            members: details.members,
+            updatedAt: details.updatedAt,
+            createdAt: details.createdAt,
+            createdBy: details.createdBy,
+            totalMembers: details.totalMembers,
+            mediaTotal: details.mediaTotal,
+            media: details.media,
+            backgroundUrl: details.backgroundUrl,
+            isBlocked: details.isBlocked,
+            isLocked: details.isLocked,
+          );
+        }
       }
-      return ServerChatModel.fromJson(data);
+      return parsed;
     } else {
       debugPrint(
         '[API ERROR] Create Group Failed (${res.statusCode}): ${res.body}',
       );
-      throw Exception('Unable to create group. Please try again.');
+      throw ApiException(
+        statusCode: res.statusCode,
+        message: _extractErrorMessage(
+          res.body,
+          res.statusCode == 413
+              ? 'Image too large'
+              : 'Unable to create group. Please try again.',
+        ),
+      );
     }
   }
 
@@ -1170,22 +1660,213 @@ class ServerApiService {
     return null;
   }
 
+  Future<ServerChatModel> updateGroup({
+    required int chatId,
+    String? groupName,
+    String? description,
+    String? joinMode,
+    File? groupAvatarFile,
+    bool removeAvatar = false,
+  }) async {
+    final uri = Uri.parse('$baseUrl/chats/$chatId');
+    late final http.Response res;
+
+    if (groupAvatarFile != null && await groupAvatarFile.exists()) {
+      final req = http.MultipartRequest('PATCH', uri);
+      if (_authToken != null && _authToken!.isNotEmpty) {
+        req.headers['Authorization'] = 'Bearer $_authToken';
+      }
+      if (groupName != null) req.fields['group_name'] = groupName;
+      if (description != null) req.fields['description'] = description;
+      if (joinMode != null) req.fields['join_mode'] = joinMode;
+      if (removeAvatar) req.fields['remove_avatar'] = 'true';
+      req.files.add(
+        await http.MultipartFile.fromPath(
+          'group_avatar',
+          groupAvatarFile.path,
+        ),
+      );
+      final streamed = await req.send();
+      res = await http.Response.fromStream(streamed);
+    } else {
+      final body = <String, dynamic>{
+        if (groupName != null) 'group_name': groupName,
+        if (description != null) 'description': description,
+        if (joinMode != null) 'join_mode': joinMode,
+        if (removeAvatar) 'remove_avatar': true,
+      };
+      res = await http.patch(
+        uri,
+        headers: _headers(),
+        body: jsonEncode(body),
+      );
+    }
+
+    if (res.statusCode == 200 || res.statusCode == 201) {
+      final json = jsonDecode(res.body);
+      final data = json['data'] is Map<String, dynamic>
+          ? json['data'] as Map<String, dynamic>
+          : (json is Map<String, dynamic> ? json : <String, dynamic>{});
+      return ServerChatModel.fromJson(data);
+    }
+
+    throw ApiException(
+      statusCode: res.statusCode,
+      message: _extractErrorMessage(
+        res.body,
+        res.statusCode == 413
+            ? 'Image too large'
+            : 'Failed to update group details.',
+      ),
+    );
+  }
+
+  Future<ServerChatModel?> deleteGroupAvatar(int chatId) async {
+    final uri = Uri.parse('$baseUrl/chats/$chatId/avatar');
+    final res = await http.delete(uri, headers: _headers());
+    if (res.statusCode == 200 || res.statusCode == 204) {
+      if (res.body.isEmpty) return await getChatDetails(chatId);
+      final json = jsonDecode(res.body);
+      final data = json['data'] is Map<String, dynamic>
+          ? json['data'] as Map<String, dynamic>
+          : null;
+      if (data != null && (data['id'] != null || data['chat_head_id'] != null)) {
+        return ServerChatModel.fromJson(data);
+      }
+      return await getChatDetails(chatId);
+    }
+    throw ApiException(
+      statusCode: res.statusCode,
+      message: _extractErrorMessage(res.body, 'Failed to remove group photo.'),
+    );
+  }
+
+  Future<PaginatedMembersResponse> getGroupMembers(
+    int chatId, {
+    int page = 1,
+    int limit = 50,
+    String? search,
+    String? role,
+  }) async {
+    final query = <String, String>{
+      'page': '$page',
+      'limit': '$limit',
+      if (search != null && search.trim().isNotEmpty) 'search': search.trim(),
+      if (role != null && role.trim().isNotEmpty) 'role': role.trim(),
+    };
+    final uri = Uri.parse('$baseUrl/chats/$chatId/members')
+        .replace(queryParameters: query);
+    final res = await http.get(uri, headers: _headers());
+    if (res.statusCode == 200) {
+      final decoded = jsonDecode(res.body);
+      final data = decoded['data'] is Map
+          ? Map<String, dynamic>.from(decoded['data'] as Map)
+          : (decoded is Map<String, dynamic> ? decoded : <String, dynamic>{});
+      final rawMembers = data['members'] ?? data['items'] ?? data['users'];
+      final members = <UserModel>[];
+      if (rawMembers is List) {
+        for (final m in rawMembers) {
+          if (m is Map) {
+            members.add(UserModel.fromJson(Map<String, dynamic>.from(m)));
+          }
+        }
+      }
+      final pagination = data['pagination'] is Map
+          ? PaginationMeta.fromJson(
+              Map<String, dynamic>.from(data['pagination'] as Map),
+            )
+          : PaginationMeta(
+              page: page,
+              limit: limit,
+              total: members.length,
+              hasMore: false,
+            );
+      return PaginatedMembersResponse(
+        members: members,
+        pagination: pagination,
+      );
+    }
+    throw ApiException(
+      statusCode: res.statusCode,
+      message: _extractErrorMessage(res.body, 'Failed to load members.'),
+    );
+  }
+
+  Future<List<int>> addGroupMembersDetailed({
+    required int chatId,
+    required List<int> userIds,
+  }) async {
+    final res = await http.post(
+      Uri.parse('$baseUrl/chats/$chatId/members'),
+      headers: _headers(),
+      body: jsonEncode({'user_ids': userIds}),
+    );
+    if (res.statusCode == 200 || res.statusCode == 201) {
+      final decoded = jsonDecode(res.body);
+      final data = decoded['data'] is Map
+          ? Map<String, dynamic>.from(decoded['data'] as Map)
+          : <String, dynamic>{};
+      final rawAdded = data['added'];
+      if (rawAdded is List) {
+        return rawAdded
+            .map((e) => e is int ? e : int.tryParse(e?.toString() ?? ''))
+            .whereType<int>()
+            .toList();
+      }
+      return userIds;
+    }
+    throw ApiException(
+      statusCode: res.statusCode,
+      message: _extractErrorMessage(res.body, 'Failed to add members.'),
+    );
+  }
+
   Future<bool> addGroupMembers({
     required int chatId,
     required List<int> userIds,
   }) async {
     try {
-      final body = {'user_ids': userIds};
-      final res = await http.post(
-        Uri.parse('$baseUrl/chats/$chatId/members'),
-        headers: _headers(),
-        body: jsonEncode(body),
-      );
-      return res.statusCode == 200 || res.statusCode == 201;
+      await addGroupMembersDetailed(chatId: chatId, userIds: userIds);
+      return true;
     } catch (e) {
       debugPrint('[API] Add Group Members Error: $e');
       return false;
     }
+  }
+
+  Future<void> updateGroupMemberRole({
+    required int chatId,
+    required int userId,
+    required String role, // 'admin' | 'member'
+  }) async {
+    final res = await http.put(
+      Uri.parse('$baseUrl/chats/$chatId/members/$userId/role'),
+      headers: _headers(),
+      body: jsonEncode({'role': role}),
+    );
+    if (res.statusCode == 200 || res.statusCode == 201) return;
+    throw ApiException(
+      statusCode: res.statusCode,
+      message: _extractErrorMessage(res.body, 'Failed to update member role.'),
+    );
+  }
+
+  Future<void> removeGroupMemberDetailed({
+    required int chatId,
+    required int userId,
+  }) async {
+    final res = await http.post(
+      Uri.parse('$baseUrl/chats/$chatId/members/remove'),
+      headers: _headers(),
+      body: jsonEncode({'user_id': userId}),
+    );
+    if (res.statusCode == 200 || res.statusCode == 201 || res.statusCode == 204) {
+      return;
+    }
+    throw ApiException(
+      statusCode: res.statusCode,
+      message: _extractErrorMessage(res.body, 'Failed to remove member.'),
+    );
   }
 
   Future<bool> removeGroupMember({
@@ -1193,17 +1874,217 @@ class ServerApiService {
     required int userId,
   }) async {
     try {
-      final body = {'user_id': userId};
-      final res = await http.post(
-        Uri.parse('$baseUrl/chats/$chatId/members/remove'),
-        headers: _headers(),
-        body: jsonEncode(body),
-      );
-      return res.statusCode == 200 || res.statusCode == 201;
+      await removeGroupMemberDetailed(chatId: chatId, userId: userId);
+      return true;
     } catch (e) {
       debugPrint('[API] Remove Group Member Error: $e');
       return false;
     }
+  }
+
+  Future<void> leaveGroup(int chatId) async {
+    final res = await http.post(
+      Uri.parse('$baseUrl/chats/$chatId/leave'),
+      headers: _headers(),
+    );
+    if (res.statusCode == 200 || res.statusCode == 201 || res.statusCode == 204) {
+      return;
+    }
+    throw ApiException(
+      statusCode: res.statusCode,
+      message: _extractErrorMessage(res.body, 'Failed to leave group.'),
+    );
+  }
+
+  Future<GroupJoinPreviewModel> previewGroupInvite(String code) async {
+    final uri = Uri.parse('$baseUrl/chats/join/preview')
+        .replace(queryParameters: {'code': code});
+    final res = await http.get(uri, headers: _headers());
+    if (res.statusCode == 200) {
+      final decoded = jsonDecode(res.body);
+      final data = decoded['data'] is Map
+          ? Map<String, dynamic>.from(decoded['data'] as Map)
+          : (decoded is Map<String, dynamic> ? decoded : <String, dynamic>{});
+      return GroupJoinPreviewModel.fromJson(data);
+    }
+    throw ApiException(
+      statusCode: res.statusCode,
+      message: _extractErrorMessage(
+        res.body,
+        res.statusCode == 404
+            ? 'This invite link is invalid or has expired'
+            : 'Unable to load group invite.',
+      ),
+    );
+  }
+
+  Future<GroupJoinResultModel> joinGroupByCode(String code) async {
+    final res = await http.post(
+      Uri.parse('$baseUrl/chats/join'),
+      headers: _headers(),
+      body: jsonEncode({'code': code}),
+    );
+    if (res.statusCode == 200 ||
+        res.statusCode == 201 ||
+        res.statusCode == 202) {
+      final decoded = jsonDecode(res.body);
+      final data = decoded['data'] is Map
+          ? Map<String, dynamic>.from(decoded['data'] as Map)
+          : (decoded is Map<String, dynamic> ? decoded : <String, dynamic>{});
+      return GroupJoinResultModel.fromJson(data);
+    }
+    throw ApiException(
+      statusCode: res.statusCode,
+      message: _extractErrorMessage(
+        res.body,
+        res.statusCode == 404
+            ? 'This invite link is invalid or has expired'
+            : 'Unable to join group.',
+      ),
+    );
+  }
+
+  Future<Map<String, String?>> resetGroupInvite(int chatId) async {
+    final res = await http.post(
+      Uri.parse('$baseUrl/chats/$chatId/invite/reset'),
+      headers: _headers(),
+    );
+    if (res.statusCode == 200 || res.statusCode == 201) {
+      final decoded = jsonDecode(res.body);
+      final data = decoded['data'] is Map
+          ? Map<String, dynamic>.from(decoded['data'] as Map)
+          : (decoded is Map<String, dynamic> ? decoded : <String, dynamic>{});
+      return {
+        'invite_code': (data['invite_code'] ?? data['inviteCode'])?.toString(),
+        'invite_url': (data['invite_url'] ?? data['inviteUrl'])?.toString(),
+        'invite_web_url':
+            (data['invite_web_url'] ?? data['inviteWebUrl'])?.toString(),
+      };
+    }
+    throw ApiException(
+      statusCode: res.statusCode,
+      message: _extractErrorMessage(res.body, 'Failed to reset invite link.'),
+    );
+  }
+
+  Future<GroupJoinRequestsPageModel> getJoinRequests(
+    int chatId, {
+    String status = 'pending',
+    int page = 1,
+    int limit = 30,
+  }) async {
+    final uri = Uri.parse('$baseUrl/chats/$chatId/join-requests').replace(
+      queryParameters: {
+        'status': status,
+        'page': '$page',
+        'limit': '$limit',
+      },
+    );
+    final res = await http.get(uri, headers: _headers());
+    if (res.statusCode == 200) {
+      final decoded = jsonDecode(res.body);
+      final data = decoded['data'] is Map
+          ? Map<String, dynamic>.from(decoded['data'] as Map)
+          : (decoded is Map<String, dynamic> ? decoded : <String, dynamic>{});
+      final rawItems = data['items'] ?? data['requests'] ?? const [];
+      final items = <GroupJoinRequestModel>[];
+      if (rawItems is List) {
+        for (final item in rawItems) {
+          if (item is Map) {
+            items.add(
+              GroupJoinRequestModel.fromJson(Map<String, dynamic>.from(item)),
+            );
+          }
+        }
+      }
+      final pagination = data['pagination'] is Map
+          ? PaginationMeta.fromJson(
+              Map<String, dynamic>.from(data['pagination'] as Map),
+            )
+          : PaginationMeta(
+              page: page,
+              limit: limit,
+              total: items.length,
+              hasMore: false,
+            );
+      return GroupJoinRequestsPageModel(items: items, pagination: pagination);
+    }
+    throw ApiException(
+      statusCode: res.statusCode,
+      message: _extractErrorMessage(
+        res.body,
+        'Failed to load join requests.',
+      ),
+    );
+  }
+
+  Future<void> approveJoinRequest({
+    required int chatId,
+    required int requestId,
+  }) async {
+    final res = await http.post(
+      Uri.parse('$baseUrl/chats/$chatId/join-requests/$requestId/approve'),
+      headers: _headers(),
+    );
+    if (res.statusCode == 200 || res.statusCode == 201) return;
+    throw ApiException(
+      statusCode: res.statusCode,
+      message: _extractErrorMessage(res.body, 'Failed to approve request.'),
+    );
+  }
+
+  Future<void> rejectJoinRequest({
+    required int chatId,
+    required int requestId,
+  }) async {
+    final res = await http.post(
+      Uri.parse('$baseUrl/chats/$chatId/join-requests/$requestId/reject'),
+      headers: _headers(),
+    );
+    if (res.statusCode == 200 || res.statusCode == 201) return;
+    throw ApiException(
+      statusCode: res.statusCode,
+      message: _extractErrorMessage(res.body, 'Failed to reject request.'),
+    );
+  }
+
+  Future<void> cancelMyJoinRequest(int chatId) async {
+    final res = await http.delete(
+      Uri.parse('$baseUrl/chats/$chatId/join-requests/me'),
+      headers: _headers(),
+    );
+    if (res.statusCode == 200 || res.statusCode == 204) return;
+    throw ApiException(
+      statusCode: res.statusCode,
+      message: _extractErrorMessage(res.body, 'Failed to cancel join request.'),
+    );
+  }
+
+  Future<ChatMediaTabPageModel> getChatMediaTab(
+    int chatId, {
+    required String tab, // 'media' | 'documents' | 'links'
+    int page = 1,
+    int limit = 30,
+  }) async {
+    final uri = Uri.parse('$baseUrl/chats/$chatId/media').replace(
+      queryParameters: {
+        'tab': tab,
+        'page': '$page',
+        'limit': '$limit',
+      },
+    );
+    final res = await http.get(uri, headers: _headers());
+    if (res.statusCode == 200) {
+      final decoded = jsonDecode(res.body);
+      final data = decoded['data'] is Map
+          ? Map<String, dynamic>.from(decoded['data'] as Map)
+          : (decoded is Map<String, dynamic> ? decoded : <String, dynamic>{});
+      return ChatMediaTabPageModel.fromJson(data);
+    }
+    throw ApiException(
+      statusCode: res.statusCode,
+      message: _extractErrorMessage(res.body, 'Failed to load chat media.'),
+    );
   }
 
   Future<bool> deleteGroup(int chatId) async {
@@ -1325,7 +2206,10 @@ class ServerApiService {
     String? fileType,
     int? replyToId,
     String? clientId,
+    List<Map<String, String>>? links,
     void Function(int bytesSent, int totalBytes)? onProgress,
+    Duration? timeout,
+    bool retryOn401Token = true,
   }) async {
     final url = '$baseUrl/chats/$chatId/messages';
 
@@ -1344,24 +2228,47 @@ class ServerApiService {
       if (clientId != null) req.fields['client_id'] = clientId;
       if (fileType != null) req.fields['file_type'] = fileType;
       if (fileName != null) req.fields['file_name'] = fileName;
+      if (links != null && links.isNotEmpty) {
+        req.fields['links'] = jsonEncode(links);
+      }
 
       req.files.add(
         await http.MultipartFile.fromPath(
           'file',
           file.path,
-          filename: fileName ?? file.path
-              .split(RegExp(r'[/\\]'))
-              .last,
+          filename: fileName ?? file.path.split(RegExp(r'[/\\]')).last,
         ),
       );
 
-      final streamedRes = await req.send();
-      final res = await http.Response.fromStream(streamedRes);
+      final streamedRes = await req
+          .send()
+          .timeout(timeout ?? const Duration(seconds: 60));
+      final res = await http.Response.fromStream(streamedRes)
+          .timeout(const Duration(seconds: 30));
 
       debugPrint(
-        '[API] Send Message with File Response (${res.statusCode}): ${res
-            .body}',
+        '[API] Send Message with File Response (${res.statusCode}): ${res.body}',
       );
+
+      if (res.statusCode == 401 && retryOn401Token) {
+        final refreshed = await refreshTokenSilentlyOn401();
+        if (refreshed) {
+          return sendMessageREST(
+            chatId: chatId,
+            message: message,
+            file: file,
+            filePath: filePath,
+            fileName: fileName,
+            fileType: fileType,
+            replyToId: replyToId,
+            clientId: clientId,
+            links: links,
+            onProgress: onProgress,
+            timeout: timeout,
+            retryOn401Token: false,
+          );
+        }
+      }
 
       if (res.statusCode == 200 || res.statusCode == 201) {
         final json = jsonDecode(res.body);
@@ -1371,35 +2278,62 @@ class ServerApiService {
         return ServerMessageModel.fromJson(data);
       } else {
         debugPrint(
-          '[API ERROR] Send Message with File Failed (${res.statusCode}): ${res
-              .body}',
+          '[API ERROR] Send Message with File Failed (${res.statusCode}): ${res.body}',
         );
-        throw Exception('Failed to send attachment. Please try again.');
+        throw ApiException(
+          statusCode: res.statusCode,
+          message: _extractErrorMessage(
+            res.body,
+            'Failed to send attachment. Please try again.',
+          ),
+        );
       }
     } else {
+      final effectiveClientId =
+          clientId ?? 'local_${DateTime.now().millisecondsSinceEpoch}';
       final body = {
         'message': message,
         'reply_to_id': replyToId,
-        'client_id':
-        clientId ?? 'local_${DateTime
-            .now()
-            .millisecondsSinceEpoch}',
+        'client_id': effectiveClientId,
         if (filePath != null) 'file_path': filePath,
         if (fileName != null) 'file_name': fileName,
         if (fileType != null) 'file_type': fileType,
+        if (links != null && links.isNotEmpty) 'links': links,
       };
 
       debugPrint('[API] POST $url with body: ${jsonEncode(body)}');
 
-      final res = await http.post(
-        Uri.parse(url),
-        headers: _headers(),
-        body: jsonEncode(body),
-      );
+      final res = await http
+          .post(
+            Uri.parse(url),
+            headers: _headers(),
+            body: jsonEncode(body),
+          )
+          .timeout(timeout ?? const Duration(seconds: 12));
 
       debugPrint(
         '[API] Send Message Response (${res.statusCode}): ${res.body}',
       );
+
+      if (res.statusCode == 401 && retryOn401Token) {
+        final refreshed = await refreshTokenSilentlyOn401();
+        if (refreshed) {
+          return sendMessageREST(
+            chatId: chatId,
+            message: message,
+            file: file,
+            filePath: filePath,
+            fileName: fileName,
+            fileType: fileType,
+            replyToId: replyToId,
+            clientId: effectiveClientId,
+            links: links,
+            onProgress: onProgress,
+            timeout: timeout,
+            retryOn401Token: false,
+          );
+        }
+      }
 
       if (res.statusCode == 200 || res.statusCode == 201) {
         final json = jsonDecode(res.body);
@@ -1411,17 +2345,33 @@ class ServerApiService {
         debugPrint(
           '[API ERROR] Send Message Failed (${res.statusCode}): ${res.body}',
         );
-        throw Exception('Failed to send message. Please try again.');
+        throw ApiException(
+          statusCode: res.statusCode,
+          message: _extractErrorMessage(
+            res.body,
+            'Failed to send message. Please try again.',
+          ),
+        );
       }
     }
   }
 
-  Future<Map<String, dynamic>?> markChatRead(int chatId) async {
+  Future<Map<String, dynamic>?> markChatRead(
+    int chatId, {
+    bool retryOn401Token = true,
+  }) async {
     try {
-      final res = await http.post(
-        Uri.parse('$baseUrl/chats/$chatId/read'),
-        headers: _headers(),
-      );
+      final uri = Uri.parse('$baseUrl/chats/$chatId/read');
+      var res = await http.post(uri, headers: _headers());
+      if (res.statusCode == 404 || res.statusCode == 405) {
+        res = await http.put(uri, headers: _headers());
+      }
+      if (res.statusCode == 401 && retryOn401Token) {
+        final refreshed = await refreshTokenSilentlyOn401();
+        if (refreshed) {
+          return await markChatRead(chatId, retryOn401Token: false);
+        }
+      }
       if (res.statusCode == 200 || res.statusCode == 201) {
         final json = jsonDecode(res.body);
         return json is Map<String, dynamic> ? json : null;
@@ -1540,6 +2490,7 @@ class ServerApiService {
   Future<List<int>?> markDeliveredREST({
     required int chatId,
     int? messageId,
+    bool retryOn401Token = true,
   }) async {
     try {
       final body = <String, dynamic>{
@@ -1556,6 +2507,16 @@ class ServerApiService {
       debugPrint(
         '[API] Mark Delivered Response (${res.statusCode}): ${res.body}',
       );
+      if (res.statusCode == 401 && retryOn401Token) {
+        final refreshed = await refreshTokenSilentlyOn401();
+        if (refreshed) {
+          return await markDeliveredREST(
+            chatId: chatId,
+            messageId: messageId,
+            retryOn401Token: false,
+          );
+        }
+      }
       if (res.statusCode == 200 || res.statusCode == 201) {
         final json = jsonDecode(res.body);
         if (json is Map<String, dynamic>) {
@@ -1598,6 +2559,68 @@ class ServerApiService {
     } catch (e) {
       debugPrint('[API] Save Message REST Error: $e');
       return false;
+    }
+  }
+
+  /// Fetches delivery & read receipts for a message.
+  /// GET /chats/:chatId/messages/:messageId/info
+  Future<MessageInfoModel> getMessageInfo({
+    required int chatId,
+    required int messageId,
+    bool retryOn401Token = true,
+  }) async {
+    try {
+      final uri = Uri.parse('$baseUrl${ApiConstants.messageInfo(chatId, messageId)}');
+      final res = await http
+          .get(uri, headers: _headers(requiresAuth: true))
+          .timeout(ApiConstants.connectTimeout);
+
+      if (res.statusCode == 200 || res.statusCode == 201) {
+        final decoded = jsonDecode(res.body);
+        if (decoded is Map<String, dynamic>) {
+          return MessageInfoModel.fromJson(decoded, chatId: chatId);
+        }
+        if (decoded is Map) {
+          return MessageInfoModel.fromJson(
+            Map<String, dynamic>.from(decoded),
+            chatId: chatId,
+          );
+        }
+        throw ApiException(
+          statusCode: res.statusCode,
+          message: 'Unexpected response format from server.',
+        );
+      }
+
+      if (res.statusCode == 401 && retryOn401Token) {
+        final refreshed = await refreshTokenSilentlyOn401();
+        if (refreshed) {
+          return await getMessageInfo(
+            chatId: chatId,
+            messageId: messageId,
+            retryOn401Token: false,
+          );
+        }
+      }
+
+      throw ApiException(
+        statusCode: res.statusCode,
+        message: _extractErrorMessage(
+          res.body,
+          'Could not load message info.',
+        ),
+      );
+    } on ApiException {
+      rethrow;
+    } on TimeoutException {
+      throw NetworkException(
+        'Connection timed out while loading message info.',
+      );
+    } on SocketException {
+      throw NetworkException('No internet connection.');
+    } catch (e) {
+      if (e is NetworkException) rethrow;
+      throw NetworkException('Unable to load message info.');
     }
   }
 
@@ -1931,72 +2954,224 @@ class ServerApiService {
     }
   }
 
-  /// Fetches paginated locked chat list (`GET /api/chats/locked?page={page}&limit={limit}`).
+  /// Checks whether the user's Locked Chat PIN is still the default (`1234`).
+  /// (`GET /api/users/me/lock-pin/status`).
+  Future<LockPinStatusModel> getLockPinStatus() async {
+    final uri = Uri.parse('$baseUrl/users/me/lock-pin/status');
+    debugPrint('[API] GET $uri');
+    final res = await http
+        .get(uri, headers: _headers())
+        .timeout(ApiConstants.connectTimeout);
+    debugPrint('[API] Lock PIN status (${res.statusCode}): ${res.body}');
+
+    if (res.statusCode == 200) {
+      final decoded = jsonDecode(res.body);
+      if (decoded is Map<String, dynamic>) {
+        return LockPinStatusModel.fromJson(decoded);
+      } else if (decoded is Map) {
+        return LockPinStatusModel.fromJson(Map<String, dynamic>.from(decoded));
+      }
+      return const LockPinStatusModel(isDefault: true);
+    }
+
+    throw ApiException(
+      statusCode: res.statusCode,
+      message: _extractErrorMessage(
+        res.body,
+        'Unable to check locked chat PIN status.',
+      ),
+    );
+  }
+
+  /// Verifies the user's Locked Chat PIN (`POST /api/users/me/lock-pin/verify`).
+  /// Throws [ApiException] with 401 (incorrect) or 429 (too many tries).
+  Future<bool> verifyLockPin(String pin) async {
+    final uri = Uri.parse('$baseUrl/users/me/lock-pin/verify');
+    debugPrint('[API] POST $uri');
+    final res = await http
+        .post(
+          uri,
+          headers: _headers(),
+          body: jsonEncode({'pin': pin}),
+        )
+        .timeout(ApiConstants.connectTimeout);
+    debugPrint('[API] Verify lock PIN (${res.statusCode}): ${res.body}');
+
+    if (res.statusCode == 200 || res.statusCode == 201) {
+      return true;
+    }
+
+    throw ApiException(
+      statusCode: res.statusCode,
+      message: _extractErrorMessage(
+        res.body,
+        res.statusCode == 429
+            ? 'Too many incorrect PIN attempts. Please try again later.'
+            : 'Incorrect Locked Chat PIN.',
+      ),
+    );
+  }
+
+  /// Sets (with `currentPin = '1234'`) or changes the Locked Chat PIN
+  /// (`PUT /api/users/me/lock-pin`).
+  Future<void> setOrChangeLockPin({
+    required String currentPin,
+    required String newPin,
+  }) async {
+    final uri = Uri.parse('$baseUrl/users/me/lock-pin');
+    debugPrint('[API] PUT $uri');
+    final res = await http
+        .put(
+          uri,
+          headers: _headers(),
+          body: jsonEncode({
+            'current_pin': currentPin,
+            'new_pin': newPin,
+          }),
+        )
+        .timeout(ApiConstants.connectTimeout);
+    debugPrint('[API] Set/change lock PIN (${res.statusCode}): ${res.body}');
+
+    if (res.statusCode == 200 || res.statusCode == 201) {
+      return;
+    }
+
+    throw ApiException(
+      statusCode: res.statusCode,
+      message: _extractErrorMessage(
+        res.body,
+        res.statusCode == 429
+            ? 'Too many incorrect PIN attempts. Please try again later.'
+            : 'Unable to update Locked Chat PIN.',
+      ),
+    );
+  }
+
+  /// Resets the Locked Chat PIN back to default (`1234`) using the user's
+  /// stored Vault `app_pin_hash` (`POST /api/users/me/lock-pin/reset`).
+  Future<void> resetLockPin({required String appPinHash}) async {
+    final uri = Uri.parse('$baseUrl/users/me/lock-pin/reset');
+    debugPrint('[API] POST $uri');
+    final res = await http
+        .post(
+          uri,
+          headers: _headers(),
+          body: jsonEncode({'app_pin_hash': appPinHash}),
+        )
+        .timeout(ApiConstants.connectTimeout);
+    debugPrint('[API] Reset lock PIN (${res.statusCode}): ${res.body}');
+
+    if (res.statusCode == 200 || res.statusCode == 201) {
+      return;
+    }
+
+    throw ApiException(
+      statusCode: res.statusCode,
+      message: _extractErrorMessage(
+        res.body,
+        'Unable to reset Locked Chat PIN.',
+      ),
+    );
+  }
+
+  /// Fetches paginated locked chat list (`GET /api/chats/locked?page={page}&limit={limit}`)
+  /// authenticated with `'x-pin': pin`.
   Future<ServerChatListPageModel> getLockedChats({
+    required String pin,
     int page = 1,
     int limit = 20,
   }) async {
-    try {
-      final uri = Uri.parse('$baseUrl/chats/locked').replace(
-        queryParameters: {'page': '$page', 'limit': '$limit'},
-      );
-      debugPrint('[API] GET $uri');
-      final res = await http.get(uri, headers: _headers());
-      debugPrint('[API] GET $uri (${res.statusCode}): ${res.body}');
+    final uri = Uri.parse('$baseUrl/chats/locked').replace(
+      queryParameters: {'page': '$page', 'limit': '$limit'},
+    );
+    debugPrint('[API] GET $uri');
+    final headers = <String, String>{
+      ..._headers(),
+      'x-pin': pin,
+    };
+    final res = await http
+        .get(uri, headers: headers)
+        .timeout(ApiConstants.connectTimeout);
+    debugPrint('[API] GET $uri (${res.statusCode}): ${res.body}');
 
-      if (res.statusCode == 200) {
-        final decoded = jsonDecode(res.body);
-        if (decoded is Map<String, dynamic>) {
-          return ServerChatListPageModel.fromJson(decoded);
-        } else if (decoded is Map) {
-          return ServerChatListPageModel.fromJson(
-            Map<String, dynamic>.from(decoded),
-          );
-        }
+    if (res.statusCode == 200) {
+      final decoded = jsonDecode(res.body);
+      if (decoded is Map<String, dynamic>) {
+        return ServerChatListPageModel.fromJson(decoded);
+      } else if (decoded is Map) {
+        return ServerChatListPageModel.fromJson(
+          Map<String, dynamic>.from(decoded),
+        );
       }
-      throw Exception('Unable to load locked chats.');
-    } catch (e) {
-      debugPrint('[API] Get Locked Chats Error: $e');
-      rethrow;
     }
+
+    throw ApiException(
+      statusCode: res.statusCode,
+      message: _extractErrorMessage(
+        res.body,
+        res.statusCode == 429
+            ? 'Too many incorrect PIN attempts. Please try again later.'
+            : (res.statusCode == 401 || res.statusCode == 403
+                ? 'Incorrect Locked Chat PIN.'
+                : 'Unable to load locked chats.'),
+      ),
+    );
   }
 
-  /// Locks a chat (`POST /api/chats/$chatId/lock`).
-  Future<bool> lockChat(int chatId) async {
-    try {
-      final uri = Uri.parse('$baseUrl/chats/$chatId/lock');
-      debugPrint('[API] POST $uri');
-      final res = await http.post(uri, headers: _headers());
-      debugPrint('[API] Lock chat response (${res.statusCode}): ${res.body}');
+  /// Locks a chat (`POST /api/chats/$chatId/lock`) with `{ "pin": pin }`.
+  Future<bool> lockChat(int chatId, {required String pin}) async {
+    final uri = Uri.parse('$baseUrl/chats/$chatId/lock');
+    debugPrint('[API] POST $uri');
+    final res = await http
+        .post(
+          uri,
+          headers: _headers(),
+          body: jsonEncode({'pin': pin}),
+        )
+        .timeout(ApiConstants.connectTimeout);
+    debugPrint('[API] Lock chat response (${res.statusCode}): ${res.body}');
 
-      if (res.statusCode == 200 || res.statusCode == 201) {
-        unawaited(ServerChatManager.instance.syncChats());
-        return true;
-      }
-      return false;
-    } catch (e) {
-      debugPrint('[API] Lock chat error ($chatId): $e');
-      return false;
+    if (res.statusCode == 200 || res.statusCode == 201) {
+      return true;
     }
+
+    throw ApiException(
+      statusCode: res.statusCode,
+      message: _extractErrorMessage(
+        res.body,
+        res.statusCode == 429
+            ? 'Too many incorrect PIN attempts. Please try again later.'
+            : 'Unable to lock chat.',
+      ),
+    );
   }
 
-  /// Unlocks a chat (`POST /api/chats/$chatId/unlock`).
-  Future<bool> unlockChat(int chatId) async {
-    try {
-      final uri = Uri.parse('$baseUrl/chats/$chatId/unlock');
-      debugPrint('[API] POST $uri');
-      final res = await http.post(uri, headers: _headers());
-      debugPrint('[API] Unlock chat response (${res.statusCode}): ${res.body}');
+  /// Unlocks a chat (`POST /api/chats/$chatId/unlock`) with `{ "pin": pin }`.
+  Future<bool> unlockChat(int chatId, {required String pin}) async {
+    final uri = Uri.parse('$baseUrl/chats/$chatId/unlock');
+    debugPrint('[API] POST $uri');
+    final res = await http
+        .post(
+          uri,
+          headers: _headers(),
+          body: jsonEncode({'pin': pin}),
+        )
+        .timeout(ApiConstants.connectTimeout);
+    debugPrint('[API] Unlock chat response (${res.statusCode}): ${res.body}');
 
-      if (res.statusCode == 200 || res.statusCode == 201) {
-        unawaited(ServerChatManager.instance.syncChats());
-        return true;
-      }
-      return false;
-    } catch (e) {
-      debugPrint('[API] Unlock chat error ($chatId): $e');
-      return false;
+    if (res.statusCode == 200 || res.statusCode == 201) {
+      return true;
     }
+
+    throw ApiException(
+      statusCode: res.statusCode,
+      message: _extractErrorMessage(
+        res.body,
+        res.statusCode == 429
+            ? 'Too many incorrect PIN attempts. Please try again later.'
+            : 'Unable to unlock chat.',
+      ),
+    );
   }
 
   /// Shares location (`POST /api/locations/share`).

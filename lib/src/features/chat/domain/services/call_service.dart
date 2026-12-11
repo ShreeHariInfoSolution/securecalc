@@ -15,6 +15,8 @@ import 'local_chat_storage.dart';
 import 'server_api_service.dart';
 import 'socket_chat_service.dart';
 import 'package:securecalc/src/features/calling/presentation/pages/call_history_view.dart';
+import 'package:securecalc/src/features/subscription/domain/models/subscription_plan.dart';
+import 'package:securecalc/src/features/subscription/domain/services/subscription_service.dart';
 
 enum CallState { idle, outgoingRinging, incomingRinging, connecting, active, ended }
 
@@ -45,9 +47,25 @@ class AudioOutputOption {
 class CallException implements Exception {
   final int status;
   final String message;
-  CallException(this.status, this.message);
+  final String? code;
+  final Map<String, dynamic>? data;
+
+  CallException(this.status, this.message, {this.code, this.data});
+
+  bool get isQuotaExceeded =>
+      code == 'CALL_QUOTA_EXCEEDED' ||
+      (status == 402 && code != 'CALLEE_QUOTA_EXCEEDED');
+
+  bool get isCalleeQuotaExceeded => code == 'CALLEE_QUOTA_EXCEEDED';
+
   @override
-  String toString() => 'CallException($status): $message';
+  String toString() => 'CallException($status${code != null ? '/$code' : ''}): $message';
+}
+
+class CallQuotaExceededEvent {
+  final String message;
+  final int? callId;
+  const CallQuotaExceededEvent({required this.message, this.callId});
 }
 
 class CallEndInfo {
@@ -55,7 +73,8 @@ class CallEndInfo {
   final int chatHeadId;
   final String status;
   final int? endedBy;
-  CallEndInfo(this.callId, this.chatHeadId, this.status, this.endedBy);
+  final String? reason;
+  CallEndInfo(this.callId, this.chatHeadId, this.status, this.endedBy, {this.reason});
 }
 
 class CallService extends ChangeNotifier {
@@ -77,6 +96,12 @@ class CallService extends ChangeNotifier {
 
   bool micOn = true;
   bool camOn = true;
+  bool isOnHold = false;
+  bool isRemoteOnHold = false;
+  bool isUnholding = false;
+  bool _micOnBeforeHold = true;
+  bool _camOnBeforeHold = true;
+  int? _audioConfiguredCallId;
   bool remoteAudioOn = true;
   bool remoteVideoOn = true;
   bool remoteIsFrontCamera = true;
@@ -94,6 +119,8 @@ class CallService extends ChangeNotifier {
 
   final ValueNotifier<bool> isMinimizedNotifier = ValueNotifier<bool>(false);
   final ValueNotifier<bool> isCalculatorVisibleNotifier = ValueNotifier<bool>(false);
+  bool allowOverlayOverCalculator = false;
+  bool _needsCameraRetryOnResume = false;
 
   DateTime? activeSince;
   Duration get duration =>
@@ -111,8 +138,15 @@ class CallService extends ChangeNotifier {
 
   CallNetworkQuality networkQuality = CallNetworkQuality.unknown;
 
+  final ValueNotifier<int?> callRemainingSecondsNotifier = ValueNotifier<int?>(null);
+  final ValueNotifier<int?> callQuotaWarningNotifier = ValueNotifier<int?>(null);
+
   final StreamController<CallEndInfo> _endCtrl = StreamController.broadcast();
   Stream<CallEndInfo> get onCallEnded => _endCtrl.stream;
+
+  final StreamController<CallQuotaExceededEvent> _quotaExceededCtrl =
+      StreamController<CallQuotaExceededEvent>.broadcast();
+  Stream<CallQuotaExceededEvent> get onQuotaExceeded => _quotaExceededCtrl.stream;
 
   // ---------- internals ----------
   io.Socket? _socket;
@@ -125,6 +159,13 @@ class CallService extends ChangeNotifier {
   final List<RTCIceCandidate> _iceBuffer = [];
   bool _remoteDescSet = false;
   Timer? _tick;
+  Timer? _quotaTick;
+  final Stopwatch _callQuotaStopwatch = Stopwatch();
+  final Stopwatch _connectedStopwatch = Stopwatch();
+  int? _callQuotaSeedSeconds;
+  bool _warned60s = false;
+  bool _warned30s = false;
+  StreamSubscription<SubscriptionPlan>? _subscriptionSub;
 
   void _setupDataChannel(RTCDataChannel ch) {
     _dc = ch;
@@ -164,18 +205,22 @@ class CallService extends ChangeNotifier {
   List<Map<String, dynamic>> iosInputs = [];
   int _routeSwitchRequestId = 0;
 
-  Future<void> _native(String method, [Map<String, dynamic>? args]) async {
-    if (defaultTargetPlatform != TargetPlatform.iOS) return;
+  Future<Map<String, dynamic>?> _native(String method, [Map<String, dynamic>? args]) async {
     try {
       final res = await _nativeAudioChannel.invokeMethod(method, args);
       if (res is Map) {
-        _applyNativeState(Map<String, dynamic>.from(res));
+        final m = Map<String, dynamic>.from(res);
+        if (defaultTargetPlatform == TargetPlatform.iOS) {
+          _applyNativeState(m);
+        }
+        return m;
       }
     } on MissingPluginException catch (e) {
       debugPrint('[AUDIO] channel missing: $method: $e');
     } catch (e) {
       debugPrint('[AUDIO_LOG ERROR] $method: $e');
     }
+    return null;
   }
 
   Future<void> _configureIosAudio(CallType type) async {
@@ -186,6 +231,7 @@ class CallService extends ChangeNotifier {
         AppleAudioCategoryOption.allowBluetooth,
         AppleAudioCategoryOption.allowBluetoothA2DP,
         AppleAudioCategoryOption.allowAirPlay,
+        if (type == CallType.video) AppleAudioCategoryOption.defaultToSpeaker,
       },
       appleAudioMode: type == CallType.video
           ? AppleAudioMode.videoChat
@@ -201,17 +247,8 @@ class CallService extends ChangeNotifier {
     activeDeviceUid = args['activeDeviceUid']?.toString() ?? activeDeviceUid;
     activeDeviceName = args['activeDeviceName']?.toString() ?? activeDeviceName;
     activeDeviceType = args['activeDeviceType']?.toString() ?? activeDeviceType;
-    
-    final hadHeadset = hasBluetoothDevice;
-    hasBluetoothDevice = args['hasBluetooth'] == true;
-    if (defaultTargetPlatform != TargetPlatform.iOS) {
-      if (!hadHeadset && hasBluetoothDevice && state == CallState.active) {
-        unawaited(setAudioRoute(AudioRoute.bluetooth));
-      } else if (hadHeadset && !hasBluetoothDevice && audioRoute == AudioRoute.bluetooth) {
-        unawaited(setAudioRoute(callType == CallType.video ? AudioRoute.speaker : AudioRoute.earpiece));
-      }
-    }
 
+    hasBluetoothDevice = args['hasBluetooth'] == true;
     headsetName = args['headsetName']?.toString() ?? '';
     iosInputs = ((args['inputs'] as List?) ?? [])
         .map((e) => Map<String, dynamic>.from(e as Map))
@@ -236,11 +273,14 @@ class CallService extends ChangeNotifier {
 
   void _initNativeAudioChannel() {
     _nativeAudioChannel.setMethodCallHandler((call) async {
+      final Map<dynamic, dynamic> args = call.arguments is Map ? call.arguments : {};
       if (call.method == 'onAudioRouteChanged') {
-        final Map<dynamic, dynamic> args = call.arguments is Map ? call.arguments : {};
         if (defaultTargetPlatform == TargetPlatform.iOS) {
           _applyNativeState(Map<String, dynamic>.from(args));
         }
+      } else if (call.method == 'onCallHoldChanged') {
+        final held = args['isOnHold'] == true;
+        unawaited(handleNativeHoldChanged(held, fromCallKit: true));
       }
     });
   }
@@ -249,6 +289,9 @@ class CallService extends ChangeNotifier {
     if (_inited) return;
     _inited = true;
     _initNativeAudioChannel();
+    _subscriptionSub ??= SubscriptionService.instance.stream.listen(
+      _onPlanChangedMidCall,
+    );
 
     try {
       await localRenderer.initialize();
@@ -275,15 +318,23 @@ class CallService extends ChangeNotifier {
           }
 
           await refreshAudioDevices();
-          await getAudioRouteInfo();
+          if (isOnHold) return;
 
-          if (userSelectedAudioRoute != null) return;
+          if (userSelectedAudioRoute != null) {
+            if (userSelectedAudioRoute == AudioRoute.bluetooth && !hasConnectedHeadphones) {
+              userSelectedAudioRoute = null;
+            } else {
+              return;
+            }
+          }
 
-          if (hasBluetoothDevice && audioRoute != AudioRoute.bluetooth) {
+          if (hasConnectedHeadphones && audioRoute != AudioRoute.bluetooth) {
             await setAudioRoute(AudioRoute.bluetooth, isUserAction: false);
-          } else if (!hasBluetoothDevice && audioRoute == AudioRoute.bluetooth) {
+          } else if (!hasConnectedHeadphones && audioRoute == AudioRoute.bluetooth) {
             final fallback = (callType == CallType.video) ? AudioRoute.speaker : AudioRoute.earpiece;
             await setAudioRoute(fallback, isUserAction: false);
+          } else if (!hasConnectedHeadphones && callType == CallType.video && audioRoute != AudioRoute.speaker) {
+            await setAudioRoute(AudioRoute.speaker, isUserAction: false);
           }
         };
       } catch (e) {
@@ -332,6 +383,7 @@ class CallService extends ChangeNotifier {
     required int callerId,
     required CallType callType,
     required String callerName,
+    String callerAvatar = '',
   }) {
     localRenderer.srcObject = null;
     remoteRenderer.srcObject = null;
@@ -341,14 +393,48 @@ class CallService extends ChangeNotifier {
       _stopStream(_localStream!);
       _localStream = null;
     }
+    _pendingSignals.clear();
+    _iceBuffer.clear();
+    endReasonMessage = null;
     this.callId = callId;
     this.chatHeadId = chatHeadId;
     peerId = callerId;
     this.callType = callType;
     peerName = callerName;
+    if (callerAvatar.isNotEmpty) {
+      peerAvatar = callerAvatar;
+    }
     isCaller = false;
     isMinimizedNotifier.value = false;
+    allowOverlayOverCalculator = true;
     _setState(CallState.incomingRinging);
+  }
+
+  Future<void> retryVideoTrackIfNeeded() async {
+    if (!_needsCameraRetryOnResume) return;
+    if (state != CallState.active && state != CallState.connecting) return;
+    _needsCameraRetryOnResume = false;
+    if (callType != CallType.video) return;
+    final hasCam = await _ensureVideoTrack();
+    if (hasCam) {
+      camOn = true;
+      for (final t in _localStream?.getVideoTracks() ?? <MediaStreamTrack>[]) {
+        t.enabled = true;
+      }
+      _sendMediaState();
+      notifyListeners();
+    }
+  }
+
+  void handleRemoteEndFromPush(int? endedCallId, {String? status, String? reason}) {
+    if (state == CallState.idle) return;
+    if (endedCallId != null && callId != null && endedCallId != callId) return;
+    _onEnded({
+      'call_id': callId ?? endedCallId ?? 0,
+      'chat_head_id': chatHeadId ?? 0,
+      'status': status ?? 'ended',
+      if (reason != null && reason.isNotEmpty) 'reason': reason,
+    });
   }
 
   // =====================================================================
@@ -365,6 +451,23 @@ class CallService extends ChangeNotifier {
     FocusManager.instance.primaryFocus?.unfocus();
     unawaited(SystemChannels.textInput.invokeMethod('TextInput.hide'));
 
+    await init();
+    if (state != CallState.idle) throw CallException(409, 'You are already in a call');
+
+    // Optional UX pre-check: at 0s remaining, skip dialing and show limit dialog.
+    final sub = SubscriptionService.instance;
+    if (!sub.isPro && sub.remainingCallSeconds == 0) {
+      throw CallException(
+        402,
+        'Your 15-minute free call limit has been reached.',
+        code: 'CALL_QUOTA_EXCEEDED',
+        data: <String, dynamic>{
+          'remaining_seconds': 0,
+          'limit_seconds': sub.current.callQuota.limitSeconds,
+        },
+      );
+    }
+
     localRenderer.srcObject = null;
     remoteRenderer.srcObject = null;
     hasFirstLocalFrame = false;
@@ -374,8 +477,6 @@ class CallService extends ChangeNotifier {
       _localStream = null;
     }
 
-    await init();
-    if (state != CallState.idle) throw CallException(409, 'You are already in a call');
     if (!await _ensurePermissions(type)) {
       throw CallException(403, 'Microphone/camera permission is required');
     }
@@ -384,17 +485,26 @@ class CallService extends ChangeNotifier {
     peerAvatar = avatar ?? peerAvatar;
     peerId = peerUserId;
 
-    final data = await _emit('call_invite', {
-      'chat_head_id': chatHeadId,
-      'call_type': type == CallType.video ? 'video' : 'voice',
-    });
+    final Map<String, dynamic> data;
+    try {
+      data = await _emit('call_invite', {
+        'chat_head_id': chatHeadId,
+        'call_type': type == CallType.video ? 'video' : 'voice',
+      });
+    } on CallException catch (ce) {
+      if (ce.isQuotaExceeded) {
+        final limit = _asInt(ce.data?['limit_seconds']);
+        SubscriptionService.instance.markQuotaExhaustedLocally(limitSeconds: limit);
+      }
+      rethrow;
+    }
 
     callId = _asInt(data['call_id']);
     this.chatHeadId = chatHeadId;
     callType = type;
     isCaller = true;
     isMinimizedNotifier.value = false;
-    await initializeDefaultAudioRoute(type);
+    await initializeDefaultAudioRoute(type, callId: callId);
 
     if (data['status'] == 'busy') {
       endReasonMessage = 'User is busy';
@@ -453,21 +563,42 @@ class CallService extends ChangeNotifier {
       if (callId != id) return;
 
       try {
-        await _emit('call_accept', {'call_id': id});
+        final acceptData = await _emit('call_accept', {'call_id': id});
+        _applyCallQuotaFromPayload(acceptData);
       } on CallException catch (ce) {
         if (ce.status == 409) {
           debugPrint('[CALL] call_accept returned 409 (already accepted on server): $ce');
+          return;
+        }
+        if (ce.isQuotaExceeded) {
+          final limit = _asInt(ce.data?['limit_seconds']);
+          SubscriptionService.instance.markQuotaExhaustedLocally(limitSeconds: limit);
+          unawaited(SubscriptionService.instance.refreshStatus());
+          unawaited(CallKitService.instance.endCall(id.toString()));
+          _cleanup(notifyEnd: null);
+          _quotaExceededCtrl.add(
+            CallQuotaExceededEvent(message: ce.message, callId: id),
+          );
           return;
         }
         rethrow;
       }
     } catch (e) {
       final id = callId;
-      if (id != null && state == CallState.incomingRinging) {
-        await _emit('call_reject', {'call_id': id}).catchError((_) => <String, dynamic>{});
-        _cleanup(notifyEnd: null);
-      } else {
-        debugPrint('[CALL] acceptCall warning/error: $e');
+      debugPrint('[CALL] acceptCall warning/error (state=$state, id=$id): $e');
+      if (id != null &&
+          (state == CallState.incomingRinging || state == CallState.connecting)) {
+        if (state == CallState.incomingRinging) {
+          await _emit('call_reject', {'call_id': id}).catchError((_) => <String, dynamic>{});
+        }
+        if (e is CallException) {
+          AppToast.show(e.message, isError: true);
+        } else {
+          AppToast.show('Could not connect call', isError: true);
+        }
+        if (callId == id) {
+          _cleanup(notifyEnd: null);
+        }
       }
       rethrow;
     } finally {
@@ -508,6 +639,7 @@ class CallService extends ChangeNotifier {
   }
 
   void toggleMute() {
+    if (isOnHold) return;
     micOn = !micOn;
     for (final t in _localStream?.getAudioTracks() ?? <MediaStreamTrack>[]) {
       t.enabled = micOn;
@@ -517,6 +649,7 @@ class CallService extends ChangeNotifier {
   }
 
   void toggleCamera() {
+    if (isOnHold) return;
     if (callType != CallType.video) {
       unawaited(switchCallType(CallType.video));
       return;
@@ -528,6 +661,127 @@ class CallService extends ChangeNotifier {
     }
     _sendMediaState();
     notifyListeners();
+  }
+
+  Future<void> handleNativeHoldChanged(bool held, {bool fromCallKit = false}) async {
+    if (state == CallState.idle || state == CallState.ended) return;
+
+    if (held) {
+      if (isOnHold) return;
+      debugPrint('[CALL] Putting call on HOLD (fromCallKit=$fromCallKit)');
+      _micOnBeforeHold = micOn;
+      _camOnBeforeHold = camOn;
+      isOnHold = true;
+      micOn = false;
+      for (final t in _localStream?.getAudioTracks() ?? <MediaStreamTrack>[]) {
+        t.enabled = false;
+      }
+      if (callType == CallType.video) {
+        camOn = false;
+        hasFirstLocalFrame = false;
+        for (final t in _localStream?.getVideoTracks() ?? <MediaStreamTrack>[]) {
+          t.enabled = false;
+        }
+      }
+      _sendMediaState();
+      final id = callId;
+      if (id != null) {
+        unawaited(_emit('webrtc_signal', {
+          'call_id': id,
+          'type': 'call_hold',
+          'data': {'hold': true},
+        }).catchError((_) => <String, dynamic>{}));
+      }
+      notifyListeners();
+    } else {
+      if (!isOnHold && !isUnholding) return;
+      await _resumeFromHold(triggerCallKitUnhold: !fromCallKit);
+    }
+  }
+
+  void handleNativeMuteChanged(bool muted) {
+    if (state == CallState.idle || state == CallState.ended) return;
+    if (isOnHold) {
+      _micOnBeforeHold = !muted;
+      return;
+    }
+    if (micOn == !muted) return;
+    micOn = !muted;
+    for (final t in _localStream?.getAudioTracks() ?? <MediaStreamTrack>[]) {
+      t.enabled = micOn;
+    }
+    _sendMediaState();
+    notifyListeners();
+  }
+
+  Future<void> unholdCall() async {
+    if (state == CallState.idle || state == CallState.ended) return;
+    if (isUnholding) return;
+    await _resumeFromHold(triggerCallKitUnhold: true);
+  }
+
+  Future<void> _resumeFromHold({required bool triggerCallKitUnhold}) async {
+    if (state == CallState.idle || state == CallState.ended) return;
+    isUnholding = true;
+    notifyListeners();
+
+    try {
+      final id = callId;
+      if (triggerCallKitUnhold && id != null && defaultTargetPlatform == TargetPlatform.iOS) {
+        await CallKitService.instance.setCallOnHold(id, false);
+      }
+
+      await _native('unholdCall');
+      if (defaultTargetPlatform != TargetPlatform.iOS) {
+        try {
+          await Helper.setMicrophoneMuted(false);
+        } catch (_) {}
+      }
+
+      isOnHold = false;
+      micOn = _micOnBeforeHold;
+      for (final t in _localStream?.getAudioTracks() ?? <MediaStreamTrack>[]) {
+        t.enabled = micOn;
+      }
+
+      if (callType == CallType.video) {
+        camOn = _camOnBeforeHold;
+        for (final t in _localStream?.getVideoTracks() ?? <MediaStreamTrack>[]) {
+          t.enabled = camOn;
+        }
+      }
+
+      if (defaultTargetPlatform == TargetPlatform.iOS) {
+        await Future.delayed(const Duration(milliseconds: 150));
+        await _native('ensureAudioEnabled');
+        await _native('reapplyRoute');
+        await getAudioRouteInfo();
+      } else {
+        await Future.delayed(const Duration(milliseconds: 150));
+        await refreshAudioDevices();
+        await _applyPreferredActiveAndroidRoute();
+        Future.delayed(const Duration(milliseconds: 400), () async {
+          if (state == CallState.active && !isOnHold) {
+            await refreshAudioDevices();
+            await _applyPreferredActiveAndroidRoute();
+          }
+        });
+      }
+
+      _sendMediaState();
+      if (id != null) {
+        unawaited(_emit('webrtc_signal', {
+          'call_id': id,
+          'type': 'call_hold',
+          'data': {'hold': false},
+        }).catchError((_) => <String, dynamic>{}));
+      }
+    } catch (e) {
+      debugPrint('[CALL] _resumeFromHold error: $e');
+    } finally {
+      isUnholding = false;
+      notifyListeners();
+    }
   }
 
   Future<bool> _ensureVideoTrack() async {
@@ -639,8 +893,11 @@ class CallService extends ChangeNotifier {
         await _configureIosAudio(CallType.video);
         if (audioRoute == AudioRoute.earpiece) await setAudioRoute(AudioRoute.speaker);
         await _native('setCallType', {'isVideo': true});
-      } else if (audioRoute == AudioRoute.earpiece && !hasConnectedHeadphones) {
-        await setAudioRoute(AudioRoute.speaker);
+      } else {
+        await _native('setCallType', {'isVideo': true});
+        if (audioRoute == AudioRoute.earpiece && !hasConnectedHeadphones) {
+          await setAudioRoute(AudioRoute.speaker);
+        }
       }
       _sendMediaState();
     }
@@ -735,8 +992,11 @@ class CallService extends ChangeNotifier {
       await _configureIosAudio(CallType.video);
       if (audioRoute == AudioRoute.earpiece) await setAudioRoute(AudioRoute.speaker);
       await _native('setCallType', {'isVideo': true});
-    } else if (audioRoute == AudioRoute.earpiece && !hasConnectedHeadphones) {
-      await setAudioRoute(AudioRoute.speaker);
+    } else {
+      await _native('setCallType', {'isVideo': true});
+      if (audioRoute == AudioRoute.earpiece && !hasConnectedHeadphones) {
+        await setAudioRoute(AudioRoute.speaker);
+      }
     }
 
     // Step 2: ONLY the requester creates offer and sends via webrtc_signal
@@ -787,8 +1047,11 @@ class CallService extends ChangeNotifier {
           await _configureIosAudio(CallType.video);
           if (audioRoute == AudioRoute.earpiece) await setAudioRoute(AudioRoute.speaker);
           await _native('setCallType', {'isVideo': true});
-        } else if (audioRoute == AudioRoute.earpiece && !hasConnectedHeadphones) {
-          await setAudioRoute(AudioRoute.speaker);
+        } else {
+          await _native('setCallType', {'isVideo': true});
+          if (audioRoute == AudioRoute.earpiece && !hasConnectedHeadphones) {
+            await setAudioRoute(AudioRoute.speaker);
+          }
         }
         _sendMediaState();
         final id = callId;
@@ -1178,9 +1441,14 @@ class CallService extends ChangeNotifier {
   }
 
   Future<void> reapplyRoute() async {
+    if (isOnHold) return;
     if (defaultTargetPlatform == TargetPlatform.iOS) {
       await _native('reapplyRoute');
+      return;
     }
+    await _native('reapplyRoute');
+    await refreshAudioDevices();
+    await _applyPreferredActiveAndroidRoute();
   }
 
   Future<void> showSystemRoutePicker() async {
@@ -1192,12 +1460,22 @@ class CallService extends ChangeNotifier {
     }
   }
 
-  Future<void> initializeDefaultAudioRoute(CallType type) async {
+  Future<void> initializeDefaultAudioRoute(CallType type, {int? callId}) async {
     try {
+      final targetCallId = callId ?? this.callId;
+      if (targetCallId != null && _audioConfiguredCallId == targetCallId) {
+        await reapplyRoute();
+        return;
+      }
+      if (targetCallId != null) {
+        _audioConfiguredCallId = targetCallId;
+      }
+
       if (defaultTargetPlatform == TargetPlatform.iOS) {
         await _configureIosAudio(type);
         final res = await _nativeAudioChannel.invokeMethod('configureCall', {
           'callType': type == CallType.video ? 'video' : 'voice',
+          'callId': targetCallId,
         });
         if (res is Map) {
           _applyNativeState(Map<String, dynamic>.from(res));
@@ -1206,23 +1484,53 @@ class CallService extends ChangeNotifier {
         return;
       }
 
+      await _native('configureCall', {
+        'callType': type == CallType.video ? 'video' : 'voice',
+        'callId': targetCallId,
+      });
+
       for (int i = 0; i < 3; i++) {
         await refreshAudioDevices();
         if (hasConnectedHeadphones) break;
-        await Future.delayed(const Duration(milliseconds: 150));
+        await Future.delayed(const Duration(milliseconds: 120));
       }
 
       if (hasConnectedHeadphones) {
         await setAudioRoute(AudioRoute.bluetooth, isUserAction: false);
+      } else if (type == CallType.video) {
+        await setAudioRoute(AudioRoute.speaker, isUserAction: false);
       } else {
-        if (type == CallType.video) {
-          await setAudioRoute(AudioRoute.speaker, isUserAction: false);
-        } else {
-          await setAudioRoute(AudioRoute.earpiece, isUserAction: false);
-        }
+        await setAudioRoute(AudioRoute.earpiece, isUserAction: false);
       }
     } catch (e) {
       debugPrint('[AUDIO_LOG ERROR] Audio route init warning: $e');
+    }
+  }
+
+  Future<void> _applyPreferredActiveAndroidRoute() async {
+    if (defaultTargetPlatform == TargetPlatform.iOS || isOnHold) return;
+    if (userSelectedAudioRoute != null) {
+      if (userSelectedAudioRoute == AudioRoute.bluetooth && !hasConnectedHeadphones) {
+        userSelectedAudioRoute = null;
+      } else if (callType == CallType.video && userSelectedAudioRoute == AudioRoute.earpiece && !hasConnectedHeadphones) {
+        await setAudioRoute(AudioRoute.speaker, isUserAction: false);
+        return;
+      } else {
+        await setAudioRoute(
+          userSelectedAudioRoute!,
+          deviceId: selectedAudioDeviceId,
+          isUserAction: false,
+        );
+        return;
+      }
+    }
+
+    if (hasConnectedHeadphones) {
+      await setAudioRoute(AudioRoute.bluetooth, deviceId: selectedAudioDeviceId, isUserAction: false);
+    } else if (callType == CallType.video) {
+      await setAudioRoute(AudioRoute.speaker, isUserAction: false);
+    } else {
+      await setAudioRoute(AudioRoute.earpiece, isUserAction: false);
     }
   }
 
@@ -1295,14 +1603,18 @@ class CallService extends ChangeNotifier {
       return;
     }
 
+    final effectiveRoute = (callType == CallType.video && route == AudioRoute.earpiece)
+        ? AudioRoute.speaker
+        : route;
+
     final requestId = ++_routeSwitchRequestId;
-    debugPrint('[AUDIO_LOG] === setAudioRoute START [#$requestId]: target route=$route, deviceId=$deviceId, isUserAction=$isUserAction, current route=$audioRoute ===');
+    debugPrint('[AUDIO_LOG] === setAudioRoute START [#$requestId]: target route=$effectiveRoute, deviceId=$deviceId, isUserAction=$isUserAction, current route=$audioRoute ===');
 
     _isUserSwitchingAudioRoute = true;
     isRouteSwitching = true;
-    requestedAudioRoute = route;
+    requestedAudioRoute = effectiveRoute;
     if (isUserAction) {
-      userSelectedAudioRoute = route;
+      userSelectedAudioRoute = effectiveRoute;
     }
     if (deviceId != null && deviceId.isNotEmpty) {
       selectedAudioDeviceId = deviceId;
@@ -1314,7 +1626,7 @@ class CallService extends ChangeNotifier {
       final builtInMic = _builtInMicrophoneDevice;
       final bluetoothMic = _bluetoothMicrophoneDevice;
 
-      if (route == AudioRoute.speaker) {
+      if (effectiveRoute == AudioRoute.speaker) {
         speakerOn = true;
         selectedAudioDeviceName = 'Speaker';
         await Helper.setSpeakerphoneOn(true);
@@ -1322,7 +1634,7 @@ class CallService extends ChangeNotifier {
         if (builtInMic != null && builtInMic.deviceId.isNotEmpty) {
           try { await Helper.selectAudioInput(builtInMic.deviceId); } catch (_) {}
         }
-      } else if (route == AudioRoute.earpiece) {
+      } else if (effectiveRoute == AudioRoute.earpiece) {
         speakerOn = false;
         selectedAudioDeviceName = 'Phone';
         await Helper.setSpeakerphoneOn(false);
@@ -1330,9 +1642,22 @@ class CallService extends ChangeNotifier {
           try { await Helper.selectAudioInput(builtInMic.deviceId); } catch (_) {}
         }
         try { await Helper.selectAudioOutput('earpiece'); } catch (_) {}
-        try { await Helper.selectAudioOutput('receiver'); } catch (_) {}
       } else {
         speakerOn = false;
+        String? targetOutputType =
+            (deviceId == 'wired-headset' || deviceId == 'bluetooth') ? deviceId : null;
+        if (targetOutputType == null) {
+          for (final d in availableAudioDevices) {
+            if (d.kind == 'audiooutput' && !_isBuiltInAudioDevice(d)) {
+              if (d.deviceId == 'wired-headset' || d.deviceId == 'bluetooth') {
+                targetOutputType = d.deviceId;
+                break;
+              }
+            }
+          }
+        }
+        targetOutputType ??= 'bluetooth';
+        selectedAudioDeviceId = targetOutputType;
         selectedAudioDeviceName = (deviceId != null && deviceId.isNotEmpty && deviceId != 'bluetooth')
             ? _getLabelForDeviceId(deviceId)
             : connectedHeadsetName;
@@ -1340,9 +1665,9 @@ class CallService extends ChangeNotifier {
         if (bluetoothMic != null && bluetoothMic.deviceId.isNotEmpty) {
           try { await Helper.selectAudioInput(bluetoothMic.deviceId); } catch (_) {}
         }
-        try { await Helper.selectAudioOutput('bluetooth'); } catch (_) {}
+        try { await Helper.selectAudioOutput(targetOutputType); } catch (_) {}
       }
-      audioRoute = route;
+      audioRoute = effectiveRoute;
     } catch (e) {
       debugPrint('[AUDIO_LOG ERROR] Set audio route error [#$requestId]: $e');
     } finally {
@@ -1647,6 +1972,7 @@ class CallService extends ChangeNotifier {
 
   Future<void> _onAccepted(Map<String, dynamic> d) async {
     if (_asInt(d['call_id']) != callId) return;
+    _applyCallQuotaFromPayload(d);
     _setState(CallState.connecting);
     if (!isCaller) return;
 
@@ -1657,6 +1983,88 @@ class CallService extends ChangeNotifier {
 
     final offer = await pc.createOffer();
     await _setLocalDescriptionAndSignal(pc, offer, id);
+  }
+
+  void _applyCallQuotaFromPayload(Map<String, dynamic> d) {
+    final hasKey =
+        d.containsKey('remaining_seconds') || d.containsKey('remainingSeconds');
+    if (!hasKey) return;
+    final rawRemaining = d['remaining_seconds'] ?? d['remainingSeconds'];
+    if (rawRemaining == null) {
+      _clearCallCountdown();
+      return;
+    }
+    final remaining = _asInt(rawRemaining);
+    if (remaining == null) {
+      _clearCallCountdown();
+      return;
+    }
+    _seedCallCountdown(remaining);
+  }
+
+  void _seedCallCountdown(int remainingSeconds) {
+    final clamped = remainingSeconds < 0 ? 0 : remainingSeconds;
+    _callQuotaSeedSeconds = clamped;
+    _warned60s = false;
+    _warned30s = false;
+    callQuotaWarningNotifier.value = null;
+    _callQuotaStopwatch
+      ..reset()
+      ..start();
+    _updateQuotaCountdownTick();
+    _quotaTick?.cancel();
+    _quotaTick = Timer.periodic(const Duration(seconds: 1), (_) {
+      _updateQuotaCountdownTick();
+    });
+  }
+
+  void _updateQuotaCountdownTick() {
+    final seed = _callQuotaSeedSeconds;
+    if (seed == null) return;
+    final left = (seed - _callQuotaStopwatch.elapsed.inSeconds).clamp(0, seed);
+    if (callRemainingSecondsNotifier.value != left) {
+      callRemainingSecondsNotifier.value = left;
+    }
+    if (left <= 60 && left > 30 && !_warned60s) {
+      _warned60s = true;
+      callQuotaWarningNotifier.value = 60;
+    } else if (left <= 30 && !_warned30s) {
+      _warned30s = true;
+      callQuotaWarningNotifier.value = 30;
+    }
+  }
+
+  void _clearCallCountdown() {
+    _quotaTick?.cancel();
+    _quotaTick = null;
+    _callQuotaStopwatch
+      ..stop()
+      ..reset();
+    _callQuotaSeedSeconds = null;
+    _warned60s = false;
+    _warned30s = false;
+    callRemainingSecondsNotifier.value = null;
+    callQuotaWarningNotifier.value = null;
+  }
+
+  void _onPlanChangedMidCall(SubscriptionPlan plan) {
+    if (state == CallState.idle || state == CallState.ended || callId == null) {
+      return;
+    }
+    if (plan.isPro) {
+      _clearCallCountdown();
+      notifyListeners();
+      return;
+    }
+    // User switched Pro -> Free mid-call and countdown was not showing yet.
+    if (_callQuotaSeedSeconds == null && plan.callQuota.remainingSeconds != null) {
+      final connectedElapsed =
+          _connectedStopwatch.isRunning ? _connectedStopwatch.elapsed.inSeconds : 0;
+      final remaining = (plan.callQuota.remainingSeconds! - connectedElapsed)
+          .clamp(0, plan.callQuota.limitSeconds);
+      _seedCallCountdown(remaining);
+      notifyListeners();
+    }
   }
 
   final List<Map<String, dynamic>> _pendingSignals = [];
@@ -1755,6 +2163,11 @@ class CallService extends ChangeNotifier {
       case 'video_switch_rejected':
         _onUpgradeRejected(d);
         break;
+
+      case 'call_hold':
+        isRemoteOnHold = data['hold'] == true;
+        notifyListeners();
+        break;
     }
   }
 
@@ -1764,6 +2177,7 @@ class CallService extends ChangeNotifier {
     if (d.containsKey('audio')) remoteAudioOn = d['audio'] == true;
     if (d.containsKey('video')) remoteVideoOn = d['video'] == true;
     if (d.containsKey('front')) remoteIsFrontCamera = d['front'] == true;
+    if (d.containsKey('hold')) isRemoteOnHold = d['hold'] == true;
     notifyListeners();
   }
 
@@ -1804,6 +2218,8 @@ class CallService extends ChangeNotifier {
   void _onEnded(Map<String, dynamic> d) {
     if (_asInt(d['call_id']) != callId) return;
     final statusStr = '${d['status']}'.toLowerCase();
+    final reasonStr = d['reason']?.toString().toLowerCase();
+    final isQuotaExceeded = reasonStr == 'quota_exceeded';
 
     localRenderer.srcObject = null;
     remoteRenderer.srcObject = null;
@@ -1813,7 +2229,12 @@ class CallService extends ChangeNotifier {
     }
 
     String message = 'Call ended';
-    if (statusStr == 'busy') {
+    if (isQuotaExceeded) {
+      final serverMsg = d['message']?.toString().trim();
+      message = (serverMsg != null && serverMsg.isNotEmpty)
+          ? serverMsg
+          : '15-minute free call limit reached';
+    } else if (statusStr == 'busy') {
       message = 'User is busy';
     } else if (statusStr == 'missed') {
       message = 'No answer';
@@ -1833,6 +2254,28 @@ class CallService extends ChangeNotifier {
 
     final endedCallId = callId;
     final endedChatHeadId = chatHeadId;
+
+    if (isQuotaExceeded) {
+      SubscriptionService.instance.markQuotaExhaustedLocally();
+      unawaited(SubscriptionService.instance.refreshStatus());
+      if (endedCallId != null) {
+        unawaited(CallKitService.instance.endCall(endedCallId.toString()));
+      }
+      _cleanup(
+        notifyEnd: CallEndInfo(
+          endedCallId!,
+          _asInt(d['chat_head_id']) ?? endedChatHeadId ?? 0,
+          statusStr,
+          _asInt(d['ended_by']),
+          reason: reasonStr,
+        ),
+      );
+      _quotaExceededCtrl.add(
+        CallQuotaExceededEvent(message: message, callId: endedCallId),
+      );
+      return;
+    }
+
     Timer(const Duration(milliseconds: 2200), () {
       if (callId == endedCallId) {
         _cleanup(
@@ -1841,6 +2284,7 @@ class CallService extends ChangeNotifier {
             _asInt(d['chat_head_id']) ?? endedChatHeadId ?? 0,
             statusStr,
             _asInt(d['ended_by']),
+            reason: reasonStr,
           ),
         );
       }
@@ -1858,6 +2302,7 @@ class CallService extends ChangeNotifier {
     remoteVideoOn = type == CallType.video;
 
     await _configureIosAudio(type);
+    await initializeDefaultAudioRoute(type, callId: id);
 
     final ice = await ServerApiService.instance.getIceServers();
     if (callId != id) return;
@@ -1910,7 +2355,13 @@ class CallService extends ChangeNotifier {
           'video': false,
         });
         camOn = false;
-        callType = CallType.voice;
+        if (type == CallType.video &&
+            WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+          // Device likely answered from lock screen before unlock; retry camera on resume.
+          _needsCameraRetryOnResume = true;
+        } else {
+          callType = CallType.voice;
+        }
       }
     }
 
@@ -1924,10 +2375,11 @@ class CallService extends ChangeNotifier {
     camOn = type == CallType.video && stream.getVideoTracks().isNotEmpty;
 
     if (defaultTargetPlatform == TargetPlatform.iOS) {
-      await initializeDefaultAudioRoute(type);
+      await initializeDefaultAudioRoute(type, callId: id);
     } else {
       try {
-        await initializeDefaultAudioRoute(type);
+        await refreshAudioDevices();
+        await _applyPreferredActiveAndroidRoute();
       } catch (e) {
         debugPrint('[CALL] Audio route setup warning: $e');
       }
@@ -1978,6 +2430,9 @@ class CallService extends ChangeNotifier {
       if (s == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
         if (state != CallState.active) {
           activeSince = DateTime.now();
+          _connectedStopwatch
+            ..reset()
+            ..start();
           _tick?.cancel();
           _tick = Timer.periodic(const Duration(seconds: 1), (_) {
             notifyListeners();
@@ -2029,6 +2484,7 @@ class CallService extends ChangeNotifier {
       'audio': micOn,
       'video': camOn,
       'front': isFrontCamera,
+      'hold': isOnHold,
     }).catchError((_) => <String, dynamic>{});
     _sendFacing();
   }
@@ -2109,9 +2565,14 @@ class CallService extends ChangeNotifier {
   // =====================================================================
 
   void _cleanup({required CallEndInfo? notifyEnd}) {
+    final hadConnectedCall = activeSince != null;
     _stopRingtone();
     _tick?.cancel();
     _tick = null;
+    _clearCallCountdown();
+    _connectedStopwatch
+      ..stop()
+      ..reset();
 
     _dc?.close();
     _dc = null;
@@ -2157,20 +2618,30 @@ class CallService extends ChangeNotifier {
     activeSince = null;
     micOn = true;
     camOn = false;
+    isOnHold = false;
+    isRemoteOnHold = false;
+    isUnholding = false;
+    _micOnBeforeHold = true;
+    _camOnBeforeHold = true;
+    _audioConfiguredCallId = null;
     remoteAudioOn = true;
     remoteVideoOn = false;
     isMinimizedNotifier.value = false;
+    allowOverlayOverCalculator = false;
+    _needsCameraRetryOnResume = false;
     userSelectedAudioRoute = null;
     setKeepScreenOn(false);
-    if (defaultTargetPlatform == TargetPlatform.iOS) {
-      unawaited(_native('endCall'));
-    }
+    unawaited(_native('endCall'));
 
     if (hadCall) {
       _setState(CallState.ended);
       if (notifyEnd != null) _endCtrl.add(notifyEnd);
     }
     _setState(CallState.idle);
+
+    if (hadConnectedCall && ServerApiService.instance.authToken != null) {
+      unawaited(SubscriptionService.instance.refreshStatus());
+    }
   }
 
   void _failCall(int id, String why) {
@@ -2284,7 +2755,18 @@ class CallService extends ChangeNotifier {
       final r = _map(res);
       final status = _asInt(r['status']) ?? 500;
       if (status >= 400) {
-        if (!c.isCompleted) c.completeError(CallException(status, '${r['message']}'));
+        final code = r['code']?.toString();
+        final errData = r['data'] is Map ? _map(r['data']) : null;
+        if (!c.isCompleted) {
+          c.completeError(
+            CallException(
+              status,
+              '${r['message'] ?? 'Server error'}',
+              code: code,
+              data: errData,
+            ),
+          );
+        }
       } else {
         if (!c.isCompleted) c.complete(_map(r['data']));
       }
@@ -2307,20 +2789,20 @@ class CallService extends ChangeNotifier {
   }
 
   void _enforceActiveAudioRoute() {
-    if (defaultTargetPlatform == TargetPlatform.iOS) return; // native owns iOS
+    if (defaultTargetPlatform == TargetPlatform.iOS || isOnHold) return; // native owns iOS
 
     // Android path
     debugPrint('[AUDIO_LOG] Scheduling _enforceActiveAudioRoute (target route=$audioRoute, deviceId=$selectedAudioDeviceId)...');
     Future.delayed(const Duration(milliseconds: 250), () async {
-      if (state == CallState.active) {
-        debugPrint('[AUDIO_LOG] [250ms] Enforcing active audio route ($audioRoute, deviceId: $selectedAudioDeviceId)');
-        await setAudioRoute(audioRoute, deviceId: selectedAudioDeviceId);
+      if (state == CallState.active && !isOnHold) {
+        await refreshAudioDevices();
+        await _applyPreferredActiveAndroidRoute();
       }
     });
     Future.delayed(const Duration(milliseconds: 700), () async {
-      if (state == CallState.active) {
-        debugPrint('[AUDIO_LOG] [700ms] Enforcing active audio route ($audioRoute, deviceId: $selectedAudioDeviceId)');
-        await setAudioRoute(audioRoute, deviceId: selectedAudioDeviceId);
+      if (state == CallState.active && !isOnHold) {
+        await refreshAudioDevices();
+        await _applyPreferredActiveAndroidRoute();
       }
     });
   }

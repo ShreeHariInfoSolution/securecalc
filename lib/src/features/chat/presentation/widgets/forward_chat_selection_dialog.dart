@@ -165,6 +165,8 @@ class _ForwardChatSelectionDialogState
                               imagePath: chat.avatarUrl,
                               name: chat.name,
                               size: 40,
+                              showOnline: !chat.isGroup,
+                              isGroup: chat.isGroup,
                             ),
                             title: Text(
                               chat.name,

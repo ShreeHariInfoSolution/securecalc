@@ -52,15 +52,15 @@ class DeliveryAckReceiver : BroadcastReceiver() {
         val pendingResult = goAsync()
         executor.execute {
             try {
-                val statusCode = DeliveryAckWorker.sendDeliveryAck(
-                    baseUrl = session.baseUrl,
-                    authToken = session.authToken,
+                val statusCode = DeliveryAckWorker.sendDeliveryAckWithRefresh(
+                    context = appContext,
+                    session = session,
                     chatId = chatId,
                     messageId = messageId
                 )
                 if (statusCode in 200..299) {
                     Log.d(TAG, "Immediate native delivery ACK succeeded for chatId=$chatId ($statusCode)")
-                } else if (statusCode !in 400..499) {
+                } else if (statusCode == 401 || statusCode !in 400..499) {
                     enqueueRetryWorker(appContext, chatId, messageId)
                 }
             } catch (e: Exception) {
@@ -93,12 +93,13 @@ class DeliveryAckReceiver : BroadcastReceiver() {
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 10, TimeUnit.SECONDS)
                 .build()
 
+            val workName = "delivery_ack_${chatId}_${messageId ?: "all"}"
             WorkManager.getInstance(context).enqueueUniqueWork(
-                "delivery_ack_$chatId",
-                ExistingWorkPolicy.REPLACE,
+                workName,
+                ExistingWorkPolicy.KEEP,
                 request
             )
-            Log.d(TAG, "Enqueued WorkManager delivery ACK retry for chatId=$chatId")
+            Log.d(TAG, "Enqueued WorkManager delivery ACK retry ($workName)")
         } catch (e: Exception) {
             Log.e(TAG, "Failed to enqueue WorkManager retry: ${e.message}")
         }

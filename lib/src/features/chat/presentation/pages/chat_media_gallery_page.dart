@@ -1,29 +1,35 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../../../../core/network/network_exceptions.dart';
 import '../../../../core/theme/app_theme.dart';
-import '../../../../core/widgets/ios_avatar.dart';
+import '../../../../core/utils/app_toast.dart';
 import '../../domain/entities/chat_message.dart';
+import '../../domain/models/server_models.dart';
 import '../../domain/services/attachment_cache_service.dart';
+import '../../domain/services/chat_media_downloader.dart';
 import '../../domain/services/server_api_service.dart';
 import '../widgets/app_video_player.dart';
 import '../widgets/photo_gallery_viewer.dart';
-import 'chat_info_page.dart';
 
 class ChatMediaGalleryPage extends StatefulWidget {
+  final int chatId;
   final String title;
-  final List<ChatMediaItem> mediaItems;
-  final List<ChatMessage> messages;
+  final int initialTab;
+  final MediaCountsModel? initialCounts;
 
   const ChatMediaGalleryPage({
     super.key,
+    required this.chatId,
     required this.title,
-    required this.mediaItems,
-    required this.messages,
+    this.initialTab = 0,
+    this.initialCounts,
   });
 
   @override
@@ -32,98 +38,352 @@ class ChatMediaGalleryPage extends StatefulWidget {
 
 class _ChatMediaGalleryPageState extends State<ChatMediaGalleryPage>
     with SingleTickerProviderStateMixin {
-  late TabController _tabController;
+  late final TabController _tabController;
 
-  List<ChatMediaItem> get _photosAndVideos =>
-      widget.mediaItems.where((x) => x.folder == 'image' || x.folder == 'video').toList();
+  late MediaCountsModel _counts;
 
-  List<ChatMediaItem> get _docsAndAudio =>
-      widget.mediaItems.where((x) => x.folder == 'doc' || x.folder == 'audio').toList();
+  // Media tab state
+  List<ChatMediaTabItem> _mediaItems = [];
+  bool _loadingMedia = true;
+  bool _loadingMoreMedia = false;
+  bool _hasMoreMedia = false;
+  int _mediaPage = 1;
+  String? _mediaError;
 
-  List<String> get _sharedLinks {
-    final links = <String>[];
-    final linkRegex = RegExp(r'(https?://[^\s]+|www\.[^\s]+)', caseSensitive: false);
-    for (final m in widget.messages) {
-      final matches = linkRegex.allMatches(m.content);
-      for (final match in matches) {
-        final raw = m.content.substring(match.start, match.end);
-        if (!links.contains(raw)) {
-          links.add(raw);
-        }
-      }
-    }
-    return links;
-  }
+  // Documents tab state
+  List<ChatMediaTabItem> _docItems = [];
+  bool _loadingDocs = true;
+  bool _loadingMoreDocs = false;
+  bool _hasMoreDocs = false;
+  int _docsPage = 1;
+  String? _docsError;
+  final Set<int> _openingDocIds = <int>{};
+
+  // Links tab state
+  List<ChatLinkTabItem> _linkItems = [];
+  bool _loadingLinks = true;
+  bool _loadingMoreLinks = false;
+  bool _hasMoreLinks = false;
+  int _linksPage = 1;
+  String? _linksError;
+
+  final ScrollController _mediaScroll = ScrollController();
+  final ScrollController _docsScroll = ScrollController();
+  final ScrollController _linksScroll = ScrollController();
 
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 3, vsync: this);
+    _counts = widget.initialCounts ?? const MediaCountsModel();
+    _tabController = TabController(
+      length: 3,
+      vsync: this,
+      initialIndex: widget.initialTab.clamp(0, 2),
+    );
+    _mediaScroll.addListener(() => _onScroll('media', _mediaScroll));
+    _docsScroll.addListener(() => _onScroll('documents', _docsScroll));
+    _linksScroll.addListener(() => _onScroll('links', _linksScroll));
+
+    unawaited(_loadTab('media', reset: true));
+    unawaited(_loadTab('documents', reset: true));
+    unawaited(_loadTab('links', reset: true));
   }
 
   @override
   void dispose() {
     _tabController.dispose();
+    _mediaScroll.dispose();
+    _docsScroll.dispose();
+    _linksScroll.dispose();
     super.dispose();
   }
 
-  void _openImageGallery(ChatMediaItem selected) {
-    final imageItems = widget.mediaItems.where((x) => x.folder == 'image').toList();
+  void _onScroll(String tab, ScrollController controller) {
+    if (!controller.hasClients) return;
+    if (controller.position.pixels >=
+        controller.position.maxScrollExtent - 200) {
+      if (tab == 'media' &&
+          !_loadingMedia &&
+          !_loadingMoreMedia &&
+          _hasMoreMedia) {
+        _loadTab('media', reset: false);
+      } else if (tab == 'documents' &&
+          !_loadingDocs &&
+          !_loadingMoreDocs &&
+          _hasMoreDocs) {
+        _loadTab('documents', reset: false);
+      } else if (tab == 'links' &&
+          !_loadingLinks &&
+          !_loadingMoreLinks &&
+          _hasMoreLinks) {
+        _loadTab('links', reset: false);
+      }
+    }
+  }
+
+  Future<void> _loadTab(String tab, {required bool reset}) async {
+    final nextPage = reset
+        ? 1
+        : switch (tab) {
+            'media' => _mediaPage + 1,
+            'documents' => _docsPage + 1,
+            _ => _linksPage + 1,
+          };
+
+    if (mounted) {
+      setState(() {
+        if (tab == 'media') {
+          if (reset) {
+            _loadingMedia = true;
+            _mediaError = null;
+          } else {
+            _loadingMoreMedia = true;
+          }
+        } else if (tab == 'documents') {
+          if (reset) {
+            _loadingDocs = true;
+            _docsError = null;
+          } else {
+            _loadingMoreDocs = true;
+          }
+        } else {
+          if (reset) {
+            _loadingLinks = true;
+            _linksError = null;
+          } else {
+            _loadingMoreLinks = true;
+          }
+        }
+      });
+    }
+
+    try {
+      final res = await ServerApiService.instance.getChatMediaTab(
+        widget.chatId,
+        tab: tab,
+        page: nextPage,
+        limit: 30,
+      );
+      if (!mounted) return;
+      setState(() {
+        _counts = res.counts;
+        if (tab == 'media') {
+          if (reset) {
+            _mediaItems = res.mediaItems;
+          } else {
+            final seen = _mediaItems.map((e) => e.messageId).toSet();
+            _mediaItems = [
+              ..._mediaItems,
+              ...res.mediaItems.where((e) => !seen.contains(e.messageId)),
+            ];
+          }
+          _mediaPage = res.pagination.page;
+          _hasMoreMedia = res.pagination.hasMore;
+          _loadingMedia = false;
+          _loadingMoreMedia = false;
+        } else if (tab == 'documents') {
+          if (reset) {
+            _docItems = res.mediaItems;
+          } else {
+            final seen = _docItems.map((e) => e.messageId).toSet();
+            _docItems = [
+              ..._docItems,
+              ...res.mediaItems.where((e) => !seen.contains(e.messageId)),
+            ];
+          }
+          _docsPage = res.pagination.page;
+          _hasMoreDocs = res.pagination.hasMore;
+          _loadingDocs = false;
+          _loadingMoreDocs = false;
+        } else {
+          if (reset) {
+            _linkItems = res.linkItems;
+          } else {
+            final seen = _linkItems
+                .map((e) => '${e.messageId}|${e.url}')
+                .toSet();
+            _linkItems = [
+              ..._linkItems,
+              ...res.linkItems.where(
+                (e) => !seen.contains('${e.messageId}|${e.url}'),
+              ),
+            ];
+          }
+          _linksPage = res.pagination.page;
+          _hasMoreLinks = res.pagination.hasMore;
+          _loadingLinks = false;
+          _loadingMoreLinks = false;
+        }
+      });
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        if (tab == 'media') {
+          _loadingMedia = false;
+          _loadingMoreMedia = false;
+          if (reset) _mediaError = e.message;
+        } else if (tab == 'documents') {
+          _loadingDocs = false;
+          _loadingMoreDocs = false;
+          if (reset) _docsError = e.message;
+        } else {
+          _loadingLinks = false;
+          _loadingMoreLinks = false;
+          if (reset) _linksError = e.message;
+        }
+      });
+    } catch (e) {
+      if (!mounted) return;
+      final msg = AppToast.userFriendlyMessage(e);
+      setState(() {
+        if (tab == 'media') {
+          _loadingMedia = false;
+          _loadingMoreMedia = false;
+          if (reset) _mediaError = msg;
+        } else if (tab == 'documents') {
+          _loadingDocs = false;
+          _loadingMoreDocs = false;
+          if (reset) _docsError = msg;
+        } else {
+          _loadingLinks = false;
+          _loadingMoreLinks = false;
+          if (reset) _linksError = msg;
+        }
+      });
+    }
+  }
+
+  void _jumpToMessage(int messageId) {
+    if (messageId <= 0) return;
+    HapticFeedback.selectionClick();
+    Navigator.of(context).pop(messageId.toString());
+  }
+
+  Future<void> _previewMediaItem(ChatMediaTabItem selected) async {
+    final isVideo = selected.kind == 'video' ||
+        ChatMediaDownloader.kindOf(
+              type: selected.fileType,
+              name: selected.fileName,
+              url: selected.url,
+            ) ==
+            MediaKind.video;
+    if (isVideo) {
+      if (_openingDocIds.contains(selected.messageId)) return;
+      setState(() => _openingDocIds.add(selected.messageId));
+      try {
+        final localPath = await ChatMediaDownloader.instance.fetch(
+          mediaUrl: selected.url,
+          chatId: widget.chatId.toString(),
+          fileName: selected.fileName,
+          kind: MediaKind.video,
+        );
+        if (!mounted) return;
+        AppVideoPlayerModal.open(
+          context,
+          mediaUrl: localPath,
+          title: selected.fileName,
+        );
+      } catch (e) {
+        AppToast.show(AppToast.userFriendlyMessage(e), isError: true);
+      } finally {
+        if (mounted) {
+          setState(() => _openingDocIds.remove(selected.messageId));
+        }
+      }
+      return;
+    }
+
+    final imageItems = _mediaItems.where((x) {
+      return x.kind == 'image' ||
+          ChatMediaDownloader.kindOf(
+                type: x.fileType,
+                name: x.fileName,
+                url: x.url,
+              ) ==
+              MediaKind.image;
+    }).toList();
+    final currentUserId = ServerApiService.instance.currentUserId;
     final photos = imageItems.map((item) {
       return ChatMessage(
-        id: item.id,
-        senderId: item.isMe ? 'user' : 'peer',
+        id: item.messageId.toString(),
+        senderId: item.senderId == currentUserId
+            ? 'user'
+            : item.senderId.toString(),
         content: '',
-        timestamp: item.createdAt,
-        type: 'image/jpeg',
+        timestamp:
+            DateTime.tryParse(item.createdAt)?.toLocal() ?? DateTime.now(),
+        type: item.fileType ?? 'image/jpeg',
         mediaUrl: item.fullUrl,
         fileName: item.fileName,
       );
     }).toList();
-
-    final initialIndex = imageItems.indexWhere((x) => x.id == selected.id);
-    PhotoGalleryViewer.open(
-      context,
-      photos: photos,
-      initialIndex: initialIndex >= 0 ? initialIndex : 0,
-    );
+    final idx = imageItems.indexWhere((x) => x.messageId == selected.messageId);
+    if (photos.isNotEmpty) {
+      PhotoGalleryViewer.open(
+        context,
+        photos: photos,
+        initialIndex: idx >= 0 ? idx : 0,
+      );
+    }
   }
 
-  Future<void> _openDocument(ChatMediaItem item) async {
-    final url = item.fullUrl;
-    if (url.isEmpty) return;
+  Future<void> _openDocument(ChatMediaTabItem item) async {
+    if (_openingDocIds.contains(item.messageId)) return;
+    setState(() => _openingDocIds.add(item.messageId));
     try {
-      final cached = await AttachmentCacheService.instance.resolveLocalPath(url);
-      if (cached != null && File(cached).existsSync()) {
-        await OpenFilex.open(cached);
-      } else if (url.startsWith('http://') || url.startsWith('https://')) {
-        await launchUrl(Uri.parse(url), mode: LaunchMode.externalApplication);
-      }
+      final path = await ChatMediaDownloader.instance.fetch(
+        mediaUrl: item.url,
+        chatId: widget.chatId.toString(),
+        fileName: item.fileName,
+        kind: MediaKind.other,
+      );
+      await OpenFilex.open(path);
     } catch (e) {
-      debugPrint('[MEDIA GALLERY DOC ERROR] $e');
+      AppToast.show(AppToast.userFriendlyMessage(e), isError: true);
+    } finally {
+      if (mounted) {
+        setState(() => _openingDocIds.remove(item.messageId));
+      }
     }
   }
 
   Future<void> _launchUrl(String rawUrl) async {
     var clean = rawUrl.trim();
+    if (clean.isEmpty) return;
     if (!clean.startsWith('http://') && !clean.startsWith('https://')) {
       clean = 'https://$clean';
     }
     try {
       await launchUrl(Uri.parse(clean), mode: LaunchMode.externalApplication);
     } catch (e) {
-      debugPrint('[MEDIA GALLERY LINK ERROR] $e');
+      AppToast.show('Could not open link.', isError: true);
     }
+  }
+
+  String _formatDate(String iso) {
+    final dt = DateTime.tryParse(iso)?.toLocal();
+    if (dt == null) return '';
+    return '${dt.day}/${dt.month}/${dt.year}';
+  }
+
+  String _formatBytes(int? bytes) {
+    if (bytes == null || bytes <= 0) return '';
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
   }
 
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final bg = isDark ? AppTheme.darkBackground : AppTheme.lightBackground;
+    final surface = isDark ? AppTheme.darkSurface : Colors.white;
 
     return Scaffold(
-      backgroundColor: isDark ? AppTheme.darkBackground : AppTheme.lightBackground,
+      backgroundColor: bg,
       appBar: AppBar(
-        backgroundColor: isDark ? AppTheme.darkSurface : Colors.white,
+        backgroundColor: surface,
+        surfaceTintColor: Colors.transparent,
         elevation: 0.5,
         leading: IconButton(
           icon: const Icon(CupertinoIcons.back),
@@ -133,16 +393,21 @@ class _ChatMediaGalleryPageState extends State<ChatMediaGalleryPage>
           children: [
             Text(
               widget.title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
               style: TextStyle(
                 fontSize: 17,
-                fontWeight: FontWeight.bold,
-                color: isDark ? Colors.white : Colors.black,
+                fontWeight: FontWeight.w700,
+                color: AppTheme.primaryText(isDark),
               ),
             ),
             const SizedBox(height: 1),
             Text(
-              '${_photosAndVideos.length} Media • ${_docsAndAudio.length} Docs • ${_sharedLinks.length} Links',
-              style: const TextStyle(fontSize: 11, color: AppTheme.subtitleGrey),
+              '${_counts.media} Media • ${_counts.documents} Docs • ${_counts.links} Links',
+              style: const TextStyle(
+                fontSize: 11,
+                color: AppTheme.subtitleGrey,
+              ),
             ),
           ],
         ),
@@ -154,192 +419,435 @@ class _ChatMediaGalleryPageState extends State<ChatMediaGalleryPage>
           indicatorColor: AppTheme.primaryColor,
           indicatorWeight: 3,
           tabs: [
-            Tab(text: 'Media (${_photosAndVideos.length})'),
-            Tab(text: 'Docs (${_docsAndAudio.length})'),
-            Tab(text: 'Links (${_sharedLinks.length})'),
+            Tab(text: 'Media (${_counts.media})'),
+            Tab(text: 'Docs (${_counts.documents})'),
+            Tab(text: 'Links (${_counts.links})'),
           ],
         ),
       ),
       body: TabBarView(
         controller: _tabController,
         children: [
-          // 1. Media Tab (Photos & Videos)
-          _photosAndVideos.isEmpty
-              ? _buildEmptyState('No photos or videos shared yet.', Icons.photo_library_outlined, isDark)
-              : GridView.builder(
-                  padding: const EdgeInsets.all(8),
-                  gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: 3,
-                    crossAxisSpacing: 4,
-                    mainAxisSpacing: 4,
-                  ),
-                  itemCount: _photosAndVideos.length,
-                  itemBuilder: (context, index) {
-                    final item = _photosAndVideos[index];
-                    final isVideo = item.folder == 'video';
-                    return GestureDetector(
-                      onTap: () {
-                        if (isVideo) {
-                          AppVideoPlayerModal.open(
-                            context,
-                            mediaUrl: item.rawUrl,
-                            title: item.fileName,
-                          );
-                        } else {
-                          _openImageGallery(item);
-                        }
-                      },
-                      child: ClipRRect(
-                        borderRadius: BorderRadius.circular(8),
-                        child: Stack(
-                          fit: StackFit.expand,
-                          children: [
-                            ChatMediaThumbnail(rawUrl: item.rawUrl),
-                            if (isVideo)
-                              Container(
-                                color: Colors.black26,
-                                child: const Center(
-                                  child: CircleAvatar(
-                                    radius: 18,
-                                    backgroundColor: Colors.black54,
-                                    child: Icon(
-                                      Icons.play_arrow_rounded,
-                                      color: Colors.white,
-                                      size: 22,
-                                    ),
+          _buildMediaTab(isDark),
+          _buildDocsTab(isDark, surface),
+          _buildLinksTab(isDark, surface),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildMediaTab(bool isDark) {
+    if (_loadingMedia) {
+      return const Center(child: CupertinoActivityIndicator());
+    }
+    if (_mediaError != null && _mediaItems.isEmpty) {
+      return _buildErrorState(_mediaError!, () => _loadTab('media', reset: true));
+    }
+    if (_mediaItems.isEmpty) {
+      return _buildEmptyState(
+        'No photos or videos shared yet.',
+        CupertinoIcons.photo_on_rectangle,
+      );
+    }
+
+    return RefreshIndicator(
+      onRefresh: () => _loadTab('media', reset: true),
+      child: CustomScrollView(
+        controller: _mediaScroll,
+        physics: const AlwaysScrollableScrollPhysics(
+          parent: BouncingScrollPhysics(),
+        ),
+        slivers: [
+          SliverPadding(
+            padding: const EdgeInsets.all(8),
+            sliver: SliverGrid(
+              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: 3,
+                crossAxisSpacing: 4,
+                mainAxisSpacing: 4,
+              ),
+              delegate: SliverChildBuilderDelegate(
+                (context, index) {
+                  final item = _mediaItems[index];
+                  final isVideo = item.kind == 'video' ||
+                      ChatMediaDownloader.kindOf(
+                            type: item.fileType,
+                            name: item.fileName,
+                            url: item.url,
+                          ) ==
+                          MediaKind.video;
+
+                  return GestureDetector(
+                    onTap: () => _jumpToMessage(item.messageId),
+                    onLongPress: () => _previewMediaItem(item),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(10),
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          EncryptedChatMediaThumbnail(
+                            chatId: widget.chatId.toString(),
+                            mediaUrl: item.url,
+                            fileName: item.fileName,
+                            fileType: item.fileType,
+                            isVideo: isVideo,
+                          ),
+                          if (isVideo)
+                            Container(
+                              color: Colors.black26,
+                              child: const Center(
+                                child: CircleAvatar(
+                                  radius: 18,
+                                  backgroundColor: Colors.black54,
+                                  child: Icon(
+                                    Icons.play_arrow_rounded,
+                                    color: Colors.white,
+                                    size: 22,
                                   ),
                                 ),
                               ),
-                          ],
-                        ),
-                      ),
-                    );
-                  },
-                ),
-
-          // 2. Docs Tab
-          _docsAndAudio.isEmpty
-              ? _buildEmptyState('No documents or audio shared yet.', Icons.insert_drive_file_outlined, isDark)
-              : ListView.separated(
-                  padding: const EdgeInsets.all(12),
-                  itemCount: _docsAndAudio.length,
-                  separatorBuilder: (_, __) => const SizedBox(height: 8),
-                  itemBuilder: (context, index) {
-                    final item = _docsAndAudio[index];
-                    final isAudio = item.folder == 'audio';
-                    return Container(
-                      decoration: BoxDecoration(
-                        color: isDark ? AppTheme.darkSurface : Colors.white,
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: ListTile(
-                        leading: CircleAvatar(
-                          backgroundColor: AppTheme.primaryColor.withValues(alpha: 0.15),
-                          child: Icon(
-                            isAudio ? Icons.mic_rounded : Icons.insert_drive_file_rounded,
-                            color: AppTheme.primaryColor,
+                            ),
+                          Positioned(
+                            top: 5,
+                            right: 5,
+                            child: GestureDetector(
+                              onTap: () => _previewMediaItem(item),
+                              child: Container(
+                                padding: const EdgeInsets.all(5),
+                                decoration: BoxDecoration(
+                                  color: Colors.black.withValues(alpha: 0.55),
+                                  shape: BoxShape.circle,
+                                ),
+                                child: Icon(
+                                  isVideo
+                                      ? CupertinoIcons.play_fill
+                                      : CupertinoIcons.fullscreen,
+                                  size: 12,
+                                  color: Colors.white,
+                                ),
+                              ),
+                            ),
                           ),
-                        ),
-                        title: Text(
-                          item.fileName,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontWeight: FontWeight.bold,
-                            fontSize: 14,
-                            color: isDark ? Colors.white : Colors.black,
-                          ),
-                        ),
-                        subtitle: Text(
-                          isAudio ? 'Voice note' : 'Document file',
-                          style: const TextStyle(fontSize: 12, color: AppTheme.subtitleGrey),
-                        ),
-                        trailing: const Icon(Icons.open_in_new_rounded, size: 18, color: AppTheme.subtitleGrey),
-                        onTap: () => _openDocument(item),
+                        ],
                       ),
-                    );
-                  },
-                ),
-
-          // 3. Links Tab
-          _sharedLinks.isEmpty
-              ? _buildEmptyState('No web links shared in this chat.', Icons.link_rounded, isDark)
-              : ListView.separated(
-                  padding: const EdgeInsets.all(12),
-                  itemCount: _sharedLinks.length,
-                  separatorBuilder: (_, __) => const SizedBox(height: 8),
-                  itemBuilder: (context, index) {
-                    final link = _sharedLinks[index];
-                    final uri = Uri.tryParse(link.startsWith('http') ? link : 'https://$link');
-                    final host = uri?.host.replaceAll('www.', '') ?? link;
-
-                    return Container(
-                      decoration: BoxDecoration(
-                        color: isDark ? AppTheme.darkSurface : Colors.white,
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: ListTile(
-                        leading: const CircleAvatar(
-                          backgroundColor: Color(0xFFEFF6FF),
-                          child: Icon(Icons.language_rounded, color: AppTheme.primaryColor),
-                        ),
-                        title: Text(
-                          host.toUpperCase(),
-                          style: const TextStyle(
-                            fontWeight: FontWeight.bold,
-                            fontSize: 13,
-                            color: AppTheme.primaryColor,
-                          ),
-                        ),
-                        subtitle: Text(
-                          link,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontSize: 12, color: AppTheme.subtitleGrey),
-                        ),
-                        trailing: const Icon(Icons.open_in_new_rounded, size: 18, color: AppTheme.subtitleGrey),
-                        onTap: () => _launchUrl(link),
-                      ),
-                    );
-                  },
-                ),
+                    ),
+                  );
+                },
+                childCount: _mediaItems.length,
+              ),
+            ),
+          ),
+          if (_loadingMoreMedia)
+            const SliverToBoxAdapter(
+              child: Padding(
+                padding: EdgeInsets.symmetric(vertical: 16),
+                child: Center(child: CupertinoActivityIndicator()),
+              ),
+            ),
         ],
       ),
     );
   }
 
-  Widget _buildEmptyState(String msg, IconData icon, bool isDark) {
+  Widget _buildDocsTab(bool isDark, Color surface) {
+    if (_loadingDocs) {
+      return const Center(child: CupertinoActivityIndicator());
+    }
+    if (_docsError != null && _docItems.isEmpty) {
+      return _buildErrorState(
+        _docsError!,
+        () => _loadTab('documents', reset: true),
+      );
+    }
+    if (_docItems.isEmpty) {
+      return _buildEmptyState(
+        'No documents or audio shared yet.',
+        CupertinoIcons.doc_text,
+      );
+    }
+
+    return RefreshIndicator(
+      onRefresh: () => _loadTab('documents', reset: true),
+      child: ListView.separated(
+        controller: _docsScroll,
+        physics: const AlwaysScrollableScrollPhysics(
+          parent: BouncingScrollPhysics(),
+        ),
+        padding: const EdgeInsets.all(12),
+        itemCount: _docItems.length + (_loadingMoreDocs ? 1 : 0),
+        separatorBuilder: (_, __) => const SizedBox(height: 8),
+        itemBuilder: (context, index) {
+          if (index == _docItems.length) {
+            return const Padding(
+              padding: EdgeInsets.symmetric(vertical: 16),
+              child: Center(child: CupertinoActivityIndicator()),
+            );
+          }
+          final item = _docItems[index];
+          final isAudio = item.kind == 'audio' ||
+              (item.fileType ?? '').toLowerCase().startsWith('audio');
+          final isOpening = _openingDocIds.contains(item.messageId);
+          final metaParts = <String>[
+            item.senderName,
+            if (_formatBytes(item.fileSize).isNotEmpty)
+              _formatBytes(item.fileSize),
+            if (_formatDate(item.createdAt).isNotEmpty)
+              _formatDate(item.createdAt),
+          ];
+
+          return Container(
+            decoration: BoxDecoration(
+              color: surface,
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: ListTile(
+              leading: CircleAvatar(
+                backgroundColor: AppTheme.primaryColor.withValues(alpha: 0.14),
+                child: Icon(
+                  isAudio ? CupertinoIcons.mic_fill : CupertinoIcons.doc_fill,
+                  color: AppTheme.primaryColor,
+                  size: 19,
+                ),
+              ),
+              title: Text(
+                item.fileName,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontWeight: FontWeight.w600,
+                  fontSize: 14.5,
+                  color: AppTheme.primaryText(isDark),
+                ),
+              ),
+              subtitle: Text(
+                metaParts.join(' • '),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12,
+                  color: AppTheme.secondaryText(isDark),
+                ),
+              ),
+              trailing: isOpening
+                  ? const SizedBox(
+                      width: 22,
+                      height: 22,
+                      child: CupertinoActivityIndicator(),
+                    )
+                  : IconButton(
+                      tooltip: 'Open file',
+                      icon: const Icon(
+                        CupertinoIcons.arrow_down_circle,
+                        color: AppTheme.primaryColor,
+                      ),
+                      onPressed: () => _openDocument(item),
+                    ),
+              onTap: () => _jumpToMessage(item.messageId),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildLinksTab(bool isDark, Color surface) {
+    if (_loadingLinks) {
+      return const Center(child: CupertinoActivityIndicator());
+    }
+    if (_linksError != null && _linkItems.isEmpty) {
+      return _buildErrorState(
+        _linksError!,
+        () => _loadTab('links', reset: true),
+      );
+    }
+    if (_linkItems.isEmpty) {
+      return _buildEmptyState(
+        'No web links shared in this chat.',
+        CupertinoIcons.link,
+      );
+    }
+
+    return RefreshIndicator(
+      onRefresh: () => _loadTab('links', reset: true),
+      child: ListView.separated(
+        controller: _linksScroll,
+        physics: const AlwaysScrollableScrollPhysics(
+          parent: BouncingScrollPhysics(),
+        ),
+        padding: const EdgeInsets.all(12),
+        itemCount: _linkItems.length + (_loadingMoreLinks ? 1 : 0),
+        separatorBuilder: (_, __) => const SizedBox(height: 8),
+        itemBuilder: (context, index) {
+          if (index == _linkItems.length) {
+            return const Padding(
+              padding: EdgeInsets.symmetric(vertical: 16),
+              child: Center(child: CupertinoActivityIndicator()),
+            );
+          }
+          final item = _linkItems[index];
+          final decryptedUrl = item.decryptedUrl(widget.chatId.toString());
+          final uri = Uri.tryParse(
+            decryptedUrl.startsWith('http')
+                ? decryptedUrl
+                : 'https://$decryptedUrl',
+          );
+          final host = (item.domain?.trim().isNotEmpty == true)
+              ? item.domain!.trim()
+              : (uri?.host.replaceFirst('www.', '') ?? 'Link');
+          final subtitleText = decryptedUrl.isNotEmpty
+              ? decryptedUrl
+              : host;
+          final meta = [
+            item.senderName,
+            if (_formatDate(item.createdAt).isNotEmpty)
+              _formatDate(item.createdAt),
+          ].join(' • ');
+
+          return Container(
+            decoration: BoxDecoration(
+              color: surface,
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: ListTile(
+              leading: CircleAvatar(
+                backgroundColor: AppTheme.primaryColor.withValues(alpha: 0.12),
+                child: const Icon(
+                  CupertinoIcons.globe,
+                  color: AppTheme.primaryColor,
+                  size: 20,
+                ),
+              ),
+              title: Text(
+                (item.title?.trim().isNotEmpty == true)
+                    ? item.title!.trim()
+                    : host,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontWeight: FontWeight.w700,
+                  fontSize: 14,
+                  color: AppTheme.primaryText(isDark),
+                ),
+              ),
+              subtitle: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    subtitleText,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      color: AppTheme.primaryColor,
+                    ),
+                  ),
+                  if (meta.isNotEmpty)
+                    Text(
+                      meta,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: AppTheme.secondaryText(isDark),
+                      ),
+                    ),
+                ],
+              ),
+              trailing: decryptedUrl.isEmpty
+                  ? null
+                  : IconButton(
+                      tooltip: 'Open link',
+                      icon: const Icon(
+                        Icons.open_in_new_rounded,
+                        size: 19,
+                        color: AppTheme.subtitleGrey,
+                      ),
+                      onPressed: () => _launchUrl(decryptedUrl),
+                    ),
+              onTap: () => _jumpToMessage(item.messageId),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildEmptyState(String msg, IconData icon) {
     return Center(
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Icon(icon, size: 48, color: AppTheme.subtitleGrey),
-          const SizedBox(height: 12),
-          Text(
-            msg,
-            style: const TextStyle(color: AppTheme.subtitleGrey, fontSize: 14),
-          ),
-        ],
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(icon, size: 48, color: AppTheme.subtitleGrey),
+            const SizedBox(height: 12),
+            Text(
+              msg,
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: AppTheme.subtitleGrey, fontSize: 14),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildErrorState(String msg, VoidCallback onRetry) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            const Icon(
+              CupertinoIcons.exclamationmark_circle,
+              size: 44,
+              color: AppTheme.subtitleGrey,
+            ),
+            const SizedBox(height: 12),
+            Text(
+              msg,
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: AppTheme.subtitleGrey, fontSize: 14),
+            ),
+            const SizedBox(height: 10),
+            TextButton(onPressed: onRetry, child: const Text('Retry')),
+          ],
+        ),
       ),
     );
   }
 }
 
-/// Resolves attachment-cache entries and network URLs with full authentication headers,
-/// showing an animated shimmer loading placeholder while loading.
-class ChatMediaThumbnail extends StatefulWidget {
-  final String rawUrl;
+/// Downloads, decrypts (via [ChatMediaDownloader]), and caches E2EE chat media
+/// thumbnails, generating a client-side poster frame for encrypted videos.
+class EncryptedChatMediaThumbnail extends StatefulWidget {
+  final String chatId;
+  final String mediaUrl;
+  final String fileName;
+  final String? fileType;
+  final bool isVideo;
 
-  const ChatMediaThumbnail({super.key, required this.rawUrl});
+  const EncryptedChatMediaThumbnail({
+    super.key,
+    required this.chatId,
+    required this.mediaUrl,
+    required this.fileName,
+    this.fileType,
+    this.isVideo = false,
+  });
 
   @override
-  State<ChatMediaThumbnail> createState() => _ChatMediaThumbnailState();
+  State<EncryptedChatMediaThumbnail> createState() =>
+      _EncryptedChatMediaThumbnailState();
 }
 
-class _ChatMediaThumbnailState extends State<ChatMediaThumbnail>
+class _EncryptedChatMediaThumbnailState
+    extends State<EncryptedChatMediaThumbnail>
     with SingleTickerProviderStateMixin {
   late final AnimationController _shimmerController;
-  String? _resolvedPath;
+  String? _localFilePath;
+  Uint8List? _videoPosterBytes;
   bool _isResolving = true;
 
   @override
@@ -349,16 +857,18 @@ class _ChatMediaThumbnailState extends State<ChatMediaThumbnail>
       vsync: this,
       duration: const Duration(milliseconds: 1100),
     )..repeat();
-    _resolveImage();
+    unawaited(_resolveMedia());
   }
 
   @override
-  void didUpdateWidget(covariant ChatMediaThumbnail oldWidget) {
+  void didUpdateWidget(covariant EncryptedChatMediaThumbnail oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.rawUrl != widget.rawUrl) {
-      _resolvedPath = null;
+    if (oldWidget.mediaUrl != widget.mediaUrl ||
+        oldWidget.chatId != widget.chatId) {
+      _localFilePath = null;
+      _videoPosterBytes = null;
       _isResolving = true;
-      _resolveImage();
+      unawaited(_resolveMedia());
     }
   }
 
@@ -368,40 +878,42 @@ class _ChatMediaThumbnailState extends State<ChatMediaThumbnail>
     super.dispose();
   }
 
-  Future<void> _resolveImage() async {
-    final rawUrl = widget.rawUrl.trim();
-    if (rawUrl.isEmpty) {
-      if (mounted) {
-        setState(() {
-          _resolvedPath = null;
-          _isResolving = false;
-        });
-      }
+  Future<void> _resolveMedia() async {
+    final raw = widget.mediaUrl.trim();
+    if (raw.isEmpty) {
+      if (mounted) setState(() => _isResolving = false);
       return;
     }
 
-    if (File(rawUrl).existsSync()) {
-      if (mounted) {
-        setState(() {
-          _resolvedPath = rawUrl;
-          _isResolving = false;
-        });
+    try {
+      String? localPath;
+      if (File(raw).existsSync()) {
+        localPath = raw;
+      } else {
+        localPath = await AttachmentCacheService.instance.resolveLocalPath(raw);
+        localPath ??= await ChatMediaDownloader.instance.fetch(
+          mediaUrl: raw,
+          chatId: widget.chatId,
+          fileName: widget.fileName,
+          kind: widget.isVideo ? MediaKind.video : MediaKind.image,
+        );
       }
-      return;
+
+      Uint8List? posterBytes;
+      if (widget.isVideo && localPath.isNotEmpty) {
+        posterBytes = await VideoPoster.get(localPath);
+      }
+
+      if (!mounted || raw != widget.mediaUrl.trim()) return;
+      setState(() {
+        _localFilePath = localPath;
+        _videoPosterBytes = posterBytes;
+        _isResolving = false;
+      });
+    } catch (_) {
+      if (!mounted || raw != widget.mediaUrl.trim()) return;
+      setState(() => _isResolving = false);
     }
-
-    final networkUrl = resolveAvatarUrl(rawUrl);
-    var cached = await AttachmentCacheService.instance.resolveLocalPath(rawUrl);
-    if (networkUrl != null) {
-      cached ??= await AttachmentCacheService.instance.resolveLocalPath(networkUrl);
-    }
-
-    if (!mounted || rawUrl != widget.rawUrl.trim()) return;
-
-    setState(() {
-      _resolvedPath = cached ?? networkUrl ?? rawUrl;
-      _isResolving = false;
-    });
   }
 
   @override
@@ -410,36 +922,38 @@ class _ChatMediaThumbnailState extends State<ChatMediaThumbnail>
       return MediaThumbnailShimmer(controller: _shimmerController);
     }
 
-    if (_resolvedPath == null || _resolvedPath!.isEmpty) {
-      return const MediaThumbnailUnavailable();
+    if (widget.isVideo) {
+      if (_videoPosterBytes != null && _videoPosterBytes!.isNotEmpty) {
+        return Image.memory(
+          _videoPosterBytes!,
+          fit: BoxFit.cover,
+          gaplessPlayback: true,
+          errorBuilder: (_, __, ___) => const MediaThumbnailUnavailable(),
+        );
+      }
+      final isDark = Theme.of(context).brightness == Brightness.dark;
+      return Container(
+        color: isDark ? const Color(0xFF1F2430) : const Color(0xFFE5E9F0),
+        child: const Center(
+          child: Icon(
+            CupertinoIcons.video_camera_solid,
+            color: AppTheme.subtitleGrey,
+            size: 24,
+          ),
+        ),
+      );
     }
 
-    final path = _resolvedPath!;
-    final isLocal = !path.startsWith('http://') && !path.startsWith('https://');
+    if (_localFilePath != null && File(_localFilePath!).existsSync()) {
+      return Image.file(
+        File(_localFilePath!),
+        fit: BoxFit.cover,
+        cacheWidth: 320,
+        errorBuilder: (_, __, ___) => const MediaThumbnailUnavailable(),
+      );
+    }
 
-    final headers = ServerApiService.instance.authToken != null
-        ? {'Authorization': 'Bearer ${ServerApiService.instance.authToken}'}
-        : null;
-
-    final image = isLocal
-        ? Image.file(
-            File(path),
-            fit: BoxFit.cover,
-            cacheWidth: 320,
-            errorBuilder: (_, __, ___) => const MediaThumbnailUnavailable(),
-          )
-        : Image.network(
-            path,
-            headers: headers,
-            fit: BoxFit.cover,
-            cacheWidth: 320,
-            errorBuilder: (_, __, ___) => const MediaThumbnailUnavailable(),
-          );
-
-    return AnimatedSwitcher(
-      duration: const Duration(milliseconds: 250),
-      child: image,
-    );
+    return const MediaThumbnailUnavailable();
   }
 }
 
@@ -451,8 +965,10 @@ class MediaThumbnailShimmer extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final baseColor = isDark ? const Color(0xFF2C2C2E) : const Color(0xFFE5E5EA);
-    final highlightColor = isDark ? const Color(0xFF3A3A3C) : const Color(0xFFF2F2F7);
+    final baseColor =
+        isDark ? const Color(0xFF2C2C2E) : const Color(0xFFE5E5EA);
+    final highlightColor =
+        isDark ? const Color(0xFF3A3A3C) : const Color(0xFFF2F2F7);
 
     return AnimatedBuilder(
       animation: controller,

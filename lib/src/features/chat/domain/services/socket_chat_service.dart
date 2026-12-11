@@ -53,6 +53,28 @@ class SocketChatService {
       StreamController<Map<String, dynamic>>.broadcast();
   final _liveLocationEndedStreamController =
       StreamController<Map<String, dynamic>>.broadcast();
+  final _chatCreatedStreamController =
+      StreamController<Map<String, dynamic>>.broadcast();
+  final _groupCreatedStreamController =
+      StreamController<Map<String, dynamic>>.broadcast();
+  final _groupAddedStreamController =
+      StreamController<Map<String, dynamic>>.broadcast();
+  final _groupUpdatedStreamController =
+      StreamController<Map<String, dynamic>>.broadcast();
+  final _chatUpdatedStreamController =
+      StreamController<Map<String, dynamic>>.broadcast();
+  final _groupMembersUpdatedStreamController =
+      StreamController<Map<String, dynamic>>.broadcast();
+  final _groupRoleUpdatedStreamController =
+      StreamController<Map<String, dynamic>>.broadcast();
+  final _groupJoinRequestStreamController =
+      StreamController<Map<String, dynamic>>.broadcast();
+  final _groupJoinRequestReviewedStreamController =
+      StreamController<Map<String, dynamic>>.broadcast();
+  final _groupRemovedStreamController =
+      StreamController<Map<String, dynamic>>.broadcast();
+  final _subscriptionUpdatedStreamController =
+      StreamController<Map<String, dynamic>>.broadcast();
   final _reconnectedStreamController = StreamController<void>.broadcast();
 
   bool _hasConnectedOnce = false;
@@ -77,6 +99,28 @@ class SocketChatService {
       _liveLocationUpdateStreamController.stream;
   Stream<Map<String, dynamic>> get onLiveLocationEnded =>
       _liveLocationEndedStreamController.stream;
+  Stream<Map<String, dynamic>> get onChatCreated =>
+      _chatCreatedStreamController.stream;
+  Stream<Map<String, dynamic>> get onGroupCreated =>
+      _groupCreatedStreamController.stream;
+  Stream<Map<String, dynamic>> get onGroupAdded =>
+      _groupAddedStreamController.stream;
+  Stream<Map<String, dynamic>> get onGroupUpdated =>
+      _groupUpdatedStreamController.stream;
+  Stream<Map<String, dynamic>> get onChatUpdated =>
+      _chatUpdatedStreamController.stream;
+  Stream<Map<String, dynamic>> get onGroupMembersUpdated =>
+      _groupMembersUpdatedStreamController.stream;
+  Stream<Map<String, dynamic>> get onGroupRoleUpdated =>
+      _groupRoleUpdatedStreamController.stream;
+  Stream<Map<String, dynamic>> get onGroupJoinRequest =>
+      _groupJoinRequestStreamController.stream;
+  Stream<Map<String, dynamic>> get onGroupJoinRequestReviewed =>
+      _groupJoinRequestReviewedStreamController.stream;
+  Stream<Map<String, dynamic>> get onGroupRemoved =>
+      _groupRemovedStreamController.stream;
+  Stream<Map<String, dynamic>> get onSubscriptionUpdated =>
+      _subscriptionUpdatedStreamController.stream;
   Stream<void> get onReconnected => _reconnectedStreamController.stream;
 
   bool get isConnected => _socket?.connected == true;
@@ -318,6 +362,21 @@ class SocketChatService {
     _socket!.on('messages_delivered', handleDelivered);
     _socket!.on('message_delivered', handleDelivered);
     _socket!.on('delivered', handleDelivered);
+
+    // 5c. Subscription / Call Quota Updated
+    _socket!.on('subscription_updated', (data) {
+      debugPrint('[SOCKET] Event subscription_updated: $data');
+      final eventData = data is List && data.isNotEmpty ? data.first : data;
+      if (eventData is Map) {
+        var payload = Map<String, dynamic>.from(eventData);
+        if (payload['data'] is Map &&
+            !payload.containsKey('subscription') &&
+            !payload.containsKey('is_pro')) {
+          payload = Map<String, dynamic>.from(payload['data'] as Map);
+        }
+        _subscriptionUpdatedStreamController.add(payload);
+      }
+    });
     _socket!.on('message:delivered', handleDelivered);
     _socket!.on('messages:delivered', handleDelivered);
     _socket!.on('delivery_status', handleDelivered);
@@ -360,6 +419,66 @@ class SocketChatService {
     _socket!.on('live_location_ended', handleLiveLocationEnded);
     _socket!.on('liveLocationEnded', handleLiveLocationEnded);
 
+    // 9. Group & Chat Lifecycle Events
+    Map<String, dynamic>? unwrapMap(dynamic data) {
+      final eventData = data is List && data.isNotEmpty ? data.first : data;
+      if (eventData is Map) {
+        return Map<String, dynamic>.from(eventData);
+      }
+      return null;
+    }
+
+    _socket!.on('chat_created', (data) {
+      debugPrint('[SOCKET] Event chat_created: $data');
+      final m = unwrapMap(data);
+      if (m != null) _chatCreatedStreamController.add(m);
+    });
+    _socket!.on('group_created', (data) {
+      debugPrint('[SOCKET] Event group_created: $data');
+      final m = unwrapMap(data);
+      if (m != null) _groupCreatedStreamController.add(m);
+    });
+    _socket!.on('group_added', (data) {
+      debugPrint('[SOCKET] Event group_added: $data');
+      final m = unwrapMap(data);
+      if (m != null) _groupAddedStreamController.add(m);
+    });
+    _socket!.on('group_updated', (data) {
+      debugPrint('[SOCKET] Event group_updated: $data');
+      final m = unwrapMap(data);
+      if (m != null) _groupUpdatedStreamController.add(m);
+    });
+    _socket!.on('chat_updated', (data) {
+      debugPrint('[SOCKET] Event chat_updated: $data');
+      final m = unwrapMap(data);
+      if (m != null) _chatUpdatedStreamController.add(m);
+    });
+    _socket!.on('group_members_updated', (data) {
+      debugPrint('[SOCKET] Event group_members_updated: $data');
+      final m = unwrapMap(data);
+      if (m != null) _groupMembersUpdatedStreamController.add(m);
+    });
+    _socket!.on('group_role_updated', (data) {
+      debugPrint('[SOCKET] Event group_role_updated: $data');
+      final m = unwrapMap(data);
+      if (m != null) _groupRoleUpdatedStreamController.add(m);
+    });
+    _socket!.on('group_join_request', (data) {
+      debugPrint('[SOCKET] Event group_join_request: $data');
+      final m = unwrapMap(data);
+      if (m != null) _groupJoinRequestStreamController.add(m);
+    });
+    _socket!.on('group_join_request_reviewed', (data) {
+      debugPrint('[SOCKET] Event group_join_request_reviewed: $data');
+      final m = unwrapMap(data);
+      if (m != null) _groupJoinRequestReviewedStreamController.add(m);
+    });
+    _socket!.on('group_removed', (data) {
+      debugPrint('[SOCKET] Event group_removed: $data');
+      final m = unwrapMap(data);
+      if (m != null) _groupRemovedStreamController.add(m);
+    });
+
     _socket!.connect();
   }
 
@@ -379,7 +498,7 @@ class SocketChatService {
 
   // ─── Client -> Server Events ───────────────────────────────────────────────
 
-  /// send_message: chat_head_id, message, reply_to_id?, client_id, file_path?, file_name?, file_type?
+  /// send_message: chat_head_id, message, reply_to_id?, client_id, file_path?, file_name?, file_type?, links?
   Future<Map<String, dynamic>?> sendMessage({
     required int chatId,
     required String message,
@@ -388,6 +507,7 @@ class SocketChatService {
     String? fileType,
     int? replyToId,
     String? clientId,
+    List<Map<String, String>>? links,
   }) async {
     if (!isConnected) {
       debugPrint('[SOCKET] Not connected. Cannot emit send_message.');
@@ -406,6 +526,7 @@ class SocketChatService {
       if (filePath != null) 'file_path': filePath,
       if (fileName != null) 'file_name': fileName,
       if (fileType != null) 'file_type': fileType,
+      if (links != null && links.isNotEmpty) 'links': links,
     };
     debugPrint('[SOCKET] Emitting send_message: $payload');
     _socket!.emit('send_message', payload);

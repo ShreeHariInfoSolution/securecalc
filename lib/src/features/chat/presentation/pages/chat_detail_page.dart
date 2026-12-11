@@ -14,12 +14,16 @@ import 'package:securecalc/src/core/config/app_preferences.dart';
 import 'package:securecalc/src/core/theme/app_theme.dart';
 import 'package:securecalc/src/core/utils/app_toast.dart';
 import 'package:securecalc/src/core/widgets/shake_panic_wrapper.dart';
+import 'package:securecalc/src/features/subscription/domain/services/ad_manager_service.dart';
+import 'package:securecalc/src/features/subscription/presentation/widgets/call_limit_dialog.dart';
 
 import '../../domain/entities/chat_conversation.dart';
 import '../../domain/entities/chat_message.dart';
 import '../../domain/models/server_models.dart';
 import '../../domain/services/attachment_cache_service.dart';
+import '../../domain/services/delivery_ack_service.dart';
 import '../../domain/services/outgoing_attachment_manager.dart';
+import '../../domain/services/outgoing_message_queue_service.dart';
 import '../../domain/utils/forward_marker.dart';
 import '../../domain/services/call_service.dart';
 import '../../domain/services/chat_audio_playback.dart';
@@ -41,12 +45,20 @@ import '../widgets/forward_chat_selection_dialog.dart';
 import 'message_info_page.dart';
 import '../widgets/chat_wallpaper_widget.dart';
 import 'chat_info_page.dart';
+import 'chat_media_gallery_page.dart';
+import 'chat_wallpaper_page.dart';
 
 class ChatDetailPage extends StatefulWidget {
   final ChatConversation conversation;
   final String? peerIp;
+  final String? initialScrollMessageId;
 
-  const ChatDetailPage({super.key, required this.conversation, this.peerIp});
+  const ChatDetailPage({
+    super.key,
+    required this.conversation,
+    this.peerIp,
+    this.initialScrollMessageId,
+  });
 
   @override
   State<ChatDetailPage> createState() => _ChatDetailPageState();
@@ -86,10 +98,12 @@ class _ChatDetailPageState extends State<ChatDetailPage>
   final Set<String> _decryptingEditedMessageIds = <String>{};
   DateTime? _lastAttachmentTimestamp;
   StreamSubscription<OutgoingEvent>? _outSub;
+  StreamSubscription<OutgoingMessageEvent>? _msgQueueSub;
   final ChatComposerController _composerCtl = ChatComposerController();
-  Future<void> _textQueueTail = Future.value();
   Future<void> _gifQueueTail = Future.value();
   int _textSeq = 0;
+  final Map<String, String> _failedErrorsByLocalId = <String, String>{};
+  DateTime? _lastQueueErrorToastAt;
   bool _showJumpToLatest = false;
   int _newMessagesWhileAway = 0;
   final ValueNotifier<bool> _isPeerTyping = ValueNotifier(false);
@@ -103,6 +117,13 @@ class _ChatDetailPageState extends State<ChatDetailPage>
   StreamSubscription<Map<String, dynamic>>? _editedSubscription;
   StreamSubscription<Map<String, dynamic>>? _deletedSubscription;
   StreamSubscription<Map<String, dynamic>>? _reactionSubscription;
+  StreamSubscription<String>? _chatStorageUpdatedSub;
+  StreamSubscription<void>? _socketReconnectedSub;
+  StreamSubscription<Map<String, dynamic>>? _groupRemovedSub;
+  StreamSubscription<Map<String, dynamic>>? _groupUpdatedSub;
+  StreamSubscription<Map<String, dynamic>>? _groupMembersUpdatedSub;
+  bool _hasActiveViewedSession = false;
+  bool _didInitialJumpToMessage = false;
 
   String? _hiddenMsgId;
   late int _disappearType;
@@ -185,6 +206,15 @@ class _ChatDetailPageState extends State<ChatDetailPage>
     unawaited(_resolvePeerProfileIfNeeded());
     _loadInitialMessages();
     _outSub = OutgoingAttachmentManager.instance.events.listen(_onOutgoing);
+    _msgQueueSub =
+        OutgoingMessageQueueService.instance.events.listen(_onMessageQueueEvent);
+    for (final q in OutgoingMessageQueueService.instance.itemsForChat(
+      widget.conversation.id,
+    )) {
+      if (q.errorMessage != null && q.errorMessage!.isNotEmpty) {
+        _failedErrorsByLocalId[q.localId] = q.errorMessage!;
+      }
+    }
     _messageSubscription = SocketChatService.instance.onNewMessage.listen(
       _handleIncomingMessage,
     );
@@ -209,6 +239,91 @@ class _ChatDetailPageState extends State<ChatDetailPage>
     _reactionSubscription = SocketChatService.instance.onMessageReaction.listen(
       _handleReactionMessage,
     );
+    _chatStorageUpdatedSub = LocalChatStorage.instance.onChatUpdated.listen((
+      updatedChatId,
+    ) {
+      if (updatedChatId == widget.conversation.id) {
+        unawaited(_syncStatusUpdatesFromStorage());
+      }
+    });
+    _socketReconnectedSub = SocketChatService.instance.onReconnected.listen((_) {
+      if (mounted) {
+        OutgoingMessageQueueService.instance.onConnectivityChanged(
+          isLikelyOnline: true,
+        );
+        unawaited(_reloadMessages(silent: true));
+        if (widget.conversation.isGroup) {
+          unawaited(_syncChatDetails());
+          unawaited(_loadGroupMemberNames());
+        }
+      }
+    });
+    _groupRemovedSub =
+        ServerChatManager.instance.onGroupRemoved.listen((event) {
+      final eventChatId =
+          (event['chat_head_id'] ??
+                  event['chatHeadId'] ??
+                  event['chat_id'] ??
+                  event['id'])
+              ?.toString();
+      if (!mounted || eventChatId != widget.conversation.id) return;
+      AppToast.show('You are no longer a member of this group');
+      Navigator.of(context).popUntil((route) => route.isFirst);
+    });
+    _groupUpdatedSub =
+        ServerChatManager.instance.onGroupUpdated.listen((event) {
+      final eventChatId =
+          (event['chat_head_id'] ??
+                  event['chatHeadId'] ??
+                  event['chat_id'] ??
+                  event['id'])
+              ?.toString();
+      if (!mounted || eventChatId != widget.conversation.id) return;
+      final newName = (event['group_name'] ?? event['groupName'])?.toString();
+      final hasAvatar = event.containsKey('group_avatar') ||
+          event.containsKey('groupAvatar') ||
+          event.containsKey('group_image') ||
+          event.containsKey('groupImage') ||
+          event['remove_avatar'] == true ||
+          event['removeAvatar'] == true;
+      final rawAvatar =
+          (event['remove_avatar'] == true || event['removeAvatar'] == true)
+          ? null
+          : (event['group_avatar'] ??
+                event['groupAvatar'] ??
+                event['group_image'] ??
+                event['groupImage']);
+      final newAvatar = () {
+        if (rawAvatar == null) return '';
+        final s = rawAvatar.toString().trim();
+        if (s.isEmpty) return '';
+        final lower = s.toLowerCase();
+        if (lower == 'null' || lower == 'undefined') return '';
+        return s;
+      }();
+      if ((newName != null && newName.isNotEmpty) || hasAvatar) {
+        setState(() {
+          if (newName != null && newName.isNotEmpty) _chatName = newName;
+          if (hasAvatar) _chatAvatar = newAvatar;
+        });
+      }
+      unawaited(_syncChatDetails());
+    });
+    _groupMembersUpdatedSub =
+        ServerChatManager.instance.onGroupMembersUpdated.listen((event) {
+      final eventChatId =
+          (event['chat_head_id'] ??
+                  event['chatHeadId'] ??
+                  event['chat_id'] ??
+                  event['id'])
+              ?.toString();
+      if (!mounted || eventChatId != widget.conversation.id) return;
+      unawaited(_loadGroupMemberNames());
+      unawaited(_syncChatDetails());
+    });
+    CallService.instance.isCalculatorVisibleNotifier.addListener(
+      _onCalculatorVisibilityChanged,
+    );
 
     final savedDraft = LocalChatStorage.instance.getDraft(widget.conversation.id);
     if (savedDraft != null && savedDraft.isNotEmpty) {
@@ -221,6 +336,77 @@ class _ChatDetailPageState extends State<ChatDetailPage>
         _markChatRead();
       }
     });
+  }
+
+  void _onCalculatorVisibilityChanged() {
+    if (!mounted) return;
+    if (!CallService.instance.isCalculatorVisibleNotifier.value) {
+      _didPurgeSeenMessagesOnExit = false;
+      unawaited(_reloadMessages(silent: true));
+      unawaited(_markChatRead());
+    }
+  }
+
+  Future<void> _syncStatusUpdatesFromStorage() async {
+    if (!mounted) return;
+    try {
+      final stored = await LocalChatStorage.instance.loadMessages(
+        widget.conversation.id,
+        chatDisappearType: _disappearType,
+        keepReadSessionMessages: true,
+      );
+      if (!mounted || stored.isEmpty) return;
+
+      final byId = <String, ChatMessage>{};
+      final byClientId = <String, ChatMessage>{};
+      for (final m in stored) {
+        byId[m.id] = m;
+        if (m.clientId != null && m.clientId!.isNotEmpty) {
+          byClientId[m.clientId!] = m;
+        }
+      }
+
+      var changed = false;
+      final seenIds = <String>{};
+      final next = <ChatMessage>[];
+      for (final m in _messages) {
+        final realId = _pendingLocalToRealIdMap[m.id] ?? m.id;
+        final storedMatch = byId[realId] ??
+            byId[m.id] ??
+            (m.clientId != null ? byClientId[m.clientId!] : null) ??
+            byClientId[m.id];
+        if (storedMatch == null) {
+          if (seenIds.add(m.id)) next.add(m);
+          continue;
+        }
+        final merged = m.mergeOneWay(storedMatch);
+        if (merged.id != m.id) {
+          _pendingLocalToRealIdMap[m.id] = merged.id;
+          _matchedLocalIds.add(m.id);
+          _failedErrorsByLocalId.remove(m.id);
+        }
+        if (merged.id != m.id ||
+            merged.timestamp != m.timestamp ||
+            merged.isDelivered != m.isDelivered ||
+            merged.isRead != m.isRead ||
+            merged.status != m.status ||
+            merged.allDelivered != m.allDelivered ||
+            merged.deliveredAt != m.deliveredAt ||
+            merged.readAt != m.readAt) {
+          changed = true;
+        }
+        if (seenIds.add(merged.id)) {
+          next.add(merged);
+        } else {
+          changed = true;
+        }
+      }
+
+      if (changed && mounted) {
+        next.sort(_compareChatMessages);
+        setState(() => _messages = next);
+      }
+    } catch (_) {}
   }
 
   void _onInputTextChanged() {
@@ -288,7 +474,7 @@ class _ChatDetailPageState extends State<ChatDetailPage>
     final chatId = int.tryParse(widget.conversation.id);
     if (chatId == null) return;
 
-    final peerId = widget.conversation.peerUserId;
+    final peerId = widget.conversation.isGroup ? null : widget.conversation.peerUserId;
 
     if (peerId != null && peerId > 0) {
       try {
@@ -325,6 +511,26 @@ class _ChatDetailPageState extends State<ChatDetailPage>
     try {
       final details = await ServerApiService.instance.getChatDetails(chatId);
       if (details != null && mounted) {
+        if (details.isGroup) {
+          final groupName = (details.groupName?.trim().isNotEmpty == true)
+              ? details.groupName!.trim()
+              : _chatName;
+          final groupAvatar = details.groupAvatar?.trim() ?? '';
+          setState(() {
+            _chatName = groupName;
+            _chatAvatar = groupAvatar;
+          });
+          await LocalChatStorage.instance.updateConversation(
+            widget.conversation.id,
+            (cur) => cur.copyWith(
+              name: groupName,
+              avatarUrl: groupAvatar,
+              isGroup: true,
+            ),
+          );
+          return;
+        }
+
         final currentUserId = ServerApiService.instance.currentUserId;
         final otherMembers = details.members
             .where((m) => m.id != currentUserId)
@@ -362,15 +568,12 @@ class _ChatDetailPageState extends State<ChatDetailPage>
           );
         }
 
-        final resolvedName = details.isGroup
-            ? (details.groupName ?? 'Group chat')
-            : (peer?.name.isNotEmpty == true && !peer!.name.startsWith('User #')
+        final resolvedName =
+            (peer?.name.isNotEmpty == true && !peer!.name.startsWith('User #')
             ? peer.name
             : (peer?.phone ?? peer?.email ?? _chatName));
 
-        final resolvedAvatar = details.isGroup
-            ? (details.groupAvatar ?? '')
-            : (peer?.avatar ?? details.groupAvatar ?? '');
+        final resolvedAvatar = peer?.avatar ?? details.groupAvatar ?? '';
 
         final finalName =
         (resolvedName.isNotEmpty && !resolvedName.startsWith('User #'))
@@ -480,6 +683,66 @@ class _ChatDetailPageState extends State<ChatDetailPage>
     }
   }
 
+  void _onMessageQueueEvent(OutgoingMessageEvent e) {
+    if (!mounted || e.chatId != widget.conversation.id) return;
+    switch (e.type) {
+      case OutgoingMessageEventType.queued:
+        final msg = e.message;
+        if (msg == null) return;
+        if (_messages.any((m) => m.id == msg.id)) return;
+        setState(() {
+          _messages = [..._messages, msg]..sort(_compareChatMessages);
+        });
+        _scrollToBottom();
+        break;
+      case OutgoingMessageEventType.retrying:
+        _failedErrorsByLocalId.remove(e.localId);
+        _setMessageStatus(e.localId, 'sending');
+        break;
+      case OutgoingMessageEventType.sent:
+        final real = e.message;
+        if (real == null) return;
+        _failedErrorsByLocalId.remove(e.localId);
+        setState(() {
+          _pendingLocalToRealIdMap[e.localId] = real.id;
+          _matchedLocalIds.add(e.localId);
+          _messages.removeWhere(
+            (m) =>
+                m.id == e.localId ||
+                m.id == real.id ||
+                _pendingLocalToRealIdMap[m.id] == real.id ||
+                (m.clientId != null && m.clientId == e.localId),
+          );
+          _messages.add(real);
+          _adjustRemainingLocalMessageTimestamps(real.timestamp);
+          _messages.sort(_compareChatMessages);
+        });
+        break;
+      case OutgoingMessageEventType.failed:
+        if (e.errorMessage != null && e.errorMessage!.isNotEmpty) {
+          _failedErrorsByLocalId[e.localId] = e.errorMessage!;
+        }
+        _setMessageStatus(e.localId, 'failed');
+        final now = DateTime.now();
+        if (_lastQueueErrorToastAt == null ||
+            now.difference(_lastQueueErrorToastAt!).inSeconds >= 3) {
+          _lastQueueErrorToastAt = now;
+          final err = e.errorMessage ?? 'Message not sent.';
+          AppToast.show(
+            e.isNetworkError
+                ? '$err. Queued to send when online.'
+                : err,
+            isError: true,
+          );
+        }
+        break;
+      case OutgoingMessageEventType.discarded:
+        _failedErrorsByLocalId.remove(e.localId);
+        setState(() => _messages.removeWhere((m) => m.id == e.localId));
+        break;
+    }
+  }
+
   void _handleIncomingMessage(ServerMessageModel serverMessage) {
     if (!mounted ||
         serverMessage.chatHeadId.toString() != widget.conversation.id) {
@@ -488,20 +751,68 @@ class _ChatDetailPageState extends State<ChatDetailPage>
     final wasNearLatest =
         !_scrollController.hasClients ||
             _scrollController.position.pixels < 180;
-    final currentUserId = ServerApiService.instance.currentUserId;
 
-    if (serverMessage.senderId != currentUserId && serverMessage.chatHeadId > 0) {
-      unawaited(ServerApiService.instance.markDeliveredREST(chatId: serverMessage.chatHeadId));
-    }
-    final plaintext = serverMessage.decryptedContent(
-      'chat_key_${serverMessage.chatHeadId}',
-    );
     DateTime timestamp;
     try {
       timestamp = DateTime.parse(serverMessage.createdAt).toLocal();
     } catch (_) {
       timestamp = DateTime.now();
     }
+
+    if (serverMessage.msgType == 'system') {
+      final sysText = cleanMessageContentString(
+        serverMessage.message?.isNotEmpty == true
+            ? serverMessage.message
+            : serverMessage.ciphertext,
+      );
+      if (sysText.trim().isEmpty) return;
+      final incomingSys = ChatMessage(
+        id: serverMessage.id.toString(),
+        senderId: 'system',
+        content: sysText,
+        timestamp: timestamp,
+        type: 'system',
+        mediaUrl: null,
+        fileName: null,
+        isRead: true,
+        isDelivered: true,
+        status: 'sent',
+        clientId: serverMessage.clientId,
+        allDelivered: true,
+        isEdited: false,
+        isDeleted: serverMessage.isDeleted,
+        isSaved: false,
+        disappearType: serverMessage.disappearType,
+        expiresAt: DateTime.tryParse(serverMessage.expiresAt ?? ''),
+        updatedAt: DateTime.tryParse(serverMessage.updatedAt ?? ''),
+        msgType: 'system',
+      );
+      if (_isLoadingMessages) {
+        _messagesReceivedWhileLoading[incomingSys.id] = incomingSys;
+      }
+      if (!_messages.any((m) => m.id == incomingSys.id)) {
+        setState(() {
+          _messages.add(incomingSys);
+          _messages.sort(_compareChatMessages);
+        });
+        if (wasNearLatest) _scrollToBottom();
+      }
+      return;
+    }
+
+    final currentUserId = ServerApiService.instance.currentUserId;
+
+    if (serverMessage.senderId != currentUserId && serverMessage.chatHeadId > 0) {
+      unawaited(
+        DeliveryAckService.instance.ackDelivered(
+          chatId: serverMessage.chatHeadId,
+          messageId: serverMessage.id,
+        ),
+      );
+    }
+    final plaintext = serverMessage.decryptedContent(
+      'chat_key_${serverMessage.chatHeadId}',
+    );
     final isSmCall = serverMessage.msgType == 'call' ||
         serverMessage.callStatus != null ||
         serverMessage.callId != null;
@@ -557,6 +868,19 @@ class _ChatDetailPageState extends State<ChatDetailPage>
     final myUserIdStr = currentUserId?.toString() ?? '';
     final isMine = (serverMessage.senderId.toString() == myUserIdStr) ||
         (serverMessage.senderId.toString() == 'user');
+    final smAllDelivered = widget.conversation.isGroup
+        ? (serverMessage.allDelivered ??
+            (serverMessage.isRead || serverMessage.isDelivered))
+        : (serverMessage.allDelivered ?? true);
+    final smEffectiveDelivered = isMine
+        ? (serverMessage.isRead ||
+            (serverMessage.isDelivered && smAllDelivered))
+        : true;
+    final smEffectiveStatus = isMine
+        ? (serverMessage.isRead
+            ? 'read'
+            : (smEffectiveDelivered ? 'delivered' : 'sent'))
+        : 'read';
 
     final incoming = ChatMessage(
       id: serverMessage.id.toString(),
@@ -572,8 +896,12 @@ class _ChatDetailPageState extends State<ChatDetailPage>
           ? serverMessage.fileName
           : null),
       isRead: isMine ? serverMessage.isRead : true,
-      isDelivered: isMine ? (serverMessage.isDelivered || serverMessage.isRead) : true,
-      status: isMine ? serverMessage.status : 'read',
+      isDelivered: smEffectiveDelivered,
+      status: smEffectiveStatus,
+      deliveredAt: DateTime.tryParse(serverMessage.deliveredAt ?? '')?.toLocal(),
+      readAt: DateTime.tryParse(serverMessage.readAt ?? '')?.toLocal(),
+      clientId: serverMessage.clientId,
+      allDelivered: smAllDelivered,
       isEdited: serverMessage.isEdited,
       isDeleted: serverMessage.isDeleted,
       reaction: serverMessage.chatReact,
@@ -690,9 +1018,7 @@ class _ChatDetailPageState extends State<ChatDetailPage>
       }
     });
     if (incoming.senderId != 'user') {
-      unawaited(
-        ServerChatManager.instance.markChatRead(widget.conversation.id),
-      );
+      unawaited(_markChatRead());
     }
     if (wasNearLatest || incoming.senderId == 'user') _scrollToBottom();
   }
@@ -836,9 +1162,11 @@ class _ChatDetailPageState extends State<ChatDetailPage>
 
     final readerId = int.tryParse(rawReader?.toString() ?? '');
     final currentUserId = ServerApiService.instance.currentUserId ?? LocalChatStorage.instance.accountId;
-    final peerUserId = widget.conversation.peerUserId ??
-        PresenceStore.instance.getUserIdForChat(widget.conversation.id) ??
-        (widget.conversation.isGroup ? null : int.tryParse(widget.conversation.id));
+    final peerUserId = widget.conversation.isGroup
+        ? null
+        : (widget.conversation.peerUserId ??
+            PresenceStore.instance.getUserIdForChat(widget.conversation.id) ??
+            int.tryParse(widget.conversation.id));
 
     if (eventChatId != widget.conversation.id) return;
 
@@ -848,9 +1176,15 @@ class _ChatDetailPageState extends State<ChatDetailPage>
       return;
     }
 
-    // Must be triggered by the peer
+    // Must be triggered by the peer in 1-to-1 chats
     if (peerUserId != null && readerId != null && readerId != peerUserId) {
       debugPrint('[CHAT DETAIL] Ignoring read event not from peer (readerId=$readerId, peerUserId=$peerUserId)');
+      return;
+    }
+
+    // In group chats, wait until all recipients have read when backend provides `all_read`
+    final rawAllRead = data['all_read'] ?? data['allRead'];
+    if (widget.conversation.isGroup && rawAllRead == false) {
       return;
     }
 
@@ -863,8 +1197,19 @@ class _ChatDetailPageState extends State<ChatDetailPage>
         data['updated_at'] ??
         data['updatedAt'];
 
+    final readIds = <String>{};
     final targetMsgId =
-    (data['message_id'] ?? data['messageId'] ?? data['id'])?.toString();
+        (data['message_id'] ?? data['messageId'] ?? data['id'])?.toString();
+    if (targetMsgId != null && targetMsgId.isNotEmpty) {
+      readIds.add(targetMsgId);
+    }
+    final rawList = data['message_ids'] ?? data['messageIds'];
+    if (rawList is List) {
+      for (final item in rawList) {
+        final s = item?.toString().trim();
+        if (s != null && s.isNotEmpty) readIds.add(s);
+      }
+    }
 
     DateTime? cutoff;
     if (rawReadAt != null) {
@@ -873,19 +1218,38 @@ class _ChatDetailPageState extends State<ChatDetailPage>
         cutoff = parsed.toLocal();
       }
     }
-    cutoff ??= DateTime.now();
+    if (cutoff == null && readIds.isEmpty) {
+      for (final m in _messages) {
+        final isLocalOnly = m.id.startsWith('local_') || m.id.startsWith('temp_');
+        if (m.senderId == 'user' && !isLocalOnly) {
+          if (cutoff == null || m.timestamp.isAfter(cutoff)) {
+            cutoff = m.timestamp;
+          }
+        }
+      }
+      if (cutoff == null) return;
+    }
 
     var changed = false;
     final updatedMessages = _messages.map((message) {
       if (message.senderId == 'user') {
-        final matchesSpecificId = targetMsgId != null &&
-            targetMsgId.isNotEmpty &&
-            (message.id == targetMsgId ||
-                _pendingLocalToRealIdMap[message.id] == targetMsgId);
-        final isBeforeCutoff = !message.timestamp.isAfter(cutoff!);
+        final lowerStatus = message.status.toLowerCase().trim();
+        if (lowerStatus == 'sending' ||
+            lowerStatus == 'failed' ||
+            message.id.startsWith('local_') ||
+            message.id.startsWith('temp_')) {
+          return message;
+        }
+        final realId = _pendingLocalToRealIdMap[message.id] ?? message.id;
+        final matchesSpecificId = readIds.isNotEmpty &&
+            (readIds.contains(message.id) ||
+                readIds.contains(realId) ||
+                (message.clientId != null && readIds.contains(message.clientId)));
+        final isBeforeCutoff =
+            cutoff != null && !message.timestamp.isAfter(cutoff);
 
         final shouldMarkRead = matchesSpecificId ||
-            (targetMsgId == null && isBeforeCutoff);
+            (readIds.isEmpty && isBeforeCutoff);
 
         if (shouldMarkRead &&
             (!message.isRead ||
@@ -895,7 +1259,10 @@ class _ChatDetailPageState extends State<ChatDetailPage>
           return message.copyWith(
             isRead: true,
             isDelivered: true,
+            allDelivered: true,
             status: 'read',
+            deliveredAt: message.deliveredAt ?? cutoff,
+            readAt: cutoff ?? message.readAt,
           );
         }
       }
@@ -942,6 +1309,12 @@ class _ChatDetailPageState extends State<ChatDetailPage>
       return;
     }
 
+    // In group chats, ignore partial delivery until all recipients have received it
+    final rawAllDelivered = data['all_delivered'] ?? data['allDelivered'];
+    if (widget.conversation.isGroup && rawAllDelivered == false) {
+      return;
+    }
+
     final deliveredIds = <String>{};
     final singleId = (data['message_id'] ?? data['messageId'] ?? data['id'])?.toString();
     if (singleId != null && singleId.isNotEmpty) {
@@ -959,18 +1332,11 @@ class _ChatDetailPageState extends State<ChatDetailPage>
         data['deliveredAt'] ??
         data['updated_at'] ??
         data['updatedAt'];
-    DateTime? cutoff = DateTime.tryParse(rawDeliveredAt?.toString() ?? '')?.toLocal();
-    if (cutoff == null && deliveredIds.isNotEmpty) {
-      for (final m in _messages) {
-        final realId = _pendingLocalToRealIdMap[m.id] ?? m.id;
-        if (deliveredIds.contains(m.id) || deliveredIds.contains(realId)) {
-          if (cutoff == null || m.timestamp.isAfter(cutoff)) {
-            cutoff = m.timestamp;
-          }
-        }
-      }
+    final cutoff = DateTime.tryParse(rawDeliveredAt?.toString() ?? '')?.toLocal();
+
+    if (deliveredIds.isEmpty && cutoff == null) {
+      return;
     }
-    cutoff ??= DateTime.now();
 
     var changed = false;
     final updatedMessages = _messages.map((message) {
@@ -978,16 +1344,28 @@ class _ChatDetailPageState extends State<ChatDetailPage>
         final lowerStatus = message.status.toLowerCase().trim();
         if (lowerStatus == 'sending' ||
             lowerStatus == 'failed' ||
-            message.id.startsWith('local_')) {
+            message.id.startsWith('local_') ||
+            message.id.startsWith('temp_')) {
           return message;
         }
         final realId = _pendingLocalToRealIdMap[message.id] ?? message.id;
         final matchesId = deliveredIds.isNotEmpty &&
-            (deliveredIds.contains(message.id) || deliveredIds.contains(realId));
-        final isBeforeCutoff = !message.timestamp.isAfter(cutoff!);
+            (deliveredIds.contains(message.id) ||
+                deliveredIds.contains(realId) ||
+                (message.clientId != null &&
+                    deliveredIds.contains(message.clientId)));
+        final isBeforeCutoff =
+            deliveredIds.isEmpty &&
+            cutoff != null &&
+            !message.timestamp.isAfter(cutoff);
         if (matchesId || isBeforeCutoff) {
           changed = true;
-          return message.copyWith(isDelivered: true, status: 'delivered');
+          return message.copyWith(
+            isDelivered: true,
+            allDelivered: true,
+            status: 'delivered',
+            deliveredAt: cutoff ?? message.deliveredAt,
+          );
         }
       }
       return message;
@@ -1017,6 +1395,22 @@ class _ChatDetailPageState extends State<ChatDetailPage>
   }
 
   Future<void> _markChatRead() async {
+    if (!mounted) return;
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    if (lifecycle != null && lifecycle != AppLifecycleState.resumed) {
+      return;
+    }
+    final route = ModalRoute.of(context);
+    if (route != null && !route.isCurrent) {
+      return;
+    }
+    if (CallService.instance.isCalculatorVisibleNotifier.value) {
+      return;
+    }
+
+    _hasActiveViewedSession = true;
+    _didPurgeSeenMessagesOnExit = false;
+
     await ServerChatManager.instance.markChatRead(widget.conversation.id);
 
     // Mark unread messages as read in memory without purging immediately during active viewing session
@@ -1039,9 +1433,9 @@ class _ChatDetailPageState extends State<ChatDetailPage>
     }
   }
 
-  Future<void> _reloadMessages() async {
+  Future<void> _reloadMessages({bool silent = false}) async {
     final generation = ++_historyLoadGeneration;
-    if (mounted) {
+    if (mounted && !silent) {
       setState(() {
         _isLoadingMessages = true;
         _historyError = null;
@@ -1070,9 +1464,12 @@ class _ChatDetailPageState extends State<ChatDetailPage>
           .toList();
 
       final confirmedServerIds = filtered.map((m) => m.id).toSet();
+      final confirmedClientIds =
+          filtered.map((m) => m.clientId).whereType<String>().toSet();
       final filteredLocalMessages = _messages.where((m) {
         if (!m.id.startsWith('local_') && !m.id.startsWith('temp_')) return false;
         if (_matchedLocalIds.contains(m.id)) return false;
+        if (confirmedClientIds.contains(m.id)) return false;
         if (_pendingLocalToRealIdMap.containsKey(m.id)) {
           final realId = _pendingLocalToRealIdMap[m.id];
           if (confirmedServerIds.contains(realId)) return false;
@@ -1082,13 +1479,20 @@ class _ChatDetailPageState extends State<ChatDetailPage>
       }).toList();
 
       final mergedById = <String, ChatMessage>{
+        for (final m in _messages)
+          if (confirmedServerIds.contains(m.id)) m.id: m,
         for (final m in filteredLocalMessages) m.id: m,
       };
       for (final message in filtered) {
         final prev = mergedById[message.id];
-        mergedById[message.id] = (prev?.isForwarded == true)
-            ? message.copyWith(isForwarded: true)
-            : message;
+        if (prev != null) {
+          final oneWay = prev.mergeOneWay(message);
+          mergedById[message.id] = (prev.isForwarded)
+              ? oneWay.copyWith(isForwarded: true)
+              : oneWay;
+        } else {
+          mergedById[message.id] = message;
+        }
       }
       mergedById.addAll(_messagesReceivedWhileLoading);
       final merged =
@@ -1113,14 +1517,18 @@ class _ChatDetailPageState extends State<ChatDetailPage>
       });
       _recoverOrphanedUploads();
       _messagesReceivedWhileLoading.clear();
-      _scrollToBottom();
+      if (!silent) {
+        _scrollToBottom();
+      }
       unawaited(_markChatRead());
     } catch (error) {
       debugPrint('[CHAT] Failed to load server history: $error');
       final cached = await _loadPlainCachedMessages();
       if (mounted && generation == _historyLoadGeneration) {
         setState(() {
-          _messages = cached;
+          if (!silent || _messages.isEmpty) {
+            _messages = cached;
+          }
           _isLoadingMessages = false;
         });
       }
@@ -1209,6 +1617,13 @@ class _ChatDetailPageState extends State<ChatDetailPage>
 
     // Always call server API to fetch latest updated message list when entering chat screen
     await _reloadMessages();
+    if (!_didInitialJumpToMessage &&
+        widget.initialScrollMessageId != null &&
+        widget.initialScrollMessageId!.isNotEmpty &&
+        mounted) {
+      _didInitialJumpToMessage = true;
+      unawaited(_scrollToMessageId(widget.initialScrollMessageId!));
+    }
     unawaited(_syncChatDetails());
   }
 
@@ -1216,7 +1631,7 @@ class _ChatDetailPageState extends State<ChatDetailPage>
     if (_initialUnreadCount <= 0) return -1;
     var peerCount = 0;
     for (int i = _messages.length - 1; i >= 0; i--) {
-      if (_messages[i].senderId != 'user') {
+      if (_messages[i].senderId != 'user' && !_messages[i].isSystemMessage) {
         peerCount++;
         if (peerCount == _initialUnreadCount) {
           return i;
@@ -1224,7 +1639,9 @@ class _ChatDetailPageState extends State<ChatDetailPage>
       }
     }
     for (int i = 0; i < _messages.length; i++) {
-      if (_messages[i].senderId != 'user') return i;
+      if (_messages[i].senderId != 'user' && !_messages[i].isSystemMessage) {
+        return i;
+      }
     }
     return -1;
   }
@@ -1255,10 +1672,39 @@ class _ChatDetailPageState extends State<ChatDetailPage>
     try {
       final details = await ServerApiService.instance.getChatDetails(chatId);
       if (details != null && mounted) {
-        if (details.disappearType != _disappearType) {
-          setState(() {
-            _disappearType = details.disappearType;
-          });
+        setState(() {
+          _disappearType = details.disappearType;
+          if (details.isGroup) {
+            if (details.groupName != null && details.groupName!.isNotEmpty) {
+              _chatName = details.groupName!;
+            }
+            _chatAvatar = details.groupAvatar ?? '';
+            for (final m in details.members) {
+              _groupMemberNames[m.id] = m.name;
+            }
+          }
+        });
+        if (details.isGroup) {
+          unawaited(
+            LocalChatStorage.instance.updateConversation(
+              widget.conversation.id,
+              (cur) => cur.copyWith(
+                name: (details.groupName?.isNotEmpty == true)
+                    ? details.groupName!
+                    : cur.name,
+                avatarUrl: details.groupAvatar ?? '',
+                description: details.description,
+                joinMode: details.joinMode,
+                myRole: details.myRole,
+                isCreator: details.isCreator,
+                pendingRequestsCount: details.pendingRequestsCount,
+                disappearType: details.disappearType,
+                memberNames: details.members.isNotEmpty
+                    ? {for (final m in details.members) m.id: m.name}
+                    : cur.memberNames,
+              ),
+            ),
+          );
         }
       }
     } catch (_) {}
@@ -1673,7 +2119,8 @@ class _ChatDetailPageState extends State<ChatDetailPage>
   Widget _buildSelectionHeader(bool isDark) {
     final topPadding = MediaQuery.paddingOf(context).top;
     final count = _selectedMessageIds.length;
-    final allSelected = count > 0 && count == _messages.length;
+    final selectableCount = _messages.where((m) => !m.isSystemMessage).length;
+    final allSelected = count > 0 && count == selectableCount;
 
     return Container(
       padding: EdgeInsets.fromLTRB(16, topPadding + 10, 16, 12),
@@ -1720,7 +2167,11 @@ class _ChatDetailPageState extends State<ChatDetailPage>
                 if (allSelected) {
                   _selectedMessageIds.clear();
                 } else {
-                  _selectedMessageIds.addAll(_messages.map((m) => m.id));
+                  _selectedMessageIds.addAll(
+                    _messages
+                        .where((m) => !m.isSystemMessage)
+                        .map((m) => m.id),
+                  );
                 }
               });
             },
@@ -2859,8 +3310,9 @@ class _ChatDetailPageState extends State<ChatDetailPage>
       content: text,
       timestamp: ts,
       type: 'text',
-      status: 'sending', // bubble shows the clock icon, like WhatsApp
+      status: 'sending', // bubble shows the clock icon until REST confirms
       isRead: false,
+      clientId: localId,
       replyToId: replyToId,
     );
 
@@ -2877,73 +3329,51 @@ class _ChatDetailPageState extends State<ChatDetailPage>
       SocketChatService.instance.sendTyping(chatHeadId: numericId, isTyping: false);
     }
 
-    // Strictly one-by-one, in the order the user pressed send.
-    _textQueueTail = _textQueueTail
-        .then((_) => _deliverText(localId: localId, text: text, replyToId: replyToId))
-        .catchError((e) => debugPrint('[TEXT QUEUE] $e'));
-  }
-
-  Future<void> _deliverText({
-    required String localId,
-    required String text,
-    int? replyToId,
-  }) async {
-    ChatMessage? sent;
-    for (var attempt = 0; attempt < 3 && sent == null; attempt++) {
-      if (attempt > 0) await Future.delayed(Duration(milliseconds: 1500 * attempt));
-      sent = await ServerChatManager.instance.sendMessage(
+    unawaited(
+      OutgoingMessageQueueService.instance.enqueueAndSend(
         chatId: widget.conversation.id,
         peerName: _chatName,
-        text: text,
         peerUserId: widget.conversation.peerUserId,
+        text: text,
+        fileType: 'text',
         replyToId: replyToId,
-      );
-    }
+        localTimestamp: ts,
+        localId: localId,
+      ),
+    );
+  }
 
-    if (!mounted) return;
+  bool _isAttachmentJobMessage(ChatMessage m) =>
+      m.id.startsWith('local_upload_') ||
+      (m.hasMedia && m.type != 'sticker' && m.type != 'image/gif');
 
-    if (sent == null) {
-      _setMessageStatus(localId, 'failed');
-      AppToast.show('Message not sent. Check your connection.', isError: true);
-      return;
-    }
-
-    final real = sent;
-    setState(() {
-      _pendingLocalToRealIdMap[localId] = real.id;
-      _matchedLocalIds.add(localId);
-      // Only remove THIS message's local row (never other pending ones with
-      // the same text, or "hi", "hi" would eat each other).
-      _messages.removeWhere((m) =>
-          m.id == localId ||
-          m.id == real.id ||
-          _pendingLocalToRealIdMap[m.id] == real.id);
-      _messages.add(real);
-      _adjustRemainingLocalMessageTimestamps(real.timestamp);
-      _messages.sort(_compareChatMessages);
-    });
+  String? _failedErrorForMessage(ChatMessage m) {
+    if (m.status.toLowerCase().trim() != 'failed') return null;
+    return _failedErrorsByLocalId[m.id] ??
+        OutgoingMessageQueueService.instance.errorForMessage(m.id);
   }
 
   void _showFailedActions(ChatMessage m) {
-    if (m.mediaUrl != null && m.mediaUrl!.isNotEmpty) return;
+    if (_isAttachmentJobMessage(m)) return;
     HapticFeedback.selectionClick();
+    final err = _failedErrorForMessage(m);
     showCupertinoModalPopup<void>(
       context: context,
       builder: (ctx) => CupertinoActionSheet(
-        title: const Text('Message not sent'),
+        title: Text(err != null && err.isNotEmpty ? err : 'Message not sent'),
         actions: [
           CupertinoActionSheetAction(
             onPressed: () {
               Navigator.pop(ctx);
-              _retryText(m.id);
+              _retryFailedMessage(m);
             },
-            child: const Text('Retry'),
+            child: const Text('Resend'),
           ),
           CupertinoActionSheetAction(
             isDestructiveAction: true,
             onPressed: () {
               Navigator.pop(ctx);
-              _discardFailedText(m.id);
+              _discardFailedMessage(m);
             },
             child: const Text('Delete'),
           ),
@@ -2956,22 +3386,32 @@ class _ChatDetailPageState extends State<ChatDetailPage>
     );
   }
 
-  void _retryText(String id) {
-    final i = _messages.indexWhere((m) => m.id == id);
-    if (i < 0 || _messages[i].status.toLowerCase() != 'failed') return;
-    final m = _messages[i];
-    _setMessageStatus(id, 'sending'); // clock icon again
-    _textQueueTail = _textQueueTail
-        .then((_) => _deliverText(
-              localId: id,
-              text: m.content,
-              replyToId: m.replyToId,
-            ))
-        .catchError((e) => debugPrint('[TEXT QUEUE] $e'));
+  void _retryFailedMessage(ChatMessage m) {
+    if (_isAttachmentJobMessage(m)) {
+      OutgoingAttachmentManager.instance.retry(m.id);
+      return;
+    }
+    if (m.status.toLowerCase().trim() != 'failed') return;
+    _failedErrorsByLocalId.remove(m.id);
+    _setMessageStatus(m.id, 'sending');
+    unawaited(
+      OutgoingMessageQueueService.instance.retryFromMessage(
+        chatId: widget.conversation.id,
+        peerName: _chatName,
+        peerUserId: widget.conversation.peerUserId,
+        message: m,
+      ),
+    );
   }
 
-  void _discardFailedText(String id) {
-    setState(() => _messages.removeWhere((m) => m.id == id));
+  void _discardFailedMessage(ChatMessage m) {
+    _failedErrorsByLocalId.remove(m.id);
+    if (_isAttachmentJobMessage(m)) {
+      unawaited(OutgoingAttachmentManager.instance.discard(m.id));
+      return;
+    }
+    setState(() => _messages.removeWhere((item) => item.id == m.id));
+    unawaited(OutgoingMessageQueueService.instance.discard(m.id));
   }
 
   Future<File> _stageForUpload(File src) async {
@@ -3129,24 +3569,49 @@ class _ChatDetailPageState extends State<ChatDetailPage>
     }
   }
 
-  Future<void> _sendSticker(StickerItem sticker) async {
-    final sentMsg = await ServerChatManager.instance.sendMessage(
-      chatId: widget.conversation.id,
-      peerName: _chatName,
-      text: sticker.id,
-      fileType: 'sticker',
-      filePath: sticker.id,
-      peerUserId: widget.conversation.peerUserId,
-    );
-    if (sentMsg != null) {
-      if (mounted) {
-        setState(() {
-          _messages.add(sentMsg);
-          _messages.sort(_compareChatMessages);
-        });
-        _scrollToBottom();
-      }
+  DateTime _nextLocalTimestamp() {
+    var ts = DateTime.now();
+    if (_messages.isNotEmpty) {
+      final latest = _messages
+          .map((m) => m.timestamp)
+          .reduce((a, b) => a.isAfter(b) ? a : b);
+      if (!ts.isAfter(latest)) ts = latest.add(const Duration(milliseconds: 10));
     }
+    return ts;
+  }
+
+  Future<void> _sendSticker(StickerItem sticker) async {
+    final ts = _nextLocalTimestamp();
+    final localId = 'local_${DateTime.now().microsecondsSinceEpoch}_${_textSeq++}';
+    final optimistic = ChatMessage(
+      id: localId,
+      senderId: 'user',
+      content: sticker.id,
+      timestamp: ts,
+      type: 'sticker',
+      mediaUrl: sticker.id,
+      status: 'sending',
+      isRead: false,
+      clientId: localId,
+    );
+    if (mounted) {
+      setState(() {
+        _messages = [..._messages, optimistic];
+      });
+      _scrollToBottom();
+    }
+    unawaited(
+      OutgoingMessageQueueService.instance.enqueueAndSend(
+        chatId: widget.conversation.id,
+        peerName: _chatName,
+        peerUserId: widget.conversation.peerUserId,
+        text: sticker.id,
+        fileType: 'sticker',
+        filePath: sticker.id,
+        localTimestamp: ts,
+        localId: localId,
+      ),
+    );
   }
 
   void _sendGif(GifItem gif) {
@@ -3156,45 +3621,64 @@ class _ChatDetailPageState extends State<ChatDetailPage>
   }
 
   Future<void> _sendGifNow(GifItem gif) async {
-    try {
-      final docsDir = await getApplicationDocumentsDirectory();
-      final dir = Directory('${docsDir.path}${Platform.pathSeparator}chat_attachments');
-      if (!await dir.exists()) await dir.create(recursive: true);
-      final safeId = gif.id.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
-      final name = 'gif_${safeId}_${DateTime.now().microsecondsSinceEpoch}.gif';
-      final file = File('${dir.path}${Platform.pathSeparator}$name');
+    final online = await OutgoingMessageQueueService.instance.checkReachability();
+    if (online) {
+      try {
+        final docsDir = await getApplicationDocumentsDirectory();
+        final dir = Directory('${docsDir.path}${Platform.pathSeparator}chat_attachments');
+        if (!await dir.exists()) await dir.create(recursive: true);
+        final safeId = gif.id.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
+        final name = 'gif_${safeId}_${DateTime.now().microsecondsSinceEpoch}.gif';
+        final file = File('${dir.path}${Platform.pathSeparator}$name');
 
-      final res = await http.get(Uri.parse(gif.gifUrl)).timeout(const Duration(seconds: 8));
-      if (res.statusCode == 200) {
-        await file.writeAsBytes(res.bodyBytes);
-        await _uploadAndSendAttachment(
-          file: file,
-          fileName: name,
-          fileType: 'image/gif',
-          caption: 'GIF',
-        );
-        return;
+        final res = await http.get(Uri.parse(gif.gifUrl)).timeout(const Duration(seconds: 8));
+        if (res.statusCode == 200) {
+          await file.writeAsBytes(res.bodyBytes);
+          await _uploadAndSendAttachment(
+            file: file,
+            fileName: name,
+            fileType: 'image/gif',
+            caption: 'GIF',
+          );
+          return;
+        }
+      } catch (e) {
+        debugPrint('[SEND GIF FILE ERROR] $e');
       }
-    } catch (e) {
-      debugPrint('[SEND GIF FILE ERROR] $e');
     }
 
-    // fallback: send the link
-    final sent = await ServerChatManager.instance.sendMessage(
-      chatId: widget.conversation.id,
-      peerName: _chatName,
-      text: gif.gifUrl,
-      fileType: 'image/gif',
-      filePath: gif.gifUrl,
-      peerUserId: widget.conversation.peerUserId,
+    // Fallback or offline: queue the GIF URL via OutgoingMessageQueueService
+    final ts = _nextLocalTimestamp();
+    final localId = 'local_${DateTime.now().microsecondsSinceEpoch}_${_textSeq++}';
+    final optimistic = ChatMessage(
+      id: localId,
+      senderId: 'user',
+      content: gif.gifUrl,
+      timestamp: ts,
+      type: 'image/gif',
+      mediaUrl: gif.gifUrl,
+      status: 'sending',
+      isRead: false,
+      clientId: localId,
     );
-    if (sent != null && mounted) {
+    if (mounted) {
       setState(() {
-        _messages.add(sent);
-        _messages.sort(_compareChatMessages);
+        _messages = [..._messages, optimistic];
       });
       _scrollToBottom();
     }
+    unawaited(
+      OutgoingMessageQueueService.instance.enqueueAndSend(
+        chatId: widget.conversation.id,
+        peerName: _chatName,
+        peerUserId: widget.conversation.peerUserId,
+        text: gif.gifUrl,
+        fileType: 'image/gif',
+        filePath: gif.gifUrl,
+        localTimestamp: ts,
+        localId: localId,
+      ),
+    );
   }
 
   void _scrollToBottom() {
@@ -3209,6 +3693,17 @@ class _ChatDetailPageState extends State<ChatDetailPage>
     });
   }
 
+  void _handleCallStartError(Object e) {
+    if (!mounted) return;
+    if (e is CallException && e.isQuotaExceeded) {
+      CallLimitDialog.show(context, serverMessage: e.message);
+    } else if (e is CallException && e.isCalleeQuotaExceeded) {
+      AppToast.show(e.message, isError: true);
+    } else {
+      AppToast.show(AppToast.userFriendlyMessage('$e'), isError: true);
+    }
+  }
+
   void _startVoiceCall() {
     final chatId = int.tryParse(widget.conversation.id);
     if (chatId == null) return;
@@ -3219,13 +3714,9 @@ class _ChatDetailPageState extends State<ChatDetailPage>
         name: _chatName,
         avatar: _chatAvatar,
         peerUserId: widget.conversation.peerUserId,
-      ).catchError((e) {
-        if (mounted) {
-          AppToast.show(AppToast.userFriendlyMessage('$e'), isError: true);
-        }
-      });
+      ).catchError(_handleCallStartError);
     } catch (e) {
-      AppToast.show(AppToast.userFriendlyMessage('$e'), isError: true);
+      _handleCallStartError(e);
     }
   }
 
@@ -3239,13 +3730,9 @@ class _ChatDetailPageState extends State<ChatDetailPage>
         name: _chatName,
         avatar: _chatAvatar,
         peerUserId: widget.conversation.peerUserId,
-      ).catchError((e) {
-        if (mounted) {
-          AppToast.show(AppToast.userFriendlyMessage('$e'), isError: true);
-        }
-      });
+      ).catchError(_handleCallStartError);
     } catch (e) {
-      AppToast.show(AppToast.userFriendlyMessage('$e'), isError: true);
+      _handleCallStartError(e);
     }
   }
 
@@ -3258,7 +3745,12 @@ class _ChatDetailPageState extends State<ChatDetailPage>
     if (!mounted) return;
     await _syncChatDetails();
     await _showCachedMessages();
-    if (result == true) {
+    if (result == 'left_group') {
+      if (mounted) {
+        Navigator.of(context).pop();
+      }
+      return;
+    } else if (result == true) {
       setState(() {
         _historyLoadGeneration++;
         _isLoadingMessages = false;
@@ -3273,6 +3765,51 @@ class _ChatDetailPageState extends State<ChatDetailPage>
         _scrollToMessage(msgId);
       }
     }
+  }
+
+  Future<void> _openMediaGallery() async {
+    final chatId = int.tryParse(widget.conversation.id);
+    if (chatId == null || chatId <= 0) {
+      AppToast.show('Media gallery is unavailable for this chat.', isError: true);
+      return;
+    }
+
+    final result = await Navigator.of(context).push<String>(
+      MaterialPageRoute(
+        builder: (_) => ChatMediaGalleryPage(
+          chatId: chatId,
+          title: _chatName,
+        ),
+      ),
+    );
+    if (!mounted || result == null) return;
+    final msgId = int.tryParse(result);
+    if (msgId != null) {
+      _scrollToMessage(msgId);
+    }
+  }
+
+  void _openChatTheme(ChatConversation? liveConv) {
+    ChatWallpaperPage.open(
+      context,
+      conversation: liveConv ?? widget.conversation,
+    ).then((_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  Future<void> _toggleMuteCurrentChat() async {
+    await LocalChatStorage.instance.toggleMuteConversation(widget.conversation.id);
+    if (!mounted) return;
+    final muted = LocalChatStorage.instance.conversationsNotifier.value
+            .cast<ChatConversation?>()
+            .firstWhere(
+              (c) => c?.id == widget.conversation.id,
+              orElse: () => null,
+            )
+            ?.isMuted ??
+        false;
+    AppToast.show(muted ? 'Notifications muted' : 'Notifications unmuted');
   }
 
   void _jumpToLatest() {
@@ -3665,11 +4202,14 @@ class _ChatDetailPageState extends State<ChatDetailPage>
   Future<void> _purgeSeenMessagesOnExit() async {
     if (_didPurgeSeenMessagesOnExit) return;
     _didPurgeSeenMessagesOnExit = true;
-    // 1. Send markChatRead API call to server when exiting chat screen
-    try {
-      await ServerChatManager.instance.markChatRead(widget.conversation.id);
-    } catch (e) {
-      debugPrint('[CHAT] Error marking chat read on exit: $e');
+    // 1. Send markChatRead API call to server only if the user actually viewed this chat while active
+    if (_hasActiveViewedSession &&
+        !CallService.instance.isCalculatorVisibleNotifier.value) {
+      try {
+        await ServerChatManager.instance.markChatRead(widget.conversation.id);
+      } catch (e) {
+        debugPrint('[CHAT] Error marking chat read on exit: $e');
+      }
     }
 
     // 2. Mark unread messages as read in memory and filter out expired messages
@@ -3708,7 +4248,7 @@ class _ChatDetailPageState extends State<ChatDetailPage>
       await LocalChatStorage.instance.updateConversation(
         widget.conversation.id,
             (conv) => conv.copyWith(
-          unreadCount: 0,
+          unreadCount: _hasActiveViewedSession ? 0 : conv.unreadCount,
           messages: merged,
           lastMessage: merged.isNotEmpty
               ? merged.last.previewText
@@ -3721,7 +4261,11 @@ class _ChatDetailPageState extends State<ChatDetailPage>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      unawaited(_markChatRead());
+      _didPurgeSeenMessagesOnExit = false;
+      if (!CallService.instance.isCalculatorVisibleNotifier.value) {
+        unawaited(_reloadMessages(silent: true));
+        unawaited(_markChatRead());
+      }
     } else if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached) {
       unawaited(_purgeSeenMessagesOnExit());
@@ -3782,6 +4326,9 @@ class _ChatDetailPageState extends State<ChatDetailPage>
   void dispose() {
     ChatAudioPlayback.instance.stop();
     WidgetsBinding.instance.removeObserver(this);
+    CallService.instance.isCalculatorVisibleNotifier.removeListener(
+      _onCalculatorVisibilityChanged,
+    );
     _searchDebounceTimer?.cancel();
     _metricsDebounceTimer?.cancel();
     _composerHeight.dispose();
@@ -3798,6 +4345,7 @@ class _ChatDetailPageState extends State<ChatDetailPage>
       ServerChatManager.instance.activeChatId = null;
     }
     _outSub?.cancel();
+    _msgQueueSub?.cancel();
     _messageSubscription?.cancel();
     _typingSubscription?.cancel();
     _presenceSubscription?.cancel();
@@ -3806,6 +4354,11 @@ class _ChatDetailPageState extends State<ChatDetailPage>
     _editedSubscription?.cancel();
     _deletedSubscription?.cancel();
     _reactionSubscription?.cancel();
+    _chatStorageUpdatedSub?.cancel();
+    _socketReconnectedSub?.cancel();
+    _groupRemovedSub?.cancel();
+    _groupUpdatedSub?.cancel();
+    _groupMembersUpdatedSub?.cancel();
     _peerTypingTimer?.cancel();
     _inputController.dispose();
     _inputFocusNode.dispose();
@@ -3834,6 +4387,7 @@ class _ChatDetailPageState extends State<ChatDetailPage>
         FocusManager.instance.primaryFocus?.unfocus();
         SystemChannels.textInput.invokeMethod('TextInput.hide');
         _purgeSeenMessagesOnExit();
+        unawaited(AdManagerService.instance.maybeShowInterstitialOnBreak());
       },
 
       child: ChatMediaScope(
@@ -3913,6 +4467,9 @@ class _ChatDetailPageState extends State<ChatDetailPage>
                                       onVoiceCallTap: _startVoiceCall,
                                       onVideoCallTap: _startVideoCall,
                                       onFailedTap: _showFailedActions,
+                                      onResendTap: _retryFailedMessage,
+                                      onDiscardFailedTap: _discardFailedMessage,
+                                      failedErrorBuilder: _failedErrorForMessage,
                                       topInset: _topInset,
                                       bottomInset: composerH + 8.0,
                                       scrollTargetId: _scrollTargetId,
@@ -3944,63 +4501,194 @@ class _ChatDetailPageState extends State<ChatDetailPage>
                               onSearchMessages: _toggleMessageSearch,
                               onVoiceCallTap: _startVoiceCall,
                               onVideoCallTap: _startVideoCall,
+                              onOpenMediaGallery: _openMediaGallery,
+                              onOpenChatTheme: () => _openChatTheme(liveConv),
+                              onDisappearingMessages:
+                                  _showDisappearingMessagesPicker,
+                              onToggleMute: _toggleMuteCurrentChat,
                             ),
                           ),
 
-                          if (_disappearType != 0 && !_isSearchingMessages)
+                          if (!_isSearchingMessages)
                             Positioned(
                               top: MediaQuery.paddingOf(context).top + 64.0,
-                              left: 0,
-                              right: 0,
-                              child: Center(
-                                child: GestureDetector(
-                                  onTap: _showDisappearingMessagesPicker,
-                                  child: Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                      vertical: 5,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: (isDark
-                                          ? const Color(0xFF2C2C2E)
-                                          : Colors.white)
-                                          .withValues(alpha: 0.90),
-                                      borderRadius: BorderRadius.circular(16),
-                                      border: Border.all(
-                                        color: AppTheme.glassBorder(isDark),
-                                        width: 0.8,
-                                      ),
-                                      boxShadow: [
-                                        BoxShadow(
-                                          color: Colors.black.withValues(
-                                            alpha: 0.1,
+                              left: 12,
+                              right: 12,
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  ValueListenableBuilder<bool>(
+                                    valueListenable: OutgoingMessageQueueService
+                                        .instance.isOnlineNotifier,
+                                    builder: (context, isOnline, _) {
+                                      final failedCount = _messages
+                                          .where(
+                                            (m) =>
+                                                m.senderId == 'user' &&
+                                                m.status.toLowerCase() == 'failed',
+                                          )
+                                          .length;
+                                      if (isOnline && failedCount == 0) {
+                                        return const SizedBox.shrink();
+                                      }
+                                      final title = !isOnline
+                                          ? (failedCount > 0
+                                              ? 'No internet · $failedCount message${failedCount > 1 ? 's' : ''} queued'
+                                              : 'No internet connection')
+                                          : '$failedCount message${failedCount > 1 ? 's' : ''} not sent';
+                                      return Padding(
+                                        padding: const EdgeInsets.only(bottom: 6),
+                                        child: Center(
+                                          child: Container(
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 12,
+                                              vertical: 6,
+                                            ),
+                                            decoration: BoxDecoration(
+                                              color: const Color(0xFFFF453A)
+                                                  .withValues(alpha: isDark ? 0.90 : 0.92),
+                                              borderRadius:
+                                                  BorderRadius.circular(18),
+                                              boxShadow: [
+                                                BoxShadow(
+                                                  color: Colors.black
+                                                      .withValues(alpha: 0.16),
+                                                  blurRadius: 8,
+                                                  offset: const Offset(0, 2),
+                                                ),
+                                              ],
+                                            ),
+                                            child: Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                Icon(
+                                                  !isOnline
+                                                      ? Icons.wifi_off_rounded
+                                                      : Icons
+                                                          .error_outline_rounded,
+                                                  size: 14,
+                                                  color: Colors.white,
+                                                ),
+                                                const SizedBox(width: 6),
+                                                Flexible(
+                                                  child: Text(
+                                                    title,
+                                                    maxLines: 1,
+                                                    overflow:
+                                                        TextOverflow.ellipsis,
+                                                    style: const TextStyle(
+                                                      fontSize: 12,
+                                                      fontWeight:
+                                                          FontWeight.w600,
+                                                      color: Colors.white,
+                                                    ),
+                                                  ),
+                                                ),
+                                                if (failedCount > 0) ...[
+                                                  const SizedBox(width: 8),
+                                                  GestureDetector(
+                                                    onTap: () {
+                                                      for (final m
+                                                          in List<ChatMessage>.of(
+                                                        _messages,
+                                                      )) {
+                                                        if (m.senderId ==
+                                                                'user' &&
+                                                            m.status
+                                                                    .toLowerCase() ==
+                                                                'failed') {
+                                                          _retryFailedMessage(m);
+                                                        }
+                                                      }
+                                                    },
+                                                    child: Container(
+                                                      padding: const EdgeInsets
+                                                          .symmetric(
+                                                        horizontal: 8,
+                                                        vertical: 2.5,
+                                                      ),
+                                                      decoration: BoxDecoration(
+                                                        color: Colors.white
+                                                            .withValues(
+                                                                alpha: 0.22),
+                                                        borderRadius:
+                                                            BorderRadius
+                                                                .circular(10),
+                                                      ),
+                                                      child: const Text(
+                                                        'Resend',
+                                                        style: TextStyle(
+                                                          fontSize: 11.5,
+                                                          fontWeight:
+                                                              FontWeight.w700,
+                                                          color: Colors.white,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ],
+                                              ],
+                                            ),
                                           ),
-                                          blurRadius: 6,
-                                          offset: const Offset(0, 2),
                                         ),
-                                      ],
-                                    ),
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        const Icon(
-                                          CupertinoIcons.timer,
-                                          size: 13,
-                                          color: AppTheme.primaryColor,
-                                        ),
-                                        const SizedBox(width: 5),
-                                        Text(
-                                          'Disappearing messages: ${_disappearingLabels[_disappearType] ?? ''}',
-                                          style: TextStyle(
-                                            fontSize: 12,
-                                            fontWeight: FontWeight.w600,
-                                            color: AppTheme.primaryText(isDark),
-                                          ),
-                                        ),
-                                      ],
-                                    ),
+                                      );
+                                    },
                                   ),
-                                ),
+                                  if (_disappearType != 0)
+                                    Center(
+                                      child: GestureDetector(
+                                        onTap: _showDisappearingMessagesPicker,
+                                        child: Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 12,
+                                            vertical: 5,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: (isDark
+                                                ? const Color(0xFF2C2C2E)
+                                                : Colors.white)
+                                                .withValues(alpha: 0.90),
+                                            borderRadius:
+                                                BorderRadius.circular(16),
+                                            border: Border.all(
+                                              color:
+                                                  AppTheme.glassBorder(isDark),
+                                              width: 0.8,
+                                            ),
+                                            boxShadow: [
+                                              BoxShadow(
+                                                color: Colors.black.withValues(
+                                                  alpha: 0.1,
+                                                ),
+                                                blurRadius: 6,
+                                                offset: const Offset(0, 2),
+                                              ),
+                                            ],
+                                          ),
+                                          child: Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              const Icon(
+                                                CupertinoIcons.timer,
+                                                size: 13,
+                                                color: AppTheme.primaryColor,
+                                              ),
+                                              const SizedBox(width: 5),
+                                              Text(
+                                                'Disappearing messages: ${_disappearingLabels[_disappearType] ?? ''}',
+                                                style: TextStyle(
+                                                  fontSize: 12,
+                                                  fontWeight: FontWeight.w600,
+                                                  color: AppTheme.primaryText(
+                                                      isDark),
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                ],
                               ),
                             ),
 

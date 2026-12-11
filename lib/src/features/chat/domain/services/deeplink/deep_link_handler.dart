@@ -1,15 +1,14 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
 import 'package:app_links/app_links.dart';
+import 'package:flutter/material.dart';
 
-import '../server_api_service.dart';
-import '../server_chat_manager.dart';
-import '../chat_invite_service.dart';
-import '../call_service.dart';
-import '../../../presentation/pages/chat_detail_page.dart';
 import '../../../../../core/ui/vault_page_route.dart';
-import '../../entities/chat_conversation.dart';
+import '../../../../../core/utils/app_toast.dart';
+import '../../../presentation/pages/chat_detail_page.dart';
+import '../../../presentation/widgets/group_invite_preview_sheet.dart';
+import '../call_service.dart';
+import '../chat_invite_service.dart';
 
 class DeepLinkHandler {
   DeepLinkHandler._();
@@ -73,34 +72,27 @@ class DeepLinkHandler {
       return;
     }
 
-    // Support both custom scheme and standard HTTPS fallback
-    if (uri.scheme != 'securecalc' && uri.scheme != 'https') return;
-    if (uri.scheme == 'https' && uri.host != 'realragnardev-dotcom.github.io') {
+    final raw = uri.toString();
+
+    if (ChatInvite.isOutdatedGroupInvite(raw)) {
+      AppToast.show(
+        'This link is outdated. Ask the admin for a new QR.',
+        isError: true,
+      );
       return;
     }
 
-    // In https mode, the action is passed in query parameters via the redirect page
-    // In securecalc:// mode, the action is the host (e.g. securecalc://chat)
-    final isHttps = uri.scheme == 'https';
+    final groupCode = ChatInvite.groupInviteCodeFrom(raw);
+    if (groupCode != null) {
+      if (context.mounted) {
+        await _openGroupPreview(context, groupCode);
+      }
+      return;
+    }
 
-    if ((isHttps && uri.queryParameters.containsKey('target_id')) ||
-        (!isHttps && uri.host == 'chat')) {
-      final targetIdStr = uri.queryParameters['target_id'];
-      if (targetIdStr != null) {
-        final targetId = int.tryParse(targetIdStr);
-        if (targetId != null) {
-          if (context.mounted) _joinDirectChat(context, targetId);
-        }
-      }
-    } else if ((isHttps && uri.queryParameters.containsKey('group_id')) ||
-        (!isHttps && uri.host == 'join')) {
-      final groupIdStr = uri.queryParameters['group_id'];
-      if (groupIdStr != null) {
-        final groupId = int.tryParse(groupIdStr);
-        if (groupId != null) {
-          if (context.mounted) _joinGroup(context, groupId);
-        }
-      }
+    final targetId = ChatInvite.targetUserIdFrom(raw);
+    if (targetId != null && context.mounted) {
+      await _joinDirectChat(context, targetId);
     }
   }
 
@@ -125,53 +117,18 @@ class DeepLinkHandler {
     } catch (e) {
       if (context.mounted) Navigator.pop(context); // close loader
       debugPrint('[DeepLink] Direct Chat Error: $e');
+      AppToast.show(AppToast.userFriendlyMessage(e), isError: true);
     }
   }
 
-  Future<void> _joinGroup(BuildContext context, int groupId) async {
-    try {
-      showDialog(
-        context: context,
-        barrierDismissible: false,
-        builder: (_) => const Center(child: CircularProgressIndicator()),
+  Future<void> _openGroupPreview(BuildContext context, String code) async {
+    final conv = await GroupInvitePreviewSheet.show(context, code: code);
+    if (conv != null && context.mounted) {
+      Navigator.of(context).push(
+        VaultPageRoute(
+          builder: (_) => ChatDetailPage(conversation: conv),
+        ),
       );
-
-      final currentUserId = ServerApiService.instance.currentUserId;
-      if (currentUserId != null) {
-        await ServerApiService.instance.addGroupMembers(
-          chatId: groupId,
-          userIds: [currentUserId],
-        );
-      }
-
-      final chat = await ServerApiService.instance.getChatDetails(groupId);
-      await ServerChatManager.instance.syncChats();
-
-      if (!context.mounted) return;
-      Navigator.pop(context); // close loader
-
-      if (chat != null) {
-        Navigator.of(context).push(
-          VaultPageRoute(
-            builder: (_) => ChatDetailPage(
-              conversation: ChatConversation(
-                id: chat.id.toString(),
-                name: chat.groupName ?? 'Group',
-                avatarUrl: chat.groupAvatar ?? '',
-                lastMessage: '',
-                lastMessageTime: '',
-                unreadCount: 0,
-                isOnline: false,
-                messages: const [],
-                isGroup: chat.isGroup,
-              ),
-            ),
-          ),
-        );
-      }
-    } catch (e) {
-      if (context.mounted) Navigator.pop(context); // close loader
-      debugPrint('[DeepLink] Join Group Error: $e');
     }
   }
 }

@@ -93,6 +93,7 @@ class _AuthPageState extends State<AuthPage> {
           password: password,
         );
         await AppPreferences.setDisplayName(res.user.name);
+        await AppPreferences.setPendingFirstTimeConnectGuide(true);
         _showToast('Account created successfully!');
       }
 

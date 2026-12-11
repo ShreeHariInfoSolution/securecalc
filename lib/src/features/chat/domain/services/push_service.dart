@@ -9,6 +9,7 @@ import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_callkit_incoming/flutter_callkit_incoming.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:http/http.dart' as http;
 import 'package:permission_handler/permission_handler.dart';
@@ -16,12 +17,18 @@ import 'package:securecalc/src/core/widgets/vault_edge_panel_wrapper.dart';
 import 'package:securecalc/src/features/chat/domain/entities/chat_conversation.dart';
 import 'package:securecalc/src/features/chat/presentation/pages/bot_chat_detail_page.dart';
 import 'package:securecalc/src/features/chat/presentation/pages/chat_detail_page.dart';
+import 'package:securecalc/src/features/chat/presentation/pages/join_requests_page.dart';
 
 import '../../../../core/config/app_preferences.dart';
+import '../../../../core/storage/secure_storage_service.dart';
 import '../../../../../firebase_options.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'delivery_ack_service.dart';
 import 'local_chat_storage.dart';
 import 'call_kit_service.dart';
+import 'call_service.dart';
+import 'socket_chat_service.dart';
+import 'package:securecalc/src/features/chat/domain/models/server_models.dart';
 import 'package:securecalc/src/features/chat/domain/services/server_api_service.dart';
 import 'package:securecalc/src/features/chat/domain/services/server_chat_manager.dart';
 
@@ -141,6 +148,16 @@ Future<void> _ensureLocalInit({
 Future<void> _showLocal(RemoteMessage m) async {
   final d = m.data;
 
+  // 0. Suppress banner if backend marked this push silent or muted
+  final isSilentFlag =
+      d['silent']?.toString().toLowerCase() == 'true' ||
+      d['muted']?.toString().toLowerCase() == 'true' ||
+      d['chat_muted']?.toString().toLowerCase() == 'true';
+  if (isSilentFlag) {
+    debugPrint('[Push Diagnostic] Suppressing silent/muted notification banner.');
+    return;
+  }
+
   // 1. Suppress notification if message was sent by the current user
   final currentUserId = ServerApiService.instance.currentUserId?.toString();
   final senderId = (d['sender_id'] ??
@@ -198,6 +215,14 @@ Future<void> _showLocal(RemoteMessage m) async {
     }
   }
 
+  final messageId = _extractMessageIdFromData(d);
+  if (messageId != null && await _wasNotificationAlreadyShown(messageId)) {
+    debugPrint(
+      '[Push Diagnostic] Deduplicating notification for messageId=$messageId',
+    );
+    return;
+  }
+
   debugPrint(
     '[Push Diagnostic] Processing RemoteMessage: messageId=${m.messageId}, data=${m.data}, notificationTitle=${m.notification?.title}, notificationBody=${m.notification?.body}',
   );
@@ -205,11 +230,30 @@ Future<void> _showLocal(RemoteMessage m) async {
   final body = d['body'] ?? m.notification?.body ?? 'You have a new message';
 
   await _showNotificationWithDetails(
-    id: (m.messageId ?? DateTime.now().toIso8601String()).hashCode,
+    id: messageId ?? (m.messageId ?? DateTime.now().toIso8601String()).hashCode,
     title: title,
     body: body,
     payload: jsonEncode(d),
   );
+}
+
+const String _prefShownNotifIds = 'PREF_SHOWN_NOTIF_MSG_IDS';
+
+Future<bool> _wasNotificationAlreadyShown(int messageId) async {
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    final existing = prefs.getStringList(_prefShownNotifIds) ?? const <String>[];
+    final key = messageId.toString();
+    if (existing.contains(key)) {
+      return true;
+    }
+    final next = <String>[...existing, key];
+    if (next.length > 100) {
+      next.removeRange(0, next.length - 100);
+    }
+    await prefs.setStringList(_prefShownNotifIds, next);
+  } catch (_) {}
+  return false;
 }
 
 Future<void> _showNotificationWithDetails({
@@ -447,6 +491,7 @@ Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
     final callerId = int.tryParse((data['caller_id'] ?? data['sender_id'] ?? data['peer_user_id'])?.toString() ?? '0') ?? 0;
     final callerName = data['caller_name']?.toString() ?? data['name']?.toString() ?? 'Incoming Call';
     final callType = data['call_type']?.toString() ?? 'voice';
+    final avatar = (data['avatar'] ?? data['caller_avatar'])?.toString();
 
     await CallKitService.instance.showIncomingCall(
       callId: callId,
@@ -454,6 +499,7 @@ Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
       callerId: callerId,
       callerName: callerName,
       callType: callType,
+      avatar: avatar,
     );
     return;
   }
@@ -494,56 +540,66 @@ Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
     debugPrint('[Push Diagnostic BACKGROUND] LocalChatStorage init exception: $e');
   }
 
+  // Show local notification FIRST for data-only pushes so slow network never delays the banner.
+  if (message.notification == null) {
+    await _ensureLocalInit();
+    await _showLocal(message);
+  } else {
+    debugPrint('[Push Diagnostic BACKGROUND] Message has notification payload. Handled natively by OS.');
+  }
+
   // Automatically report message as delivered via REST API in background
+  // (runs even for muted/silent/notification-payload pushes).
   try {
+    final isGroupNotification =
+        type == 'group_added' ||
+        type == 'group_join_request' ||
+        type == 'group_join_approved';
     final chatId = _extractChatIdFromData(message.data);
     final senderId = _extractSenderIdFromData(message.data);
     final messageId = _extractMessageIdFromData(message.data);
 
+    String? token;
+    String? deviceKey;
+    try {
+      await SecureStorageService.instance.init();
+      token = SecureStorageService.instance.token;
+      deviceKey = SecureStorageService.instance.deviceKey;
+    } catch (_) {
+      // Headless Android isolates may lack Activity-scoped MethodChannels;
+      // DeliveryAckReceiver + DeliveryAckWorker handle native Keystore fallback.
+    }
+
     final prefs = await SharedPreferences.getInstance();
-    final token = prefs.getString('PREF_SERVER_AUTH_TOKEN');
+    token ??= prefs.getString('PREF_SERVER_AUTH_TOKEN');
     final currentUserId =
         prefs.getInt('PREF_SERVER_USER_ID')?.toString() ??
             prefs.getString('PREF_SERVER_USER_ID');
 
-    if (chatId != null &&
+    if (!isGroupNotification &&
+        chatId != null &&
         token != null &&
         token.isNotEmpty &&
         (currentUserId == null || senderId == null || currentUserId != senderId)) {
-      final url = '${ServerApiService.baseUrl}/chats/delivered';
-      final payload = <String, dynamic>{
-        'chat_head_id': chatId,
-        'chat_id': chatId,
-        'chatId': chatId,
-        if (messageId != null && messageId > 0) 'message_id': messageId,
-      };
-      final res = await http
-          .post(
-            Uri.parse(url),
-            headers: {
-              'Content-Type': 'application/json',
-              'Accept': 'application/json',
-              'Authorization': 'Bearer $token',
-            },
-            body: jsonEncode(payload),
-          )
-          .timeout(const Duration(seconds: 8));
-      debugPrint(
-        '[Push Diagnostic BACKGROUND] Delivery API status (${res.statusCode}): ${res.body}',
+      final ackRes = await DeliveryAckService.instance.ackInBackground(
+        baseUrl: ServerApiService.baseUrl,
+        authToken: token,
+        chatId: chatId,
+        messageId: messageId,
+        deviceKey: deviceKey,
       );
+      if (ackRes.refreshedToken != null && ackRes.refreshedToken!.isNotEmpty) {
+        try {
+          await SecureStorageService.instance.write(
+            SecureStorageService.keyToken,
+            ackRes.refreshedToken!,
+          );
+        } catch (_) {}
+      }
     }
   } catch (e) {
     debugPrint('[Push Diagnostic BACKGROUND] Delivery status update exception: $e');
   }
-
-  // If message has a notification payload, OS handles it natively when app is killed/background
-  if (message.notification != null) {
-    debugPrint('[Push Diagnostic BACKGROUND] Message has notification payload. Handled natively by OS.');
-    return;
-  }
-
-  await _ensureLocalInit();
-  await _showLocal(message);
 }
 
 class PushService {
@@ -561,11 +617,23 @@ class PushService {
   bool _isVaultReady = false;
   BuildContext? _vaultContext;
   int? _pendingChatId;
+  Map<String, dynamic>? _pendingPushData;
 
   FirebaseMessaging get _fm => FirebaseMessaging.instance;
   String? _token;
+  String? _voipToken;
+  String? _apnsEnv;
 
   String? get token => _token;
+  String? get voipToken => _voipToken;
+
+  void _onVoipTokenUpdated(String voipToken) {
+    final trimmed = voipToken.trim();
+    if (trimmed.isEmpty || trimmed == _voipToken) return;
+    _voipToken = trimmed;
+    debugPrint('[Push Diagnostic] VoIP PushKit token updated (len=${trimmed.length})');
+    unawaited(_register(_token));
+  }
 
   Future<void> updateNativeActiveChatId(String? chatId) async {
     if (!Platform.isIOS) return;
@@ -618,10 +686,12 @@ class PushService {
 
     if (_pendingChatId != null) {
       final chatId = _pendingChatId!;
+      final pushData = _pendingPushData;
       _pendingChatId = null;
+      _pendingPushData = null;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (context.mounted) {
-          _navigateToChat(context, chatId);
+          _navigateToChat(context, chatId, pushData: pushData);
         }
       });
     }
@@ -681,7 +751,25 @@ class PushService {
         _openFromPayload(r.payload);
       });
 
+      CallKitService.instance.onVoipTokenUpdated = _onVoipTokenUpdated;
       CallKitService.instance.initListener();
+
+      if (Platform.isIOS) {
+        try {
+          _apnsEnv ??= await _securityChannel.invokeMethod<String>('getApnsEnvironment');
+        } catch (e) {
+          debugPrint('[Push Diagnostic] getApnsEnvironment failed: $e');
+        }
+        try {
+          final vt = (await FlutterCallkitIncoming.getDevicePushTokenVoIP())?.toString().trim();
+          if (vt != null && vt.isNotEmpty) {
+            _voipToken = vt;
+            debugPrint('[Push Diagnostic] Initial VoIP token loaded (len=${vt.length}, env=$_apnsEnv)');
+          }
+        } catch (e) {
+          debugPrint('[Push Diagnostic] getDevicePushTokenVoIP failed: $e');
+        }
+      }
 
       await _fm.setForegroundNotificationPresentationOptions(
         alert: true,
@@ -695,9 +783,46 @@ class PushService {
           '[Push Diagnostic FOREGROUND] Received FCM message: data=${m.data}, title=${m.notification?.title}',
         );
 
-        final msgType = m.data['type']?.toString();
-        if (msgType == 'incoming_call' || msgType == 'call_ended') {
-          debugPrint('[Push Diagnostic FOREGROUND] Call FCM event ($msgType). Handled by CallService/CallKit.');
+        final msgType = m.data['type']?.toString().toLowerCase();
+        final status = m.data['status']?.toString().toLowerCase();
+        final rawCallId = m.data['call_id'] ?? m.data['callId'] ?? m.data['id'];
+        final fcmCallId = int.tryParse(rawCallId?.toString() ?? '');
+        if (msgType == 'call_ended' ||
+            ['ended', 'cancelled', 'rejected', 'missed', 'busy'].contains(status)) {
+          debugPrint('[Push Diagnostic FOREGROUND] Call end FCM event ($msgType / $status, callId=$fcmCallId).');
+          if (fcmCallId != null) {
+            unawaited(CallKitService.instance.endCall(fcmCallId));
+          } else {
+            unawaited(CallKitService.instance.clearAll());
+          }
+          CallService.instance.handleRemoteEndFromPush(
+            fcmCallId,
+            status: status,
+            reason: m.data['reason']?.toString(),
+          );
+          return;
+        }
+        final isIncomingCall = msgType == 'incoming_call' ||
+            msgType == 'call' ||
+            (fcmCallId != null &&
+                (status == 'ringing' || status == 'calling' || status == 'incoming' || msgType?.contains('call') == true));
+        if (isIncomingCall && fcmCallId != null) {
+          debugPrint('[Push Diagnostic FOREGROUND] Call invite FCM event ($msgType, callId=$fcmCallId).');
+          if (CallService.instance.state == CallState.idle && !SocketChatService.instance.isConnected) {
+            final chatHeadId = int.tryParse((m.data['chat_head_id'] ?? m.data['chatId'])?.toString() ?? '0') ?? 0;
+            final callerId = int.tryParse((m.data['caller_id'] ?? m.data['sender_id'] ?? m.data['peer_user_id'])?.toString() ?? '0') ?? 0;
+            final callerName = m.data['caller_name']?.toString() ?? m.data['name']?.toString() ?? 'Incoming Call';
+            final callType = m.data['call_type']?.toString() ?? 'voice';
+            final avatar = (m.data['avatar'] ?? m.data['caller_avatar'])?.toString();
+            unawaited(CallKitService.instance.showIncomingCall(
+              callId: fcmCallId,
+              chatHeadId: chatHeadId,
+              callerId: callerId,
+              callerName: callerName,
+              callType: callType,
+              avatar: avatar,
+            ));
+          }
           return;
         }
 
@@ -705,16 +830,32 @@ class PushService {
         final senderId = _extractSenderIdFromData(m.data);
         final messageId = _extractMessageIdFromData(m.data);
         final currentUserId = ServerApiService.instance.currentUserId?.toString();
+        final isGroupNotification =
+            msgType == 'group_added' ||
+            msgType == 'group_join_request' ||
+            msgType == 'group_join_approved';
 
-        // Report message as delivered to server
-        if (chatId != null &&
+        // Report message as delivered to server (even if silent/muted)
+        if (!isGroupNotification &&
+            chatId != null &&
             (currentUserId == null || senderId == null || currentUserId != senderId)) {
           unawaited(
-            ServerApiService.instance.markDeliveredREST(
+            DeliveryAckService.instance.ackDelivered(
               chatId: chatId,
               messageId: messageId,
             ),
           );
+        }
+
+        final isSilentFlag =
+            m.data['silent']?.toString().toLowerCase() == 'true' ||
+            m.data['muted']?.toString().toLowerCase() == 'true' ||
+            m.data['chat_muted']?.toString().toLowerCase() == 'true';
+        if (isSilentFlag) {
+          debugPrint(
+            '[Push Diagnostic FOREGROUND] Silent/muted push; ACK dispatched, notification suppressed.',
+          );
+          return;
         }
 
         if (currentUserId != null &&
@@ -780,8 +921,8 @@ class PushService {
       _token = await _safeGetFcmToken();
       debugPrint('[Push Diagnostic] FCM Token obtained: $_token');
 
-      if (_token != null) {
-        await _register(_token!);
+      if (_token != null || (_voipToken != null && _voipToken!.isNotEmpty)) {
+        await _register(_token);
       }
 
       await printDiagnostics();
@@ -927,9 +1068,18 @@ class PushService {
         userId: ServerApiService.instance.currentUserId?.toString(),
         baseUrl: baseUrl,
       );
+      if (Platform.isIOS) {
+        try {
+          _apnsEnv ??= await _securityChannel.invokeMethod<String>('getApnsEnvironment');
+          final vt = (await FlutterCallkitIncoming.getDevicePushTokenVoIP())?.toString().trim();
+          if (vt != null && vt.isNotEmpty) {
+            _voipToken = vt;
+          }
+        } catch (_) {}
+      }
       _token ??= await _safeGetFcmToken();
-      if (_token != null) {
-        await _register(_token!);
+      if (_token != null || (_voipToken != null && _voipToken!.isNotEmpty)) {
+        await _register(_token);
       } else {
         debugPrint('[Push Diagnostic WARNING] FCM token still null, starting background retry listener...');
         _startBackgroundTokenRegistration();
@@ -945,7 +1095,7 @@ class PushService {
       attempts++;
       _token ??= await _safeGetFcmToken();
       if (_token != null) {
-        await _register(_token!);
+        await _register(_token);
         timer.cancel();
       } else if (attempts >= 8) {
         timer.cancel();
@@ -965,13 +1115,18 @@ class PushService {
       );
       await updateNativeActiveChatId(null);
       final t = _token ?? await _safeGetFcmToken();
-      if (t != null) {
+      final vt = _voipToken;
+      if ((t != null && t.isNotEmpty) || (vt != null && vt.isNotEmpty)) {
         final jwt = await getAuthToken?.call();
-        if (jwt != null) {
+        if (jwt != null && jwt.isNotEmpty) {
+          final body = <String, dynamic>{
+            if (t != null && t.isNotEmpty) 'token': t,
+            if (Platform.isIOS && vt != null && vt.isNotEmpty) 'voip_token': vt,
+          };
           final res = await http.delete(
             Uri.parse('$baseUrl/devices'),
             headers: _headers(jwt),
-            body: jsonEncode({'token': t}),
+            body: jsonEncode(body),
           );
           debugPrint(
             '[Push Diagnostic] Unregister device token response (${res.statusCode}): ${res.body}',
@@ -980,6 +1135,7 @@ class PushService {
       }
       await _fm.deleteToken();
       _token = null;
+      _voipToken = null;
     } catch (e) {
       debugPrint('[Push Diagnostic ERROR] Unregister on logout error: $e');
     }
@@ -996,7 +1152,7 @@ class PushService {
 
       // 2. Re-register FCM token with updated sound preference
       final t = _token ?? await _safeGetFcmToken();
-      if (t != null) {
+      if (t != null || (_voipToken != null && _voipToken!.isNotEmpty)) {
         await _register(t);
       }
     } catch (e) {
@@ -1004,33 +1160,41 @@ class PushService {
     }
   }
 
-  Future<void> _register(String token) async {
+  Future<void> _register(String? token) async {
+    if ((token == null || token.isEmpty) &&
+        (_voipToken == null || _voipToken!.isEmpty)) {
+      return;
+    }
     try {
       final jwt = await getAuthToken?.call();
       final soundKey = AppPreferences.getNotificationSound();
       final soundFileName = AppPreferences.getNotificationSoundFileName(soundKey);
 
-      debugPrint('[Push Diagnostic] Registering FCM token to server...');
+      debugPrint('[Push Diagnostic] Registering device tokens to server...');
       debugPrint('[Push Diagnostic] Endpoint: $baseUrl/devices');
       debugPrint(
-        '[Push Diagnostic] Platform: ${Platform.isIOS ? 'ios' : 'android'}, Sound: $soundFileName ($soundKey)',
+        '[Push Diagnostic] Platform: ${Platform.isIOS ? 'ios' : 'android'}, Sound: $soundFileName ($soundKey), VoIP: ${_voipToken != null && _voipToken!.isNotEmpty} (env=$_apnsEnv)',
       );
-      debugPrint('[Push Diagnostic] Token: $token');
       if (jwt == null || jwt.isEmpty) {
         debugPrint(
           '[Push Diagnostic WARNING] Cannot register device token: JWT token is NULL or empty.',
         );
         return;
       }
+      final body = <String, dynamic>{
+        if (token != null && token.isNotEmpty) 'token': token,
+        'platform': Platform.isIOS ? 'ios' : 'android',
+        'sound': soundFileName,
+        'sound_key': soundKey,
+        if (Platform.isIOS && _voipToken != null && _voipToken!.isNotEmpty)
+          'voip_token': _voipToken,
+        if (Platform.isIOS && _apnsEnv != null && _apnsEnv!.isNotEmpty)
+          'apns_env': _apnsEnv,
+      };
       final response = await http.post(
         Uri.parse('$baseUrl/devices'),
         headers: _headers(jwt),
-        body: jsonEncode({
-          'token': token,
-          'platform': Platform.isIOS ? 'ios' : 'android',
-          'sound': soundFileName,
-          'sound_key': soundKey,
-        }),
+        body: jsonEncode(body),
       );
       debugPrint(
         '[Push Diagnostic] Device token registration response (${response.statusCode}): ${response.body}',
@@ -1058,17 +1222,20 @@ class PushService {
       '[Push Diagnostic] Opening chat screen from notification data: $data',
     );
     clearAllNotifications();
-    final id = int.tryParse('${data['chat_id'] ?? data['chatHeadId'] ?? ''}');
+    final id = _extractChatIdFromData(data);
 
     if (id != null) {
       _pendingChatId = id;
+      _pendingPushData = Map<String, dynamic>.from(data);
     }
 
     if (_isVaultReady && _vaultContext != null && _vaultContext!.mounted) {
       if (_pendingChatId != null) {
         final chatId = _pendingChatId!;
+        final pushData = _pendingPushData;
         _pendingChatId = null;
-        _navigateToChat(_vaultContext!, chatId);
+        _pendingPushData = null;
+        _navigateToChat(_vaultContext!, chatId, pushData: pushData);
       }
     } else {
       debugPrint(
@@ -1077,11 +1244,45 @@ class PushService {
     }
   }
 
-  Future<void> _navigateToChat(BuildContext context, int chatId) async {
+  Future<void> _navigateToChat(
+    BuildContext context,
+    int chatId, {
+    Map<String, dynamic>? pushData,
+  }) async {
     try {
       if (!context.mounted) return;
       if (ServerApiService.instance.authToken == null) return;
-      if (isChatOpen?.call(chatId) ?? false) return;
+
+      final type = pushData?['type']?.toString().toLowerCase();
+      final isJoinRequest = type == 'group_join_request';
+      final groupNameFromPush = pushData?['group_name']?.toString();
+
+      if (type == 'group_added' || type == 'group_join_approved') {
+        await LocalChatStorage.instance.clearClearedAt(chatId.toString());
+        unawaited(ServerChatManager.instance.syncChats());
+      }
+
+      if (isChatOpen?.call(chatId) ?? false) {
+        if (isJoinRequest && context.mounted) {
+          final conversations = await LocalChatStorage.instance.loadConversations();
+          final existing = conversations.cast<ChatConversation?>().firstWhere(
+                (c) => c?.id == chatId.toString(),
+                orElse: () => null,
+              );
+          if (context.mounted) {
+            Navigator.of(context).push(
+              MaterialPageRoute(
+                builder: (_) => JoinRequestsPage(
+                  chatId: chatId,
+                  groupName:
+                      existing?.name ?? groupNameFromPush ?? 'Group',
+                ),
+              ),
+            );
+          }
+        }
+        return;
+      }
 
       onOpenChat?.call(chatId);
 
@@ -1098,12 +1299,14 @@ class PushService {
         if (serverChat != null) {
           final peer = serverChat.members.firstWhere(
                 (m) => m.id != ServerApiService.instance.currentUserId,
-            orElse: () => serverChat.members.first,
+            orElse: () => serverChat.members.isNotEmpty
+                ? serverChat.members.first
+                : UserModel(id: 0, name: groupNameFromPush ?? 'Group'),
           );
           targetConv = ChatConversation(
             id: serverChat.id.toString(),
             name: serverChat.isGroup
-                ? (serverChat.groupName ?? 'Group')
+                ? (serverChat.groupName ?? groupNameFromPush ?? 'Group')
                 : peer.name,
             avatarUrl: serverChat.isGroup
                 ? (serverChat.groupAvatar ?? '')
@@ -1111,8 +1314,24 @@ class PushService {
             lastMessage: '',
             lastMessageTime: '',
             unreadCount: 0,
-            isOnline: peer.isOnline,
+            isOnline: serverChat.isGroup ? false : peer.isOnline,
+            peerUserId: serverChat.isGroup ? null : peer.id,
             isGroup: serverChat.isGroup,
+            description: serverChat.description,
+            joinMode: serverChat.joinMode,
+            myRole: serverChat.myRole,
+            isCreator: serverChat.isCreator,
+            pendingRequestsCount: serverChat.pendingRequestsCount,
+            messages: const [],
+          );
+        } else if (groupNameFromPush != null && groupNameFromPush.isNotEmpty) {
+          targetConv = ChatConversation(
+            id: chatId.toString(),
+            name: groupNameFromPush,
+            avatarUrl: '',
+            lastMessage: '',
+            lastMessageTime: '',
+            isGroup: true,
             messages: const [],
           );
         }
@@ -1122,13 +1341,24 @@ class PushService {
         if (targetConv.id == 'assistant' || targetConv.id == 'bot') {
           BotChatDetailPage.open(context, conversation: targetConv);
         } else {
+          final conv = targetConv;
           Navigator.of(context).push(
             MaterialPageRoute(
               builder: (context) => VaultEdgePanelWrapper(
-                child: ChatDetailPage(conversation: targetConv!),
+                child: ChatDetailPage(conversation: conv),
               ),
             ),
           );
+          if (isJoinRequest) {
+            Navigator.of(context).push(
+              MaterialPageRoute(
+                builder: (_) => JoinRequestsPage(
+                  chatId: chatId,
+                  groupName: conv.name,
+                ),
+              ),
+            );
+          }
         }
       }
     } catch (e) {

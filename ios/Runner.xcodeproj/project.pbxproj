@@ -16,7 +16,6 @@
 		7884E8682EC3CC0700C636F2 /* SceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */; };
 		7884E8692EC3CC0700C636F3 /* CallIslandWidgetLiveActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7884E86A2EC3CC0400C636F3 /* CallIslandWidgetLiveActivity.swift */; };
 		7884E86B2EC3CC0400C636F4 /* AudioRouteManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7884E86C2EC3CC0400C636F4 /* AudioRouteManager.swift */; };
-		AA9900112233445566770020 /* LiquidGlassTabBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA9900112233445566770021 /* LiquidGlassTabBar.swift */; };
 		78A318202AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage in Frameworks */ = {isa = PBXBuildFile; productRef = 78A3181F2AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage */; };
 		78F123452C89000100000010 /* sound_1.wav in Resources */ = {isa = PBXBuildFile; fileRef = 78F123452C89000100000020 /* sound_1.wav */; };
 		78F123452C89000100000011 /* sound_2.wav in Resources */ = {isa = PBXBuildFile; fileRef = 78F123452C89000100000021 /* sound_2.wav */; };
@@ -30,6 +29,10 @@
 		97C147011CF9000F007C117D /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FF1CF9000F007C117D /* LaunchScreen.storyboard */; };
 		AA9900112233445566770001 /* NotificationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA9900112233445566770004 /* NotificationService.swift */; };
 		AA9900112233445566770002 /* NotificationServiceExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = AA9900112233445566770003 /* NotificationServiceExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		AA9900112233445566770020 /* LiquidGlassTabBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA9900112233445566770021 /* LiquidGlassTabBar.swift */; };
+		AA9900112233445566770022 /* LiquidGlassChatHeader.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA9900112233445566770023 /* LiquidGlassChatHeader.swift */; };
+		AA9900112233445566770024 /* LiquidGlassPopupMenu.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA9900112233445566770025 /* LiquidGlassPopupMenu.swift */; };
+		AA9900112233445566770026 /* LiquidGlassCallHistoryHeader.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA9900112233445566770027 /* LiquidGlassCallHistoryHeader.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -86,7 +89,6 @@
 		7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SceneDelegate.swift; sourceTree = "<group>"; };
 		7884E86A2EC3CC0400C636F3 /* CallIslandWidgetLiveActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CallIslandWidgetLiveActivity.swift; sourceTree = "<group>"; };
 		7884E86C2EC3CC0400C636F4 /* AudioRouteManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioRouteManager.swift; sourceTree = "<group>"; };
-		AA9900112233445566770021 /* LiquidGlassTabBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiquidGlassTabBar.swift; sourceTree = "<group>"; };
 		78E0A7A72DC9AD7400C4905E /* FlutterGeneratedPluginSwiftPackage */ = {isa = PBXFileReference; lastKnownFileType = wrapper; name = FlutterGeneratedPluginSwiftPackage; path = Flutter/ephemeral/Packages/FlutterGeneratedPluginSwiftPackage; sourceTree = "<group>"; };
 		78F123452C89000100000020 /* sound_1.wav */ = {isa = PBXFileReference; lastKnownFileType = audio.wav; path = sound_1.wav; sourceTree = "<group>"; };
 		78F123452C89000100000021 /* sound_2.wav */ = {isa = PBXFileReference; lastKnownFileType = audio.wav; path = sound_2.wav; sourceTree = "<group>"; };
@@ -110,6 +112,10 @@
 		AA9900112233445566770004 /* NotificationService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationService.swift; sourceTree = "<group>"; };
 		AA9900112233445566770005 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		AA9900112233445566770006 /* NotificationServiceExtension.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = NotificationServiceExtension.entitlements; sourceTree = "<group>"; };
+		AA9900112233445566770021 /* LiquidGlassTabBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiquidGlassTabBar.swift; sourceTree = "<group>"; };
+		AA9900112233445566770023 /* LiquidGlassChatHeader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiquidGlassChatHeader.swift; sourceTree = "<group>"; };
+		AA9900112233445566770025 /* LiquidGlassPopupMenu.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiquidGlassPopupMenu.swift; sourceTree = "<group>"; };
+		AA9900112233445566770027 /* LiquidGlassCallHistoryHeader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiquidGlassCallHistoryHeader.swift; sourceTree = "<group>"; };
 		D44631736CC360A62813FBDA /* Pods_RunnerTests.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = Pods_RunnerTests.framework; sourceTree = BUILT_PRODUCTS_DIR; };
 		D5EAACF1A699FF998A125AF4 /* Pods-Runner.profile.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-Runner.profile.xcconfig"; path = "Target Support Files/Pods-Runner/Pods-Runner.profile.xcconfig"; sourceTree = "<group>"; };
 		F6AAE9982BACFA7456157272 /* Pods_Runner.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = Pods_Runner.framework; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -210,6 +216,9 @@
 				7884E86A2EC3CC0400C636F3 /* CallIslandWidgetLiveActivity.swift */,
 				7884E86C2EC3CC0400C636F4 /* AudioRouteManager.swift */,
 				AA9900112233445566770021 /* LiquidGlassTabBar.swift */,
+				AA9900112233445566770023 /* LiquidGlassChatHeader.swift */,
+				AA9900112233445566770025 /* LiquidGlassPopupMenu.swift */,
+				AA9900112233445566770027 /* LiquidGlassCallHistoryHeader.swift */,
 				74858FAD1ED2DC5600515810 /* Runner-Bridging-Header.h */,
 				78F123452C89000100000020 /* sound_1.wav */,
 				78F123452C89000100000021 /* sound_2.wav */,
@@ -525,6 +534,9 @@
 				7884E8692EC3CC0700C636F3 /* CallIslandWidgetLiveActivity.swift in Sources */,
 				7884E86B2EC3CC0400C636F4 /* AudioRouteManager.swift in Sources */,
 				AA9900112233445566770020 /* LiquidGlassTabBar.swift in Sources */,
+				AA9900112233445566770022 /* LiquidGlassChatHeader.swift in Sources */,
+				AA9900112233445566770024 /* LiquidGlassPopupMenu.swift in Sources */,
+				AA9900112233445566770026 /* LiquidGlassCallHistoryHeader.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -632,7 +644,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_ENTITLEMENTS = Runner/Runner.entitlements;
-				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
+				CURRENT_PROJECT_VERSION = 31;
 				DEVELOPMENT_TEAM = MRG558B6WM;
 				ENABLE_BITCODE = NO;
 				INFOPLIST_FILE = Runner/Info.plist;
@@ -829,7 +841,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_ENTITLEMENTS = Runner/Runner.entitlements;
-				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
+				CURRENT_PROJECT_VERSION = 31;
 				DEVELOPMENT_TEAM = MRG558B6WM;
 				ENABLE_BITCODE = NO;
 				INFOPLIST_FILE = Runner/Info.plist;
@@ -859,7 +871,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_ENTITLEMENTS = Runner/Runner.entitlements;
-				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
+				CURRENT_PROJECT_VERSION = 31;
 				DEVELOPMENT_TEAM = MRG558B6WM;
 				ENABLE_BITCODE = NO;
 				INFOPLIST_FILE = Runner/Info.plist;

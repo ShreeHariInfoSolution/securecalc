@@ -1,13 +1,17 @@
 import 'dart:ui';
 
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../../../core/widgets/ios_avatar.dart';
 import '../../domain/entities/chat_conversation.dart';
+import '../../domain/services/attachment_cache_service.dart';
 import '../../domain/services/local_chat_storage.dart';
 import '../../domain/services/presence_store.dart';
+import '../../domain/services/server_api_service.dart';
+import 'ios_liquid_glass_chat_header.dart';
 
 class GlassMenuItem {
   final IconData icon;
@@ -171,6 +175,10 @@ class ChatDetailHeader extends StatelessWidget {
   final bool isBlocked;
   final VoidCallback? onBlockTap;
   final VoidCallback? onUnblockTap;
+  final VoidCallback? onOpenMediaGallery;
+  final VoidCallback? onOpenChatTheme;
+  final VoidCallback? onDisappearingMessages;
+  final VoidCallback? onToggleMute;
 
   const ChatDetailHeader({
     super.key,
@@ -187,12 +195,218 @@ class ChatDetailHeader extends StatelessWidget {
     this.isBlocked = false,
     this.onBlockTap,
     this.onUnblockTap,
+    this.onOpenMediaGallery,
+    this.onOpenChatTheme,
+    this.onDisappearingMessages,
+    this.onToggleMute,
   });
 
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final topPadding = MediaQuery.paddingOf(context).top;
+
+    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.iOS) {
+      return ValueListenableBuilder<List<ChatConversation>>(
+        valueListenable: LocalChatStorage.instance.conversationsNotifier,
+        builder: (context, conversations, _) {
+          final liveConv = conversations.cast<ChatConversation?>().firstWhere(
+                (c) => c?.id == conversation.id,
+                orElse: () => null,
+              );
+
+          final displayChatName =
+              (liveConv != null &&
+                      liveConv.name.isNotEmpty &&
+                      !liveConv.name.startsWith('User #') &&
+                      !liveConv.name.startsWith('Chat #'))
+                  ? liveConv.name
+                  : (chatName.isNotEmpty ? chatName : conversation.name);
+
+          final isGroup = liveConv?.isGroup ?? conversation.isGroup;
+          final displayChatAvatar = isGroup
+              ? (liveConv != null ? liveConv.avatarUrl : chatAvatar)
+              : ((liveConv != null && liveConv.avatarUrl.isNotEmpty)
+                    ? liveConv.avatarUrl
+                    : (chatAvatar.isNotEmpty
+                          ? chatAvatar
+                          : conversation.avatarUrl));
+
+          final resolvedAvatar = resolveAvatarUrl(displayChatAvatar);
+          final cachedOrResolvedAvatar = resolvedAvatar != null
+              ? (AttachmentCacheService.instance
+                      .resolveLocalPathSync(resolvedAvatar) ??
+                  resolvedAvatar)
+              : displayChatAvatar;
+
+          final isCurrentChatLocked =
+              (liveConv?.isLocked == true) || conversation.isLocked;
+
+          final unreadOtherChats = isCurrentChatLocked
+              ? 0
+              : conversations
+                  .where((c) => !c.isLocked && c.id != conversation.id)
+                  .fold<int>(0, (sum, c) => sum + c.unreadCount);
+
+          final effectiveBlocked = liveConv?.isBlocked ?? isBlocked;
+          final effectiveMuted = liveConv?.isMuted ?? conversation.isMuted;
+
+          final menuItems = <IosLiquidGlassChatHeaderMenuItem>[
+            if (onSearchMessages != null)
+              const IosLiquidGlassChatHeaderMenuItem(
+                id: 'search',
+                title: 'Search',
+                sfSymbol: 'magnifyingglass',
+              ),
+            IosLiquidGlassChatHeaderMenuItem(
+              id: 'info',
+              title: conversation.isGroup ? 'Group info' : 'Contact info',
+              sfSymbol: 'info.circle',
+            ),
+            if (onOpenMediaGallery != null)
+              const IosLiquidGlassChatHeaderMenuItem(
+                id: 'media',
+                title: 'Media, links and docs',
+                sfSymbol: 'photo.on.rectangle',
+              ),
+            if (onOpenChatTheme != null)
+              const IosLiquidGlassChatHeaderMenuItem(
+                id: 'theme',
+                title: 'Chat theme',
+                sfSymbol: 'paintpalette',
+              ),
+            if (onDisappearingMessages != null &&
+                (!((liveConv?.isGroup ?? conversation.isGroup)) ||
+                    (liveConv?.isGroupAdmin ?? conversation.isGroupAdmin)))
+              const IosLiquidGlassChatHeaderMenuItem(
+                id: 'disappearing',
+                title: 'Disappearing messages',
+                sfSymbol: 'timer',
+              ),
+            if (onToggleMute != null)
+              IosLiquidGlassChatHeaderMenuItem(
+                id: 'mute',
+                title: effectiveMuted ? 'Unmute' : 'Mute',
+                sfSymbol: effectiveMuted ? 'bell' : 'bell.slash',
+              ),
+            if (!conversation.isGroup &&
+                (effectiveBlocked ? onUnblockTap != null : onBlockTap != null))
+              IosLiquidGlassChatHeaderMenuItem(
+                id: 'block',
+                title: effectiveBlocked ? 'Unblock user' : 'Block user',
+                sfSymbol: effectiveBlocked ? 'lock.open' : 'hand.raised.slash',
+                isDestructive: !effectiveBlocked,
+              ),
+          ];
+
+          final showCalls = !conversation.isGroup &&
+              (onVoiceCallTap != null ||
+                  onVideoCallTap != null ||
+                  onCallTap != null);
+          final showVideo =
+              showCalls && (onVideoCallTap != null || onCallTap != null);
+          final showVoice =
+              showCalls && (onVoiceCallTap != null || onCallTap != null);
+
+          return ValueListenableBuilder<bool>(
+            valueListenable: isPeerTyping,
+            builder: (context, typing, _) {
+              return ValueListenableBuilder<Map<int, PresenceState>>(
+                valueListenable: PresenceStore.instance.presenceNotifier,
+                builder: (context, presenceMap, _) {
+                  return ValueListenableBuilder<bool>(
+                    valueListenable: isPeerOnline,
+                    builder: (context, online, _) {
+                      final presence =
+                          PresenceStore.instance.getPresenceForChat(
+                        peerUserId:
+                            liveConv?.peerUserId ?? conversation.peerUserId,
+                        chatId: liveConv?.id ?? conversation.id,
+                        isGroup: liveConv?.isGroup ?? conversation.isGroup,
+                      );
+
+                      final bool isOnline = presence != null
+                          ? presence.isOnline
+                          : (liveConv?.isOnline ?? online);
+
+                      final String statusText;
+                      final String statusKind;
+
+                      if (typing) {
+                        statusText = 'typing...';
+                        statusKind = 'typing';
+                      } else if (isOnline) {
+                        statusText =
+                            presence?.lastSeenText?.trim().isNotEmpty == true
+                                ? presence!.lastSeenText!.trim()
+                                : 'online';
+                        statusKind = 'online';
+                      } else {
+                        if (presence != null &&
+                            presence.formattedLastSeen().isNotEmpty) {
+                          statusText = presence.formattedLastSeen();
+                        } else {
+                          final savedLastSeenAt =
+                              liveConv?.lastSeenAt ?? conversation.lastSeenAt;
+                          statusText = formatLastSeenTime(savedLastSeenAt);
+                        }
+                        statusKind = statusText.isEmpty ? 'none' : 'offline';
+                      }
+
+                      return IosLiquidGlassChatHeader(
+                        chatName: displayChatName,
+                        avatarPath: cachedOrResolvedAvatar,
+                        authToken: ServerApiService.instance.authToken,
+                        statusText: statusText,
+                        statusKind: statusKind,
+                        unreadCount: unreadOtherChats,
+                        isDark: isDark,
+                        showVideoCall: showVideo,
+                        showVoiceCall: showVoice,
+                        topInset: topPadding,
+                        menuItems: menuItems,
+                        onBackTap: () {
+                          HapticFeedback.lightImpact();
+                          Navigator.pop(context);
+                        },
+                        onVideoCallTap: onVideoCallTap ?? onCallTap,
+                        onVoiceCallTap: onVoiceCallTap ?? onCallTap,
+                        onMenuAction: (actionId) {
+                          switch (actionId) {
+                            case 'search':
+                              onSearchMessages?.call();
+                              break;
+                            case 'info':
+                              onOpenChatInfo();
+                              break;
+                            case 'media':
+                              onOpenMediaGallery?.call();
+                              break;
+                            case 'theme':
+                              onOpenChatTheme?.call();
+                              break;
+                            case 'disappearing':
+                              onDisappearingMessages?.call();
+                              break;
+                            case 'mute':
+                              onToggleMute?.call();
+                              break;
+                            case 'block':
+                              (effectiveBlocked ? onUnblockTap : onBlockTap)
+                                  ?.call();
+                              break;
+                          }
+                        },
+                      );
+                    },
+                  );
+                },
+              );
+            },
+          );
+        },
+      );
+    }
 
     return ValueListenableBuilder<List<ChatConversation>>(
       valueListenable: LocalChatStorage.instance.conversationsNotifier,
@@ -210,10 +424,14 @@ class ChatDetailHeader extends StatelessWidget {
             ? liveConv.name
             : (chatName.isNotEmpty ? chatName : conversation.name);
 
-        final displayChatAvatar =
-            (liveConv != null && liveConv.avatarUrl.isNotEmpty)
-            ? liveConv.avatarUrl
-            : (chatAvatar.isNotEmpty ? chatAvatar : conversation.avatarUrl);
+        final isGroup = liveConv?.isGroup ?? conversation.isGroup;
+        final displayChatAvatar = isGroup
+            ? (liveConv != null ? liveConv.avatarUrl : chatAvatar)
+            : ((liveConv != null && liveConv.avatarUrl.isNotEmpty)
+                  ? liveConv.avatarUrl
+                  : (chatAvatar.isNotEmpty
+                        ? chatAvatar
+                        : conversation.avatarUrl));
 
         final isCurrentChatLocked =
             (liveConv?.isLocked == true) || conversation.isLocked;
@@ -334,18 +552,27 @@ class ChatDetailHeader extends StatelessWidget {
                               return ValueListenableBuilder<bool>(
                                 valueListenable: isPeerOnline,
                                 builder: (context, online, _) {
-                                  final peerId = liveConv?.peerUserId ??
-                                      conversation.peerUserId ??
-                                      (conversation.isGroup ? null : int.tryParse(conversation.id));
-                                  final presence = PresenceStore.instance.getPresence(peerId);
-                                  final isOnline = presence != null ? presence.isOnline : (liveConv?.isOnline ?? online);
+                                  final peerId = isGroup
+                                      ? null
+                                      : (liveConv?.peerUserId ??
+                                          conversation.peerUserId ??
+                                          int.tryParse(conversation.id));
+                                  final presence = isGroup
+                                      ? null
+                                      : PresenceStore.instance.getPresence(peerId);
+                                  final isOnline = isGroup
+                                      ? false
+                                      : (presence != null
+                                          ? presence.isOnline
+                                          : (liveConv?.isOnline ?? online));
 
                                   return IosAvatar(
                                     name: displayChatName,
                                     imagePath: displayChatAvatar,
                                     isOnline: isOnline,
                                     size: 42,
-                                    showOnline: true,
+                                    showOnline: !isGroup,
+                                    isGroup: isGroup,
                                   );
                                 },
                               );

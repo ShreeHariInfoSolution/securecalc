@@ -3,20 +3,26 @@ import 'dart:math' as math;
 import 'dart:ui';
 
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
 import 'package:flutter/services.dart';
+import 'package:securecalc/src/core/config/app_preferences.dart';
 import 'package:securecalc/src/core/theme/app_theme.dart';
 import 'package:securecalc/src/core/utils/app_toast.dart';
+import 'package:securecalc/src/core/widgets/apple_liquid_glass_popup_menu.dart';
 import 'package:securecalc/src/core/widgets/ios_avatar.dart';
 import 'package:securecalc/src/core/widgets/vault_edge_panel_wrapper.dart';
+import 'package:securecalc/src/features/calling/presentation/widgets/ios_liquid_glass_call_history_header.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:securecalc/src/features/chat/domain/entities/chat_conversation.dart';
 import 'package:securecalc/src/features/chat/domain/models/server_models.dart';
+import 'package:securecalc/src/features/chat/domain/services/attachment_cache_service.dart';
 import 'package:securecalc/src/features/chat/domain/services/call_service.dart';
 import 'package:securecalc/src/features/chat/domain/services/local_chat_storage.dart';
 import 'package:securecalc/src/features/chat/domain/services/server_api_service.dart';
 import 'package:securecalc/src/features/chat/presentation/pages/chat_detail_page.dart';
+import 'package:securecalc/src/features/subscription/presentation/widgets/call_limit_dialog.dart';
 
 enum CallHistoryFilter { all, missed }
 
@@ -110,7 +116,7 @@ class CallHistoryViewState extends State<CallHistoryView> {
 
   @override
   void dispose() {
-    _closeGlassMenu();
+    unawaited(AppleLiquidGlassPopupMenu.dismiss());
     _searchController.removeListener(_onSearchChanged);
     _scrollController.removeListener(_onScroll);
     _searchController.dispose();
@@ -349,7 +355,12 @@ class CallHistoryViewState extends State<CallHistoryView> {
       avatar: peerAvatar,
       peerUserId: peerId,
     ).catchError((e) {
-      if (mounted) {
+      if (!mounted) return;
+      if (e is CallException && e.isQuotaExceeded) {
+        CallLimitDialog.show(context, serverMessage: e.message);
+      } else if (e is CallException && e.isCalleeQuotaExceeded) {
+        AppToast.show(e.message, isError: true);
+      } else {
         AppToast.show(AppToast.userFriendlyMessage('$e'), isError: true);
       }
     });
@@ -596,180 +607,77 @@ class CallHistoryViewState extends State<CallHistoryView> {
     );
   }
 
-  OverlayEntry? _currentMenuOverlay;
-
-  void _closeGlassMenu() {
-    _currentMenuOverlay?.remove();
-    _currentMenuOverlay = null;
-  }
-
-  void _showGlassPopupMenu(BuildContext tileContext, CallHistoryModel log, List<ChatConversation> conversations) {
-    _closeGlassMenu();
-
-    final renderBox = tileContext.findRenderObject() as RenderBox?;
-    if (renderBox == null) return;
-    final offset = renderBox.localToGlobal(Offset.zero);
-    final size = renderBox.size;
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-
-    _currentMenuOverlay = OverlayEntry(
-      builder: (overlayContext) => _GlassPopupMenuOverlay(
-        targetOffset: offset,
-        targetSize: size,
-        isDark: isDark,
-        onDismiss: () {
-          _closeGlassMenu();
-        },
-        children: [
-          // 1. Message
-          _buildGlassMenuItem(
-            context: overlayContext,
-            icon: CupertinoIcons.chat_bubble_fill,
-            label: 'Message',
-            showChevron: true,
-            isDark: isDark,
-            onTap: () {
-              _closeGlassMenu();
-              _openMessageThread(log, conversations);
-            },
-          ),
-
-          Divider(
-            height: 1,
-            thickness: 0.6,
-            color: AppTheme.glassBorder(isDark),
-          ),
-
-          // 2. Call
-          _buildGlassMenuItem(
-            context: overlayContext,
-            icon: CupertinoIcons.phone_fill,
-            label: 'Call',
-            showChevron: true,
-            isDark: isDark,
-            onTap: () {
-              _closeGlassMenu();
-              _makeCall(log, conversations, CallType.voice);
-            },
-          ),
-
-          Divider(
-            height: 1,
-            thickness: 0.6,
-            color: AppTheme.glassBorder(isDark),
-          ),
-
-          // 3. Video
-          _buildGlassMenuItem(
-            context: overlayContext,
-            icon: CupertinoIcons.videocam_fill,
-            label: 'Video',
-            showChevron: true,
-            isDark: isDark,
-            onTap: () {
-              _closeGlassMenu();
-              _makeCall(log, conversations, CallType.video);
-            },
-          ),
-
-          Divider(
-            height: 1,
-            thickness: 0.6,
-            color: AppTheme.glassBorder(isDark),
-          ),
-
-          // 4. Select
-          _buildGlassMenuItem(
-            context: overlayContext,
-            icon: CupertinoIcons.checkmark_circle_fill,
-            label: 'Select',
-            showChevron: true,
-            isDark: isDark,
-            onTap: () {
-              _closeGlassMenu();
-              setState(() {
-                _isSelectionMode = true;
-                _selectedIds.add(log.id);
-              });
-            },
-          ),
-
-          Divider(
-            height: 1,
-            thickness: 0.6,
-            color: AppTheme.glassBorder(isDark),
-          ),
-
-          // 5. Delete
-          _buildGlassMenuItem(
-            context: overlayContext,
-            icon: CupertinoIcons.trash,
-            iconColor: const Color(0xFFFF3B30),
-            label: 'Delete',
-            isDestructive: true,
-            isDark: isDark,
-            onTap: () {
-              _closeGlassMenu();
-              _confirmDeleteSingle(log);
-            },
-          ),
-        ],
-      ),
-    );
-
-    Overlay.of(context).insert(_currentMenuOverlay!);
-  }
-
-  Widget _buildGlassMenuItem({
-    required BuildContext context,
-    required IconData icon,
-    Color? iconColor,
-    required String label,
-    required bool isDark,
-    required VoidCallback onTap,
-    bool showChevron = false,
-    bool isDestructive = false,
-  }) {
-    final effectiveIconColor = iconColor ??
-        (isDestructive
-            ? const Color(0xFFFF3B30)
-            : AppTheme.primaryText(isDark));
-
-    return InkWell(
-      onTap: onTap,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-        child: Row(
-          children: [
-            Icon(
-              icon,
-              size: 16,
-              color: effectiveIconColor,
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                label,
-                style: TextStyle(
-                  fontSize: 13.5,
-                  fontWeight: FontWeight.w500,
-                  color: isDestructive
-                      ? const Color(0xFFFF3B30)
-                      : AppTheme.primaryText(isDark),
-                  letterSpacing: -0.2,
-                ),
-              ),
-            ),
-            if (showChevron)
-              Icon(
-                CupertinoIcons.chevron_right,
-                size: 12,
-                color: AppTheme.secondaryText(isDark).withValues(alpha: 0.5),
-              ),
-          ],
+  Future<void> _showGlassPopupMenu(
+    BuildContext tileContext,
+    CallHistoryModel log,
+    List<ChatConversation> conversations,
+  ) async {
+    final selectedId = await AppleLiquidGlassPopupMenu.show(
+      context: context,
+      anchorContext: tileContext,
+      preferredWidth: 215,
+      alignment: AppleGlassMenuAlignment.left,
+      items: const [
+        AppleGlassMenuItem(
+          id: 'message',
+          title: 'Message',
+          sfSymbol: 'bubble.left.fill',
+          icon: CupertinoIcons.chat_bubble_fill,
+          showChevron: true,
         ),
-      ),
+        AppleGlassMenuItem(
+          id: 'call',
+          title: 'Call',
+          sfSymbol: 'phone.fill',
+          icon: CupertinoIcons.phone_fill,
+          showChevron: true,
+        ),
+        AppleGlassMenuItem(
+          id: 'video',
+          title: 'Video',
+          sfSymbol: 'video.fill',
+          icon: CupertinoIcons.videocam_fill,
+          showChevron: true,
+        ),
+        AppleGlassMenuItem(
+          id: 'select',
+          title: 'Select',
+          sfSymbol: 'checkmark.circle',
+          icon: CupertinoIcons.checkmark_circle,
+          dividerBefore: true,
+        ),
+        AppleGlassMenuItem(
+          id: 'delete',
+          title: 'Delete',
+          sfSymbol: 'trash',
+          icon: CupertinoIcons.trash,
+          isDestructive: true,
+          dividerBefore: true,
+        ),
+      ],
     );
+
+    if (!mounted || selectedId == null) return;
+    switch (selectedId) {
+      case 'message':
+        _openMessageThread(log, conversations);
+        break;
+      case 'call':
+        _makeCall(log, conversations, CallType.voice);
+        break;
+      case 'video':
+        _makeCall(log, conversations, CallType.video);
+        break;
+      case 'select':
+        setState(() {
+          _isSelectionMode = true;
+          _selectedIds.add(log.id);
+        });
+        break;
+      case 'delete':
+        _confirmDeleteSingle(log);
+        break;
+    }
   }
 
   // ─── Call Log Tile Builder ──────────────────────────────────────────────────
@@ -1034,10 +942,102 @@ class CallHistoryViewState extends State<CallHistoryView> {
     );
   }
 
+  Widget _buildIosTitleAndSearch(bool isDark) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'Calls',
+            style: TextStyle(
+              fontSize: 34,
+              fontWeight: FontWeight.w800,
+              color: AppTheme.primaryText(isDark),
+              letterSpacing: -0.8,
+              height: 1.12,
+            ),
+          ),
+          const SizedBox(height: 10),
+          Container(
+            height: 40,
+            padding: const EdgeInsets.symmetric(horizontal: 13),
+            decoration: BoxDecoration(
+              color: isDark
+                  ? const Color(0xFF2C2C2E)
+                  : const Color(0xFFE9E9EF),
+              borderRadius: BorderRadius.circular(20),
+              border: Border.all(
+                color: isDark
+                    ? Colors.white.withValues(alpha: 0.06)
+                    : Colors.black.withValues(alpha: 0.04),
+                width: 0.6,
+              ),
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  CupertinoIcons.search,
+                  size: 18,
+                  color: AppTheme.secondaryText(isDark),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: TextField(
+                    controller: _searchController,
+                    textCapitalization: TextCapitalization.sentences,
+                    textInputAction: TextInputAction.search,
+                    style: TextStyle(
+                      fontSize: 15.5,
+                      color: AppTheme.primaryText(isDark),
+                    ),
+                    decoration: InputDecoration(
+                      hintText: 'Search',
+                      hintStyle: TextStyle(
+                        fontSize: 15.5,
+                        color: AppTheme.secondaryText(isDark),
+                      ),
+                      border: InputBorder.none,
+                      isDense: true,
+                      contentPadding: EdgeInsets.zero,
+                    ),
+                  ),
+                ),
+                ValueListenableBuilder<TextEditingValue>(
+                  valueListenable: _searchController,
+                  builder: (context, value, _) {
+                    if (value.text.isEmpty) {
+                      return const SizedBox.shrink();
+                    }
+                    return GestureDetector(
+                      onTap: () {
+                        HapticFeedback.selectionClick();
+                        _searchController.clear();
+                      },
+                      child: Padding(
+                        padding: const EdgeInsets.only(left: 6),
+                        child: Icon(
+                          CupertinoIcons.clear_thick_circled,
+                          size: 18,
+                          color: AppTheme.secondaryText(isDark),
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final topPadding = MediaQuery.paddingOf(context).top;
+    final isIos = !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
 
     return ValueListenableBuilder<List<ChatConversation>>(
       valueListenable: LocalChatStorage.instance.conversationsNotifier,
@@ -1063,37 +1063,57 @@ class CallHistoryViewState extends State<CallHistoryView> {
         final allFilteredSelected = filteredLogs.isNotEmpty &&
             _selectedIds.containsAll(filteredLogs.map((e) => e.id));
 
+        final currentUser = ServerApiService.instance.currentUser;
+        final rawUserName = (currentUser?.name.trim().isNotEmpty == true)
+            ? currentUser!.name.trim()
+            : AppPreferences.getDisplayName();
+        final rawAvatar = currentUser?.avatarUrl ?? AppPreferences.getProfileImagePath();
+        final resolvedAvatarUrl = resolveAvatarUrl(rawAvatar);
+        final cachedOrResolvedAvatar = resolvedAvatarUrl != null
+            ? (AttachmentCacheService.instance.resolveLocalPathSync(resolvedAvatarUrl) ??
+                resolvedAvatarUrl)
+            : rawAvatar;
+
         return Stack(
           children: [
             CustomScrollView(
               controller: _scrollController,
+              keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
               physics: const BouncingScrollPhysics(
                 parent: AlwaysScrollableScrollPhysics(),
               ),
               slivers: [
-                // Glass persistent header with title, delete/multi-select actions & segment filter
-                SliverPersistentHeader(
-                  pinned: true,
-                  delegate: _CallHistoryHeaderDelegate(
-                    topPadding: topPadding,
-                    isDark: isDark,
-                    filter: _filter,
-                    searchController: _searchController,
-                    isSelectionMode: _isSelectionMode,
-                    selectedCount: _selectedIds.length,
-                    totalCount: filteredLogs.length,
-                    missedCount: missedCount,
-                    allFilteredSelected: allFilteredSelected,
-                    onFilterChanged: (f) => setState(() => _filter = f),
-                    onRefresh: loadCallHistory,
-                    onToggleSelectionMode: _toggleSelectionMode,
-                    onSelectAllToggle: () => _selectAll(filteredLogs),
-                    onClearAllTap: _confirmClearAll,
+                if (isIos) ...[
+                  SliverToBoxAdapter(
+                    child: SizedBox(height: topPadding + 56),
                   ),
-                ),
-
-                // Pull to Refresh
-                CupertinoSliverRefreshControl(onRefresh: loadCallHistory),
+                  CupertinoSliverRefreshControl(onRefresh: loadCallHistory),
+                  SliverToBoxAdapter(
+                    child: _buildIosTitleAndSearch(isDark),
+                  ),
+                ] else ...[
+                  // Android persistent header (kept as-is)
+                  SliverPersistentHeader(
+                    pinned: true,
+                    delegate: _CallHistoryHeaderDelegate(
+                      topPadding: topPadding,
+                      isDark: isDark,
+                      filter: _filter,
+                      searchController: _searchController,
+                      isSelectionMode: _isSelectionMode,
+                      selectedCount: _selectedIds.length,
+                      totalCount: filteredLogs.length,
+                      missedCount: missedCount,
+                      allFilteredSelected: allFilteredSelected,
+                      onFilterChanged: (f) => setState(() => _filter = f),
+                      onRefresh: loadCallHistory,
+                      onToggleSelectionMode: _toggleSelectionMode,
+                      onSelectAllToggle: () => _selectAll(filteredLogs),
+                      onClearAllTap: _confirmClearAll,
+                    ),
+                  ),
+                  CupertinoSliverRefreshControl(onRefresh: loadCallHistory),
+                ],
 
                 // Call log items
                 if (_isLoading)
@@ -1187,6 +1207,45 @@ class CallHistoryViewState extends State<CallHistoryView> {
                   ),
               ],
             ),
+
+            // Floating Native iOS 26 Liquid Glass Call History Header (Edit | All/Missed | Filter)
+            if (isIos)
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                child: IosLiquidGlassCallHistoryHeader(
+                  filter: _filter == CallHistoryFilter.missed ? 'missed' : 'all',
+                  isDark: isDark,
+                  isSelectionMode: _isSelectionMode,
+                  selectedCount: _selectedIds.length,
+                  totalCount: _callLogs.length,
+                  missedCount: missedCount,
+                  allFilteredSelected: allFilteredSelected,
+                  userName: rawUserName,
+                  avatarPath: cachedOrResolvedAvatar,
+                  authToken: ServerApiService.instance.authToken,
+                  topInset: topPadding,
+                  onFilterChanged: (next) {
+                    setState(() {
+                      _filter = next == 'missed'
+                          ? CallHistoryFilter.missed
+                          : CallHistoryFilter.all;
+                    });
+                  },
+                  onSelectModeRequested: () {
+                    if (!_isSelectionMode && _callLogs.isNotEmpty) {
+                      setState(() {
+                        _isSelectionMode = true;
+                        _selectedIds.clear();
+                      });
+                    }
+                  },
+                  onClearAllRequested: _confirmClearAll,
+                  onSelectAllToggle: () => _selectAll(filteredLogs),
+                  onDoneSelection: _toggleSelectionMode,
+                ),
+              ),
 
             // Selection Mode Bottom Floating Delete Action Bar
             if (_isSelectionMode)
@@ -1736,8 +1795,8 @@ class AppleSlideToDelete extends StatefulWidget {
 
 class _AppleSlideToDeleteState extends State<AppleSlideToDelete>
     with SingleTickerProviderStateMixin {
-  static const double _bubble = 56.0;
-  static const double _gap = 8.0;
+  static const double _bubble = 54.0;
+  static const double _gap = 10.0;
   static const double _openOffset = _bubble + _gap;
 
   late final AnimationController _c; // value = how far the row is dragged (px)
@@ -1838,7 +1897,7 @@ class _AppleSlideToDeleteState extends State<AppleSlideToDelete>
         builder: (context, child) {
           final o = math.max(0.0, _c.value);
           final progress = (o / _openOffset).clamp(0.0, 1.0);
-          // Circle at rest, stretches into a pill on long swipe
+          // Circle at rest, smoothly stretches into a capsule pill on deeper swipe
           final bubbleWidth = o <= _openOffset
               ? _bubble
               : (o - _gap).clamp(_bubble, w - 32);
@@ -1856,12 +1915,11 @@ class _AppleSlideToDeleteState extends State<AppleSlideToDelete>
                     child: Opacity(
                       opacity: progress,
                       child: Transform.scale(
-                        scale: 0.6 + 0.4 * progress,
+                        scale: 0.45 + 0.55 * progress,
                         alignment: Alignment.centerRight,
                         child: _GlassDeleteBubble(
                           width: bubbleWidth,
                           height: _bubble,
-                          showLabel: bubbleWidth > 130,
                           onTap: _triggerDelete,
                         ),
                       ),
@@ -1886,17 +1944,15 @@ class _AppleSlideToDeleteState extends State<AppleSlideToDelete>
   }
 }
 
-/// Red liquid-glass delete bubble
+/// Apple iOS 26 red liquid-glass delete bubble that stretches into a pill
 class _GlassDeleteBubble extends StatelessWidget {
   final double width;
   final double height;
-  final bool showLabel;
   final VoidCallback onTap;
 
   const _GlassDeleteBubble({
     required this.width,
     required this.height,
-    required this.showLabel,
     required this.onTap,
   });
 
@@ -1904,6 +1960,11 @@ class _GlassDeleteBubble extends StatelessWidget {
   Widget build(BuildContext context) {
     const red = Color(0xFFFF3B30);
     final radius = BorderRadius.circular(height / 2);
+    final double stretchProgress =
+        ((width - height) / 110.0).clamp(0.0, 1.0).toDouble();
+    final double iconLeft =
+        (lerpDouble((width - 22.0) / 2.0, 22.0, stretchProgress) ?? 22.0)
+            .clamp(16.0, math.max(16.0, width - 38.0));
 
     return GestureDetector(
       onTap: onTap,
@@ -1914,72 +1975,62 @@ class _GlassDeleteBubble extends StatelessWidget {
           borderRadius: radius,
           boxShadow: [
             BoxShadow(
-              color: red.withValues(alpha: 0.35),
-              blurRadius: 16,
-              offset: const Offset(0, 6),
+              color: red.withValues(alpha: 0.34),
+              blurRadius: 14,
+              offset: const Offset(0, 5),
             ),
           ],
         ),
         child: ClipRRect(
           borderRadius: radius,
           child: BackdropFilter(
-            filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+            filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
             child: Container(
               decoration: BoxDecoration(
                 borderRadius: radius,
                 gradient: LinearGradient(
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
                   colors: [
-                    red.withValues(alpha: 0.88),
-                    const Color(0xFFD70015).withValues(alpha: 0.78),
+                    const Color(0xFFFF453A).withValues(alpha: 0.96),
+                    red.withValues(alpha: 0.94),
                   ],
                 ),
                 border: Border.all(
-                  color: Colors.white.withValues(alpha: 0.35),
+                  color: Colors.white.withValues(alpha: 0.36),
                   width: 0.8,
                 ),
               ),
               child: Stack(
                 children: [
-                  // glossy highlight on the top half
                   Positioned(
                     top: 0,
                     left: 0,
                     right: 0,
-                    height: height * 0.5,
+                    height: height * 0.45,
                     child: DecoratedBox(
                       decoration: BoxDecoration(
                         gradient: LinearGradient(
                           begin: Alignment.topCenter,
                           end: Alignment.bottomCenter,
                           colors: [
-                            Colors.white.withValues(alpha: 0.35),
+                            Colors.white.withValues(alpha: 0.28),
                             Colors.white.withValues(alpha: 0.0),
                           ],
                         ),
                       ),
                     ),
                   ),
-                  Center(
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const Icon(CupertinoIcons.trash_fill,
-                            color: Colors.white, size: 22),
-                        if (showLabel) ...[
-                          const SizedBox(width: 8),
-                          const Text(
-                            'Delete',
-                            maxLines: 1,
-                            style: TextStyle(
-                              color: Colors.white,
-                              fontWeight: FontWeight.w700,
-                              fontSize: 15,
-                            ),
-                          ),
-                        ],
-                      ],
+                  Positioned(
+                    left: iconLeft,
+                    top: 0,
+                    bottom: 0,
+                    child: const Center(
+                      child: Icon(
+                        CupertinoIcons.trash_fill,
+                        color: Colors.white,
+                        size: 22,
+                      ),
                     ),
                   ),
                 ],
@@ -1998,14 +2049,12 @@ class _GlassPill extends StatefulWidget {
   final bool isDark;
   final VoidCallback onTap;
   final Widget child;
-  final EdgeInsets padding;
 
   const _GlassPill({
     required this.tint,
     required this.isDark,
     required this.onTap,
     required this.child,
-    this.padding = const EdgeInsets.symmetric(horizontal: 13, vertical: 7),
   });
 
   @override
@@ -2045,7 +2094,7 @@ class _GlassPillState extends State<_GlassPill> {
             child: BackdropFilter(
               filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
               child: Container(
-                padding: widget.padding,
+                padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 7),
                 decoration: BoxDecoration(
                   borderRadius: radius,
                   gradient: LinearGradient(
@@ -2067,152 +2116,6 @@ class _GlassPillState extends State<_GlassPill> {
           ),
         ),
       ),
-    );
-  }
-}
-
-/// Animated position-anchored Glass Popup Menu Overlay
-class _GlassPopupMenuOverlay extends StatefulWidget {
-  final Offset targetOffset;
-  final Size targetSize;
-  final bool isDark;
-  final VoidCallback onDismiss;
-  final List<Widget> children;
-
-  const _GlassPopupMenuOverlay({
-    required this.targetOffset,
-    required this.targetSize,
-    required this.isDark,
-    required this.onDismiss,
-    required this.children,
-  });
-
-  @override
-  State<_GlassPopupMenuOverlay> createState() => _GlassPopupMenuOverlayState();
-}
-
-class _GlassPopupMenuOverlayState extends State<_GlassPopupMenuOverlay>
-    with SingleTickerProviderStateMixin {
-  late AnimationController _animController;
-  late Animation<double> _scaleAnim;
-  late Animation<double> _fadeAnim;
-
-  @override
-  void initState() {
-    super.initState();
-    _animController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 180),
-    );
-    _scaleAnim = CurvedAnimation(
-      parent: _animController,
-      curve: Curves.easeOutCubic,
-    );
-    _fadeAnim = CurvedAnimation(
-      parent: _animController,
-      curve: Curves.easeOut,
-    );
-    _animController.forward();
-  }
-
-  @override
-  void dispose() {
-    _animController.dispose();
-    super.dispose();
-  }
-
-  void _dismiss() async {
-    await _animController.reverse();
-    widget.onDismiss();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final screenSize = MediaQuery.of(context).size;
-    const menuWidth = 195.0;
-    const estimatedMenuHeight = 200.0;
-
-    bool positionBelow = true;
-    double top = widget.targetOffset.dy + widget.targetSize.height + 4;
-    if (top + estimatedMenuHeight > screenSize.height - 80) {
-      top = widget.targetOffset.dy - estimatedMenuHeight - 4;
-      positionBelow = false;
-    }
-
-    // Position on the left side (aligned with left margin of the held item)
-    double left = widget.targetOffset.dx + 16;
-    if (left + menuWidth > screenSize.width - 16) {
-      left = screenSize.width - menuWidth - 16;
-    }
-    if (left < 16) left = 16;
-
-    return Stack(
-      children: [
-        // Transparent Barrier - Tap anywhere outside to dismiss cleanly
-        Positioned.fill(
-          child: GestureDetector(
-            onTap: _dismiss,
-            behavior: HitTestBehavior.translucent,
-            child: Container(color: Colors.transparent),
-          ),
-        ),
-
-        // Pop Menu anchored on the left side directly under the held item
-        Positioned(
-          top: top,
-          left: left,
-          width: menuWidth,
-          child: AnimatedBuilder(
-            animation: _animController,
-            builder: (context, child) {
-              return Transform.scale(
-                scale: 0.85 + (0.15 * _scaleAnim.value),
-                alignment: positionBelow ? Alignment.topLeft : Alignment.bottomLeft,
-                child: Opacity(
-                  opacity: _fadeAnim.value,
-                  child: Material(
-                    color: Colors.transparent,
-                    child: ClipRRect(
-                      borderRadius: BorderRadius.circular(16),
-                      child: BackdropFilter(
-                        filter: ImageFilter.blur(sigmaX: 25, sigmaY: 25),
-                        child: Container(
-                          decoration: BoxDecoration(
-                            color: widget.isDark
-                                ? const Color(0xD9252528)
-                                : Colors.white.withValues(alpha: 0.86),
-                            borderRadius: BorderRadius.circular(16),
-                            border: Border.all(
-                              color: widget.isDark
-                                  ? const Color(0x33FFFFFF)
-                                  : const Color(0x22000000),
-                              width: 0.5,
-                            ),
-                            boxShadow: [
-                              BoxShadow(
-                                color: Colors.black.withValues(
-                                  alpha: widget.isDark ? 0.30 : 0.10,
-                                ),
-                                blurRadius: 16,
-                                spreadRadius: 0,
-                                offset: const Offset(0, 4),
-                              ),
-                            ],
-                          ),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: widget.children,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              );
-            },
-          ),
-        ),
-      ],
     );
   }
 }

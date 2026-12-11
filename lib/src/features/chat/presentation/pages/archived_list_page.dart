@@ -1,5 +1,6 @@
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:securecalc/src/core/theme/app_theme.dart';
 import 'package:securecalc/src/core/widgets/vault_edge_panel_wrapper.dart';
 
@@ -22,7 +23,7 @@ class ArchivedListPage extends StatelessWidget {
       barrierLabel: 'Dismiss',
       barrierColor: Colors.transparent,
       transitionDuration: Duration.zero,
-      pageBuilder: (dialogContext, _, __) {
+      pageBuilder: (dialogContext, _, _) {
         return ChatPeekPreviewDialog(
           conversation: conv,
           originRect: origin,
@@ -118,6 +119,7 @@ class ArchivedListPage extends StatelessWidget {
                     final rect = box != null
                         ? (box.localToGlobal(Offset.zero) & box.size)
                         : Rect.zero;
+                    HapticFeedback.mediumImpact();
                     _showPeekPreview(context, conv, rect);
                   },
                   child: ConversationTile(

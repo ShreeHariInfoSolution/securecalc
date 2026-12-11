@@ -8,8 +8,11 @@ import 'core/theme/app_theme.dart';
 import 'core/theme/font_size_controller.dart';
 import 'core/theme/theme_controller.dart';
 import 'core/utils/keyboard_dismiss_observer.dart';
+import 'features/auth/presentation/pages/device_bootstrap_page.dart';
 import 'features/calculator/presentation/pages/calculator_page.dart';
+import 'features/chat/domain/services/call_kit_service.dart';
 import 'features/chat/domain/services/call_service.dart';
+import 'features/chat/domain/services/outgoing_message_queue_service.dart';
 import 'features/chat/domain/services/push_service.dart';
 import 'features/chat/domain/services/server_api_service.dart';
 import 'features/chat/domain/services/server_chat_manager.dart';
@@ -18,6 +21,10 @@ import 'features/chat/presentation/widgets/global_call_overlay.dart';
 
 /// Global key to access root navigator state from lifecycle events.
 final GlobalKey<NavigatorState> navigatorKey = GlobalKey<NavigatorState>();
+
+/// Global route observer used to detect screen transitions away from top-level pages.
+final RouteObserver<ModalRoute<void>> appRouteObserver =
+    RouteObserver<ModalRoute<void>>();
 
 /// Root application widget disguised as a Calculator app.
 class SynqChatApp extends StatefulWidget {
@@ -37,11 +44,33 @@ class _SynqChatAppState extends State<SynqChatApp> with WidgetsBindingObserver {
     _securityChannel.setMethodCallHandler((call) async {
       if (call.method == 'onScreenshot') {
         _handleScreenshotTaken();
+      } else if (call.method == 'onNativeCallEnded') {
+        if (CallService.instance.state != CallState.idle) {
+          unawaited(CallService.instance.hangUp());
+        }
+      } else if (call.method == 'onNativeCallHoldChanged') {
+        final args = call.arguments is Map ? Map<String, dynamic>.from(call.arguments as Map) : {};
+        final isOnHold = args['isOnHold'] == true;
+        if (CallService.instance.state != CallState.idle) {
+          unawaited(CallService.instance.handleNativeHoldChanged(isOnHold, fromCallKit: true));
+        }
+      } else if (call.method == 'onNativeCallMuteChanged') {
+        final args = call.arguments is Map ? Map<String, dynamic>.from(call.arguments as Map) : {};
+        final isMuted = args['isMuted'] == true;
+        if (CallService.instance.state != CallState.idle) {
+          CallService.instance.handleNativeMuteChanged(isMuted);
+        }
+      } else if (call.method == 'onNativeCallAccepted') {
+        final args = call.arguments is Map
+            ? Map<String, dynamic>.from(call.arguments as Map)
+            : <String, dynamic>{};
+        return CallKitService.instance.handleNativeAcceptedCall(args);
       }
     });
   }
 
   void _handleScreenshotTaken() {
+    CallService.instance.allowOverlayOverCalculator = false;
     hideKeyboardNow();
     _lockToCalculator();
   }
@@ -50,8 +79,18 @@ class _SynqChatAppState extends State<SynqChatApp> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       unawaited(PushService.instance.clearBadge());
+      if (CallService.instance.state == CallState.active ||
+          CallService.instance.state == CallState.connecting) {
+        unawaited(CallService.instance.retryVideoTrackIfNeeded());
+        if (!CallService.instance.isOnHold) {
+          unawaited(CallService.instance.reapplyRoute());
+        }
+      }
       if (ServerApiService.instance.authToken != null) {
         SocketChatService.instance.connect();
+        OutgoingMessageQueueService.instance.onConnectivityChanged(
+          isLikelyOnline: true,
+        );
         unawaited(ServerChatManager.instance.syncChats());
       }
       return;
@@ -62,7 +101,8 @@ class _SynqChatAppState extends State<SynqChatApp> with WidgetsBindingObserver {
     // UNLESS a call is currently active or ringing.
     if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
       AppPreferences.isPickerActive = false;
-      if (CallService.instance.state != CallState.idle) {
+      if (CallService.instance.state != CallState.idle ||
+          AppPreferences.isPresentingExternalOverlay) {
         return;
       }
       _lockToCalculator();
@@ -70,7 +110,8 @@ class _SynqChatAppState extends State<SynqChatApp> with WidgetsBindingObserver {
     }
 
     if (state == AppLifecycleState.inactive) {
-      if (CallService.instance.state != CallState.idle) {
+      if (CallService.instance.state != CallState.idle ||
+          AppPreferences.isPresentingExternalOverlay) {
         return;
       }
       if (!AppPreferences.isChangingSettings) {
@@ -90,7 +131,9 @@ class _SynqChatAppState extends State<SynqChatApp> with WidgetsBindingObserver {
             transitionDuration: Duration.zero,
             reverseTransitionDuration: Duration.zero,
             pageBuilder: (context, animation, secondaryAnimation) {
-              return const CalculatorPage();
+              return AppPreferences.isDeviceReadyLocally
+                  ? const CalculatorPage()
+                  : const DeviceBootstrapPage();
             },
           ),
           (route) => false,
@@ -101,7 +144,9 @@ class _SynqChatAppState extends State<SynqChatApp> with WidgetsBindingObserver {
 
   @override
   void dispose() {
-    CallService.instance.hangUp();
+    if (CallService.instance.state != CallState.idle) {
+      CallService.instance.hangUp();
+    }
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -116,7 +161,7 @@ class _SynqChatAppState extends State<SynqChatApp> with WidgetsBindingObserver {
           builder: (context, themeMode, child) {
             return MaterialApp(
               navigatorKey: navigatorKey,
-              navigatorObservers: [KeyboardDismissObserver()],
+              navigatorObservers: [KeyboardDismissObserver(), appRouteObserver],
               title: 'Calculator',
               debugShowCheckedModeBanner: false,
               theme: AppTheme.lightTheme,
@@ -129,7 +174,9 @@ class _SynqChatAppState extends State<SynqChatApp> with WidgetsBindingObserver {
                   child: GlobalCallOverlay(child: child!),
                 );
               },
-              home: const CalculatorPage(),
+              home: AppPreferences.isDeviceReadyLocally
+                  ? const CalculatorPage()
+                  : const DeviceBootstrapPage(),
             );
           },
         );

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_callkit_incoming/entities/android_params.dart';
@@ -27,9 +28,11 @@ String formatCallUuid(dynamic rawCallId) {
 class CallKitService {
   CallKitService._();
   static final CallKitService instance = CallKitService._();
+  static const MethodChannel _securityChannel = MethodChannel('com.shis.securecalc/security');
 
   final Set<String> _processedCallIds = {};
   bool _listenerInitialized = false;
+  void Function(String token)? onVoipTokenUpdated;
 
   void _handleCallAccept(int callId, Map<String, dynamic> extra) {
     if (CallService.instance.callId == callId &&
@@ -44,11 +47,26 @@ class CallKitService {
     final rawType = extra['call_type']?.toString() ?? extra['type']?.toString();
     final isVideo = rawType == 'video' || rawType == '1' || extra['type'] == 1;
     final callerName = extra['caller_name']?.toString() ?? extra['nameCaller']?.toString() ?? 'Contact';
+    final callerAvatar = (extra['avatar'] ?? extra['caller_avatar'])?.toString() ?? '';
 
     debugPrint('[CallKit] Processing call acceptance for callId: $callId (isVideo: $isVideo)');
 
+    CallService.instance.allowOverlayOverCalculator = true;
+
     // Connect socket immediately
     SocketChatService.instance.connect();
+
+    if (CallService.instance.callId == callId &&
+        CallService.instance.state == CallState.incomingRinging) {
+      if (callerAvatar.isNotEmpty && CallService.instance.peerAvatar.isEmpty) {
+        CallService.instance.peerAvatar = callerAvatar;
+      }
+      CallService.instance.setMinimized(false);
+      unawaited(CallService.instance.acceptCall().catchError((e) {
+        debugPrint('[CallKit] acceptCall failed: $e');
+      }));
+      return;
+    }
 
     // Setup call service for incoming background accept
     CallService.instance.setupIncomingFromBackground(
@@ -57,13 +75,44 @@ class CallKitService {
       callerId: callerId,
       callType: isVideo ? CallType.video : CallType.voice,
       callerName: callerName,
+      callerAvatar: callerAvatar,
     );
 
     // Ensure call screen is shown full screen
     CallService.instance.setMinimized(false);
 
     // Trigger acceptance
-    unawaited(CallService.instance.acceptCall());
+    unawaited(CallService.instance.acceptCall().catchError((e) {
+      debugPrint('[CallKit] acceptCall failed: $e');
+    }));
+  }
+
+  int? _parseCallId(dynamic raw) {
+    if (raw == null) return null;
+    final str = raw.toString().trim();
+    if (str.isEmpty) return null;
+    final direct = int.tryParse(str);
+    if (direct != null && direct > 0) return direct;
+    final uuidMatch = RegExp(
+      r'^00000000-0000-0000-0000-([0-9a-fA-F]{12})$',
+    ).firstMatch(str);
+    if (uuidMatch != null) {
+      final decoded = int.tryParse(uuidMatch.group(1)!, radix: 16);
+      if (decoded != null && decoded > 0) return decoded;
+    }
+    return null;
+  }
+
+  bool handleNativeAcceptedCall(Map<String, dynamic> rawArgs) {
+    final extra = rawArgs['extra'] is Map
+        ? Map<String, dynamic>.from(rawArgs['extra'] as Map)
+        : rawArgs;
+    final callId = _parseCallId(
+      extra['call_id'] ?? extra['callId'] ?? rawArgs['call_id'] ?? rawArgs['callId'] ?? rawArgs['id'],
+    );
+    if (callId == null) return false;
+    _handleCallAccept(callId, extra);
+    return true;
   }
 
   void _handleCallStart(Map<String, dynamic> extra) {
@@ -96,25 +145,54 @@ class CallKitService {
     }
   }
 
+  Future<bool> _tryProcessActiveCalls() async {
+    final calls = await FlutterCallkitIncoming.activeCalls();
+    if (calls is List && calls.isNotEmpty) {
+      for (final call in calls) {
+        if (call is Map) {
+          final isAccepted = call['isAccepted'] == true || call['accepted'] == true;
+          final extra = call['extra'] is Map
+              ? Map<String, dynamic>.from(call['extra'] as Map)
+              : Map<String, dynamic>.from(call);
+          final callId = _parseCallId(extra['call_id'] ?? extra['callId'] ?? call['id']);
+
+          if (callId != null && isAccepted) {
+            debugPrint('[CallKit] Found initial active accepted call on cold start: $callId');
+            _handleCallAccept(callId, extra);
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  Future<bool> _tryConsumeNativePendingAcceptedCall() async {
+    if (!Platform.isIOS && !Platform.isAndroid) return false;
+    final pending = await _securityChannel.invokeMethod<dynamic>('consumePendingAcceptedCall');
+    if (pending is Map) {
+      final raw = Map<String, dynamic>.from(pending);
+      if (handleNativeAcceptedCall(raw)) {
+        debugPrint('[CallKit] Processed native pending accepted call on cold start');
+        return true;
+      }
+    }
+    return false;
+  }
+
   Future<void> checkAndProcessInitialCall() async {
     try {
-      final calls = await FlutterCallkitIncoming.activeCalls();
-      if (calls is List && calls.isNotEmpty) {
-        for (final call in calls) {
-          if (call is Map) {
-            final isAccepted = call['isAccepted'] == true || call['accepted'] == true;
-            final extra = call['extra'] is Map
-                ? Map<String, dynamic>.from(call['extra'] as Map)
-                : Map<String, dynamic>.from(call);
-            final rawCallId = extra['call_id'] ?? extra['callId'] ?? call['id'];
-            final callId = int.tryParse(rawCallId?.toString() ?? '');
+      if (await _tryProcessActiveCalls()) return;
+      if (await _tryConsumeNativePendingAcceptedCall()) return;
 
-            if (callId != null && isAccepted) {
-              debugPrint('[CallKit] Found initial active accepted call on cold start: $callId');
-              _handleCallAccept(callId, extra);
-              break;
-            }
-          }
+      // On Android, TransparentActivity launches MainActivity concurrently with
+      // sending the broadcast that persists isAccepted in SharedPreferences.
+      // Re-check briefly in case the receiver finished right after initial launch.
+      if (Platform.isAndroid) {
+        await Future.delayed(const Duration(milliseconds: 350));
+        if (CallService.instance.state == CallState.idle) {
+          if (await _tryProcessActiveCalls()) return;
+          await _tryConsumeNativePendingAcceptedCall();
         }
       }
     } catch (e) {
@@ -135,10 +213,17 @@ class CallKitService {
           ? Map<String, dynamic>.from(body['extra'] as Map)
           : body;
 
-      final rawCallId = extra['call_id'] ?? extra['callId'] ?? body['id'];
-      final callId = int.tryParse(rawCallId?.toString() ?? '');
+      final callId = _parseCallId(extra['call_id'] ?? extra['callId'] ?? body['id']);
 
       switch (event.event) {
+        case Event.actionDidUpdateDevicePushTokenVoip:
+          final voipToken = (body['deviceTokenVoIP'] ?? body['token'])?.toString().trim();
+          if (voipToken != null && voipToken.isNotEmpty) {
+            debugPrint('[CallKit] VoIP token received via event (len=${voipToken.length})');
+            onVoipTokenUpdated?.call(voipToken);
+          }
+          break;
+
         case Event.actionCallAccept:
           debugPrint('[CallKit] Call accepted by user for callId: $callId');
           if (callId != null) {
@@ -172,16 +257,36 @@ class CallKitService {
         case Event.actionCallEnded:
         case Event.actionCallTimeout:
           debugPrint('[CallKit] Call ended/timed out for callId: $callId');
-          if (callId != null &&
-              CallService.instance.callId == callId &&
+          if (_matchesActiveCall(callId, body['id']) &&
               CallService.instance.state != CallState.idle) {
             unawaited(CallService.instance.hangUp());
           }
           break;
 
+        case Event.actionCallToggleHold:
+          final isOnHold = body['isOnHold'] == true;
+          debugPrint('[CallKit] CallKit toggle hold=$isOnHold for callId: $callId');
+          if (_matchesActiveCall(callId, body['id']) &&
+              CallService.instance.state != CallState.idle) {
+            unawaited(CallService.instance.handleNativeHoldChanged(isOnHold, fromCallKit: true));
+          }
+          break;
+
+        case Event.actionCallToggleMute:
+          final isMuted = body['isMuted'] == true;
+          debugPrint('[CallKit] CallKit toggle mute=$isMuted for callId: $callId');
+          if (_matchesActiveCall(callId, body['id']) &&
+              CallService.instance.state != CallState.idle) {
+            CallService.instance.handleNativeMuteChanged(isMuted);
+          }
+          break;
+
         case Event.actionCallToggleAudioSession:
-          debugPrint('[CallKit] Audio session toggle event received for callId: $callId');
-          unawaited(CallService.instance.reapplyRoute());
+          final isActivate = body['isActivate'] != false;
+          debugPrint('[CallKit] Audio session toggle event received (isActivate=$isActivate) for callId: $callId');
+          if (isActivate) {
+            unawaited(CallService.instance.reapplyRoute());
+          }
           break;
 
         default:
@@ -190,6 +295,17 @@ class CallKitService {
     });
 
     unawaited(checkAndProcessInitialCall());
+  }
+
+  bool _matchesActiveCall(int? parsedCallId, dynamic bodyId) {
+    final activeId = CallService.instance.callId;
+    if (activeId == null) return false;
+    if (parsedCallId != null && parsedCallId == activeId) return true;
+    final bodyIdStr = bodyId?.toString().trim().toLowerCase() ?? '';
+    if (bodyIdStr.isNotEmpty && bodyIdStr == formatCallUuid(activeId).toLowerCase()) {
+      return true;
+    }
+    return false;
   }
 
   Future<void> showIncomingCall({
@@ -205,6 +321,25 @@ class CallKitService {
       debugPrint('[CallKit] Skipping duplicate incoming call show for callUuid: $callUuid');
       return;
     }
+
+    try {
+      final activeCalls = await FlutterCallkitIncoming.activeCalls();
+      if (activeCalls is List) {
+        final alreadyActive = activeCalls.any((c) {
+          if (c is Map) {
+            final idStr = c['id']?.toString().toLowerCase();
+            return idStr == callUuid.toLowerCase();
+          }
+          return false;
+        });
+        if (alreadyActive) {
+          debugPrint('[CallKit] Incoming call already active for callUuid=$callUuid; skipping duplicate show');
+          _processedCallIds.add(callUuid);
+          return;
+        }
+      }
+    } catch (_) {}
+
     _processedCallIds.add(callUuid);
 
     // Keep cache reasonable size
@@ -230,6 +365,7 @@ class CallKitService {
         'caller_id': callerId,
         'caller_name': callerName,
         'call_type': callType,
+        'avatar': avatar ?? '',
       },
       android: const AndroidParams(
         isCustomNotification: false,
@@ -252,7 +388,7 @@ class CallKitService {
         supportsHolding: true,
         supportsGrouping: true,
         supportsUngrouping: true,
-        ringtonePath: '',
+        ringtonePath: 'sound_1.wav',
       ),
     );
 
@@ -325,7 +461,7 @@ class CallKitService {
         supportsHolding: true,
         supportsGrouping: true,
         supportsUngrouping: true,
-        ringtonePath: '',
+        ringtonePath: 'sound_1.wav',
       ),
     );
 
@@ -352,8 +488,33 @@ class CallKitService {
         await FlutterCallkitIncoming.setCallConnected(callUuid);
         debugPrint('[CallKit] Set call connected for callUuid: $callUuid');
       }
+      if (Platform.isIOS) {
+        try {
+          await _securityChannel.invokeMethod('setFallbackCallConnected', {
+            'callId': int.tryParse(callId?.toString() ?? ''),
+          });
+        } catch (_) {}
+      }
     } catch (e) {
       debugPrint('[CallKit ERROR] Failed to set CallKit call connected: $e');
+    }
+  }
+
+  Future<void> setCallOnHold(dynamic callId, bool isOnHold) async {
+    try {
+      final callUuid = formatCallUuid(callId);
+      if (Platform.isIOS && callUuid.isNotEmpty) {
+        await FlutterCallkitIncoming.holdCall(callUuid, isOnHold: isOnHold);
+        try {
+          await _securityChannel.invokeMethod('setFallbackCallHold', {
+            'callId': int.tryParse(callId?.toString() ?? ''),
+            'isOnHold': isOnHold,
+          });
+        } catch (_) {}
+        debugPrint('[CallKit] Set CallKit hold=$isOnHold for callUuid: $callUuid');
+      }
+    } catch (e) {
+      debugPrint('[CallKit ERROR] Failed to set CallKit hold: $e');
     }
   }
 
@@ -364,6 +525,13 @@ class CallKitService {
         await FlutterCallkitIncoming.endCall(callUuid);
       }
       await FlutterCallkitIncoming.endAllCalls();
+      if (Platform.isIOS) {
+        try {
+          await _securityChannel.invokeMethod('endFallbackCall', {
+            'callId': int.tryParse(callId?.toString() ?? ''),
+          });
+        } catch (_) {}
+      }
       debugPrint('[CallKit] Ended CallKit for callUuid: $callUuid');
     } catch (e) {
       debugPrint('[CallKit ERROR] Failed to end CallKit call: $e');
@@ -373,6 +541,11 @@ class CallKitService {
   Future<void> clearAll() async {
     try {
       await FlutterCallkitIncoming.endAllCalls();
+      if (Platform.isIOS) {
+        try {
+          await _securityChannel.invokeMethod('endFallbackCall', {'callId': null});
+        } catch (_) {}
+      }
       _processedCallIds.clear();
     } catch (_) {}
   }

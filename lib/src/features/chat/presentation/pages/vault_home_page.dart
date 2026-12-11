@@ -1,10 +1,14 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:securecalc/src/core/config/app_preferences.dart';
 import 'package:securecalc/src/core/widgets/shake_panic_wrapper.dart';
 import 'package:securecalc/src/core/widgets/vault_edge_panel_wrapper.dart';
 import 'package:securecalc/src/features/calculator/presentation/pages/calculator_page.dart';
 import 'package:securecalc/src/features/calling/domain/services/device_identity_service.dart';
 import 'package:securecalc/src/features/chat/domain/services/server_api_service.dart';
+import 'package:securecalc/src/features/subscription/domain/services/ad_manager_service.dart';
+import 'package:securecalc/src/features/subscription/domain/services/subscription_service.dart';
 
 import '../../domain/services/deeplink/deep_link_handler.dart';
 import '../../domain/services/push_service.dart';
@@ -46,13 +50,16 @@ class _VaultHomePageState extends State<VaultHomePage> {
       });
 
       try {
-        final deviceId = await DeviceIdentityService.instance.getDeviceId();
-        debugPrint('====== DEVICE LOGIN ATTEMPT ======');
-        debugPrint('Device ID: $deviceId');
-        debugPrint('==================================');
-        if (deviceId.isNotEmpty) {
-          await ServerApiService.instance.deviceLogin(deviceId);
-          await ServerChatManager.instance.init();
+        // Silent fallback re-login ONLY when device is already registered locally
+        if (AppPreferences.isDeviceReadyLocally) {
+          final deviceId = await DeviceIdentityService.instance.getDeviceId();
+          if (deviceId.isNotEmpty) {
+            await ServerApiService.instance.deviceLogin(
+              deviceId,
+              overwriteLocalPin: false,
+            );
+            await ServerChatManager.instance.init();
+          }
         }
       } catch (e) {
         debugPrint('Device login failed: $e');
@@ -63,6 +70,11 @@ class _VaultHomePageState extends State<VaultHomePage> {
           });
           DeepLinkHandler.instance.init(context);
           PushService.instance.initVault(context);
+          AdManagerService.instance.setVaultActive(
+            isUnlocked: true,
+            isDuressMode: widget.isDuressMode,
+          );
+          unawaited(SubscriptionService.instance.refreshStatus());
         }
       }
     } else {
@@ -70,12 +82,21 @@ class _VaultHomePageState extends State<VaultHomePage> {
       if (mounted) {
         DeepLinkHandler.instance.init(context);
         PushService.instance.initVault(context);
+        AdManagerService.instance.setVaultActive(
+          isUnlocked: true,
+          isDuressMode: widget.isDuressMode,
+        );
+        unawaited(SubscriptionService.instance.refreshStatus());
       }
     }
   }
 
   @override
   void dispose() {
+    AdManagerService.instance.setVaultActive(
+      isUnlocked: false,
+      isDuressMode: widget.isDuressMode,
+    );
     DeepLinkHandler.instance.dispose();
     PushService.instance.disposeVault();
     super.dispose();

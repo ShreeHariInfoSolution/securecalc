@@ -81,6 +81,7 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="https" android:host="realragnardev-dotcom.github.io" android:pathPrefix="/deep" />
+                <data android:scheme="https" android:host="realragnardev-dotcom.github.io" android:pathPrefix="/join" />
             </intent-filter>
         </activity>
         <!-- Enable FCM Auto Init -->
@@ -110,6 +111,11 @@
                 <action android:name="com.google.android.c2dm.intent.RECEIVE" />
             </intent-filter>
         </receiver>
+
+        <!-- AdMob App ID -->
+        <meta-data
+            android:name="com.google.android.gms.ads.APPLICATION_ID"
+            android:value="ca-app-pub-8370441946348769~8033826580" />
 
         <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->

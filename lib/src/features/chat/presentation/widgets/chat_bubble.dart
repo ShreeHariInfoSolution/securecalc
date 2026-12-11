@@ -133,6 +133,9 @@ class ChatBubble extends StatefulWidget {
   final VoidCallback? onVoiceCallTap;
   final VoidCallback? onVideoCallTap;
   final VoidCallback? onFailedTap;
+  final VoidCallback? onResendTap;
+  final VoidCallback? onDiscardFailedTap;
+  final String? failedErrorText;
   final String? status;
   final String? id;
   final bool showTail;
@@ -153,6 +156,9 @@ class ChatBubble extends StatefulWidget {
     this.onToggleStarMessage,
     this.onDeleteMessage,
     this.onFailedTap,
+    this.onResendTap,
+    this.onDiscardFailedTap,
+    this.failedErrorText,
     required this.message,
     required this.isMe,
     required this.timestamp,
@@ -1089,8 +1095,9 @@ class _ChatBubbleState extends State<ChatBubble>
   }
 
   String _getDeliveryStatusText() {
-    if ((widget.status ?? '').toLowerCase() == 'failed') return 'Not sent';
     final s = (widget.status ?? '').toLowerCase().trim();
+    if (s == 'failed') return 'Not sent';
+    if (s == 'queued') return 'Waiting for network...';
     if (s == 'sending' || (widget.id != null && widget.id!.startsWith('local_'))) {
       return 'Sending...';
     }
@@ -1111,7 +1118,9 @@ class _ChatBubbleState extends State<ChatBubble>
           size: 14, color: Color(0xFFFF453A));
     }
 
-    if (s == 'sending' || (widget.id != null && widget.id!.startsWith('local_'))) {
+    if (s == 'sending' ||
+        s == 'queued' ||
+        (widget.id != null && widget.id!.startsWith('local_'))) {
       return Icon(
         Icons.access_time_rounded,
         size: 12,
@@ -1521,9 +1530,109 @@ class _ChatBubbleState extends State<ChatBubble>
                     overrideTextColor: Colors.white70,
                   ),
                 ),
+                if (widget.isMe &&
+                    (widget.status ?? '').toLowerCase().trim() == 'failed')
+                  _buildFailedStatusBar(context, isDark),
               ],
             ),
           ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildFailedStatusBar(BuildContext context, bool isDark) {
+    final errorLabel = (widget.failedErrorText != null &&
+            widget.failedErrorText!.trim().isNotEmpty)
+        ? widget.failedErrorText!.trim()
+        : 'Not sent';
+    final resendAction = widget.onResendTap ?? widget.onFailedTap;
+
+    return Padding(
+      padding: const EdgeInsets.only(top: 5, right: 6),
+      child: Wrap(
+        alignment: WrapAlignment.end,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 8,
+        runSpacing: 4,
+        children: [
+          GestureDetector(
+            onTap: widget.onFailedTap ?? resendAction,
+            behavior: HitTestBehavior.opaque,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(
+                  Icons.error_outline_rounded,
+                  size: 14,
+                  color: Color(0xFFFF453A),
+                ),
+                const SizedBox(width: 4),
+                Text(
+                  errorLabel,
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                    color: Color(0xFFFF453A),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (resendAction != null)
+            GestureDetector(
+              onTap: () {
+                HapticFeedback.lightImpact();
+                resendAction();
+              },
+              behavior: HitTestBehavior.opaque,
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 9,
+                  vertical: 3.5,
+                ),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFFF453A).withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: const Color(0xFFFF453A).withValues(alpha: 0.45),
+                    width: 0.8,
+                  ),
+                ),
+                child: const Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.refresh_rounded,
+                      size: 13,
+                      color: Color(0xFFFF453A),
+                    ),
+                    SizedBox(width: 4),
+                    Text(
+                      'Resend',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w700,
+                        color: Color(0xFFFF453A),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          if (widget.onDiscardFailedTap != null)
+            GestureDetector(
+              onTap: () {
+                HapticFeedback.selectionClick();
+                widget.onDiscardFailedTap!();
+              },
+              behavior: HitTestBehavior.opaque,
+              child: Icon(
+                Icons.delete_outline_rounded,
+                size: 16,
+                color: isDark ? Colors.white54 : Colors.black45,
+              ),
+            ),
         ],
       ),
     );
@@ -2957,26 +3066,30 @@ class _ChatBubbleState extends State<ChatBubble>
                         fontSize: 11,
                         fontWeight: FontWeight.w600)),
               ),
-            GroupedPhotoGrid(
-              groupedImages: widget.groupedImages!,
-              chatId: widget.chatId,
-              isMe: widget.isMe,
-              timestamp: widget.timestamp,
-              isRead: widget.isRead,
-              isDelivered: widget.isDelivered,
-              status: widget.status,
-              isEdited: widget.isEdited,
-              isSaved: widget.isSaved,
-              isForwarded: widget.isForwarded,
-              isSelectionMode: widget.isSelectionMode,
-              isSelected: widget.isSelected,
-              onToggleSelect: widget.onToggleSelect,
-              onShowMessageActions: widget.onShowMessageActions,
-              showTail: widget.showTail,
-              onReplyToMessage: widget.onReplyToMessage,
-              replyPreview:
-                  hasReplyQuote ? _buildReplyPreview(isDark, textColor) : null,
-              caption: hasCaption ? _buildMediaCaption(isDark, textColor) : null,
+            Align(
+              alignment:
+                  widget.isMe ? Alignment.centerRight : Alignment.centerLeft,
+              child: GroupedPhotoGrid(
+                groupedImages: widget.groupedImages!,
+                chatId: widget.chatId,
+                isMe: widget.isMe,
+                timestamp: widget.timestamp,
+                isRead: widget.isRead,
+                isDelivered: widget.isDelivered,
+                status: widget.status,
+                isEdited: widget.isEdited,
+                isSaved: widget.isSaved,
+                isForwarded: widget.isForwarded,
+                isSelectionMode: widget.isSelectionMode,
+                isSelected: widget.isSelected,
+                onToggleSelect: widget.onToggleSelect,
+                onShowMessageActions: widget.onShowMessageActions,
+                showTail: widget.showTail,
+                onReplyToMessage: widget.onReplyToMessage,
+                replyPreview:
+                    hasReplyQuote ? _buildReplyPreview(isDark, textColor) : null,
+                caption: hasCaption ? _buildMediaCaption(isDark, textColor) : null,
+              ),
             ),
           ],
         ),
@@ -3227,7 +3340,7 @@ class _ChatBubbleState extends State<ChatBubble>
 
     final bool failedText = widget.isMe &&
         (widget.status ?? '').toLowerCase() == 'failed' &&
-        !hasMedia; // attachments keep their own retry overlay
+        (!hasMedia || _isAudio); // photo/video/doc keep their own retry overlay
 
     final Widget bubbleBody = AnimatedContainer(
       duration: const Duration(milliseconds: 250),
@@ -3383,29 +3496,7 @@ class _ChatBubbleState extends State<ChatBubble>
             curve: Curves.easeOut,
             alignment: Alignment.topRight,
             child: failedText
-                ? GestureDetector(
-                    onTap: widget.onFailedTap,
-                    behavior: HitTestBehavior.opaque,
-                    child: const Padding(
-                      padding: EdgeInsets.only(top: 3, right: 6),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(Icons.error_outline_rounded,
-                              size: 14, color: Color(0xFFFF453A)),
-                          SizedBox(width: 4),
-                          Text(
-                            'Not sent · Tap to retry',
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              fontWeight: FontWeight.w600,
-                              color: Color(0xFFFF453A),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  )
+                ? _buildFailedStatusBar(context, isDark)
                 : (widget.isMe && widget.showDeliveryStatus)
                     ? Padding(
                         padding: const EdgeInsets.only(top: 2, right: 6),
@@ -3516,9 +3607,18 @@ class GroupedPhotoGrid extends StatelessWidget {
   // ---------- status / time ----------
   Widget _buildGroupStatusTick() {
     final st = (status ?? '').toLowerCase();
+    final failed = st == 'failed' ||
+        groupedImages.any((m) => m.status.toLowerCase() == 'failed');
+    if (failed) {
+      return const Icon(Icons.error_outline_rounded,
+          size: 12, color: Color(0xFFFF453A));
+    }
     final sending = st == 'sending' ||
+        st == 'queued' ||
         groupedImages.any((m) =>
-            m.status.toLowerCase() == 'sending' || m.id.startsWith('local_'));
+            m.status.toLowerCase() == 'sending' ||
+            m.status.toLowerCase() == 'queued' ||
+            m.id.startsWith('local_'));
     final read = !sending &&
         (st == 'read' || st == 'seen' ||
             (isRead && groupedImages.every((m) =>

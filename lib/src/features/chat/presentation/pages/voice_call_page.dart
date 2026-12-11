@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
 
 import '../../../../core/utils/app_toast.dart';
 import '../../../../core/widgets/ios_avatar.dart';
+import '../../../subscription/presentation/widgets/call_quota_countdown_pill.dart';
 import '../../domain/services/call_service.dart';
 
 class VoiceCallPage extends StatefulWidget {
@@ -82,6 +83,8 @@ class _VoiceCallPageState extends State<VoiceCallPage>
   String _statusText() {
     final reason = _callService.endReasonMessage;
     if (reason != null && reason.isNotEmpty) return reason;
+    if (_callService.isOnHold) return 'On Hold';
+    if (_callService.isRemoteOnHold) return '${_callService.peerName} placed call on hold';
     switch (_callService.state) {
       case CallState.outgoingRinging:
         return 'Calling…';
@@ -195,6 +198,13 @@ class _VoiceCallPageState extends State<VoiceCallPage>
               child: Column(
                 children: [
                   _buildTopBar(),
+                  const SizedBox(height: 8),
+                  CallQuotaCountdownPill(
+                    callService: _callService,
+                    compact: true,
+                  ),
+                  const SizedBox(height: 6),
+                  CallQuotaWarningBanner(callService: _callService),
                   Expanded(child: _buildAvatarSection()),
                   _buildControlPanel(orb, endOrb, bottomPad),
                 ],
@@ -311,7 +321,7 @@ class _VoiceCallPageState extends State<VoiceCallPage>
                     style: TextStyle(
                       color: ended
                           ? const Color(0xFFFF5A52)
-                          : (_callService.networkQuality == CallNetworkQuality.poor
+                          : ((_callService.isOnHold || _callService.isRemoteOnHold || _callService.networkQuality == CallNetworkQuality.poor)
                               ? const Color(0xFFFF9F0A)
                               : Colors.white.withValues(alpha: 0.7)),
                       fontSize: 15,
@@ -336,7 +346,7 @@ class _VoiceCallPageState extends State<VoiceCallPage>
       builder: (context, c) {
         final avatar = (c.maxHeight * 0.55).clamp(100.0, 210.0).toDouble();
         final stageSize = avatar * 1.7;
-        final ringIntensity = _isEnded
+        final ringIntensity = (_isEnded || _callService.isOnHold)
             ? 0.0
             : (_isActive ? 0.35 : 1.0);
 
@@ -456,54 +466,125 @@ class _VoiceCallPageState extends State<VoiceCallPage>
                         color: Colors.white.withValues(alpha: 0.10),
                       ),
                     ),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Row(
-                          children: [
-                            Expanded(
-                              child: _ControlButton(
-                                size: orb,
-                                icon: CupertinoIcons.videocam_fill,
-                                label: 'Video',
-                                enabled: _isActive,
-                                onTap: _callService.requestVideoCallUpgrade,
+                    child: _callService.isOnHold
+                        ? Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFFFF9F0A).withValues(alpha: 0.16),
+                                  borderRadius: BorderRadius.circular(16),
+                                  border: Border.all(
+                                    color: const Color(0xFFFF9F0A).withValues(alpha: 0.45),
+                                  ),
+                                ),
+                                child: const Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      CupertinoIcons.pause_fill,
+                                      color: Color(0xFFFF9F0A),
+                                      size: 14,
+                                    ),
+                                    SizedBox(width: 6),
+                                    Text(
+                                      'Call on Hold',
+                                      style: TextStyle(
+                                        color: Color(0xFFFF9F0A),
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ],
+                                ),
                               ),
-                            ),
-                            Expanded(
-                              child: _ControlButton(
-                                size: orb,
-                                icon: _speakerIcon(),
-                                label: _speakerLabel(),
-                                active: _isSpeakerActive(),
-                                onTap: _handleSpeakerTap,
+                              const SizedBox(height: 10),
+                              Text(
+                                'Paused due to another call.\nTap Unhold to resume audio on this call.',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  color: Colors.white.withValues(alpha: 0.72),
+                                  fontSize: 13,
+                                  height: 1.35,
+                                ),
                               ),
-                            ),
-                            Expanded(
-                              child: _ControlButton(
-                                size: orb,
-                                icon: _callService.micOn
-                                    ? CupertinoIcons.mic_fill
-                                    : CupertinoIcons.mic_slash_fill,
-                                label: _callService.micOn ? 'Mute' : 'Unmute',
-                                active: !_callService.micOn,
-                                onTap: _callService.toggleMute,
+                              const SizedBox(height: 18),
+                              Padding(
+                                padding: const EdgeInsets.symmetric(horizontal: 12),
+                                child: _SheetButton(
+                                  label: _callService.isUnholding ? 'Resuming…' : 'Unhold',
+                                  icon: _callService.isUnholding ? null : CupertinoIcons.play_fill,
+                                  background: const Color(0xFF25D366),
+                                  foreground: Colors.white,
+                                  glow: true,
+                                  onTap: _callService.isUnholding
+                                      ? () {}
+                                      : () async {
+                                          await _callService.unholdCall();
+                                        },
+                                ),
                               ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 18),
-                        _ControlButton(
-                          size: endOrb,
-                          icon: CupertinoIcons.phone_down_fill,
-                          label: 'End',
-                          danger: true,
-                          onTap: () async {
-                            await _callService.hangUp();
-                          },
-                        ),
-                      ],
-                    ),
+                              const SizedBox(height: 16),
+                              _ControlButton(
+                                size: endOrb,
+                                icon: CupertinoIcons.phone_down_fill,
+                                label: 'End',
+                                danger: true,
+                                onTap: () async {
+                                  await _callService.hangUp();
+                                },
+                              ),
+                            ],
+                          )
+                        : Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: _ControlButton(
+                                      size: orb,
+                                      icon: CupertinoIcons.videocam_fill,
+                                      label: 'Video',
+                                      enabled: _isActive,
+                                      onTap: _callService.requestVideoCallUpgrade,
+                                    ),
+                                  ),
+                                  Expanded(
+                                    child: _ControlButton(
+                                      size: orb,
+                                      icon: _speakerIcon(),
+                                      label: _speakerLabel(),
+                                      active: _isSpeakerActive(),
+                                      onTap: _handleSpeakerTap,
+                                    ),
+                                  ),
+                                  Expanded(
+                                    child: _ControlButton(
+                                      size: orb,
+                                      icon: _callService.micOn
+                                          ? CupertinoIcons.mic_fill
+                                          : CupertinoIcons.mic_slash_fill,
+                                      label: _callService.micOn ? 'Mute' : 'Unmute',
+                                      active: !_callService.micOn,
+                                      onTap: _callService.toggleMute,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 18),
+                              _ControlButton(
+                                size: endOrb,
+                                icon: CupertinoIcons.phone_down_fill,
+                                label: 'End',
+                                danger: true,
+                                onTap: () async {
+                                  await _callService.hangUp();
+                                },
+                              ),
+                            ],
+                          ),
                   ),
                 ),
               ),

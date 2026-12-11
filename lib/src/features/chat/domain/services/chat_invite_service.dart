@@ -4,10 +4,23 @@ import 'local_chat_storage.dart';
 import 'server_api_service.dart';
 import 'server_chat_manager.dart';
 
-/// The single QR/link/text format accepted when starting a direct chat.
+/// The QR/link/text formats accepted when starting a direct chat or joining a group.
 class ChatInvite {
   static String forUser(int userId) =>
       'securecalc://chat?target_id=$userId&v=1';
+
+  static String forGroupCode(String code) =>
+      'securecalc://join?code=${Uri.encodeQueryComponent(code)}&v=1';
+
+  static bool _isSupportedUri(Uri uri) {
+    if (uri.scheme == 'securecalc') {
+      return uri.host == 'chat' || uri.host == 'join';
+    }
+    if (uri.scheme == 'https' && uri.host == 'realragnardev-dotcom.github.io') {
+      return true;
+    }
+    return false;
+  }
 
   /// Accepts the app link, its HTTPS fallback, or a plain numeric user ID.
   static int? targetUserIdFrom(String value) {
@@ -17,13 +30,33 @@ class ChatInvite {
     if (bareId != null && bareId > 0) return bareId;
 
     final uri = Uri.tryParse(input);
-    if (uri == null) return null;
-    final isAppLink = uri.scheme == 'securecalc' && uri.host == 'chat';
-    final isFallbackLink =
-        uri.scheme == 'https' && uri.host == 'realragnardev-dotcom.github.io';
-    if (!isAppLink && !isFallbackLink) return null;
+    if (uri == null || !_isSupportedUri(uri)) return null;
     final targetId = int.tryParse(uri.queryParameters['target_id'] ?? '');
     return targetId != null && targetId > 0 ? targetId : null;
+  }
+
+  /// Extracts a group invite `code` from `securecalc://join?code=...` or
+  /// `https://realragnardev-dotcom.github.io/join?code=...` (or `/deep/?code=...`).
+  static String? groupInviteCodeFrom(String value) {
+    final input = value.trim();
+    if (input.isEmpty) return null;
+    final uri = Uri.tryParse(input);
+    if (uri == null || !_isSupportedUri(uri)) return null;
+    if (uri.scheme == 'securecalc' && uri.host != 'join') return null;
+    final code = uri.queryParameters['code']?.trim();
+    return (code != null && code.isNotEmpty) ? code : null;
+  }
+
+  /// Detects legacy `group_id=` links that lack an invite `code=`.
+  static bool isOutdatedGroupInvite(String value) {
+    final input = value.trim();
+    if (input.isEmpty) return false;
+    final uri = Uri.tryParse(input);
+    if (uri == null || !_isSupportedUri(uri)) return false;
+    final hasCode = (uri.queryParameters['code']?.trim() ?? '').isNotEmpty;
+    final hasGroupId =
+        (uri.queryParameters['group_id']?.trim() ?? '').isNotEmpty;
+    return !hasCode && hasGroupId;
   }
 }
 

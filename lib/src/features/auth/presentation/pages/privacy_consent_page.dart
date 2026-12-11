@@ -108,7 +108,7 @@ class _PrivacyConsentPageState extends State<PrivacyConsentPage> {
                             iconColor: Colors.amber.shade700,
                             title: 'Calculator Disguise & Panic Switch',
                             subtitle:
-                                'Operates as a fully working calculator. Access the vault by entering your passcode ("1234="). Shake device anytime to return to calculator.',
+                                'Operates as a fully working calculator. Access the vault by entering your secret passcode. Shake device anytime to return to calculator.',
                             isDark: isDark,
                           ),
                           _buildDivider(isDark),
