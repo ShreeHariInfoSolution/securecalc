@@ -8,7 +8,9 @@ import 'package:securecalc/src/core/utils/app_toast.dart';
 import 'package:securecalc/src/core/widgets/ios_avatar.dart';
 import 'package:securecalc/src/features/calculator/presentation/pages/calculator_page.dart';
 import 'package:securecalc/src/features/chat/domain/entities/chat_conversation.dart';
+import 'package:securecalc/src/features/chat/domain/services/call_service.dart';
 import 'package:securecalc/src/features/chat/domain/services/local_chat_storage.dart';
+import 'package:securecalc/src/features/chat/domain/services/socket_chat_service.dart';
 import 'package:securecalc/src/features/chat/presentation/pages/chat_detail_page.dart';
 import 'package:securecalc/src/features/chat/presentation/pages/conversation_list_page.dart';
 import 'package:securecalc/src/features/chat/presentation/pages/secret_settings_page.dart';
@@ -612,6 +614,9 @@ class _VaultEdgePanelWrapperState extends State<VaultEdgePanelWrapper>
                                       onTap: () {
                                         FocusManager.instance.primaryFocus?.unfocus();
                                         _closePanel();
+                                        SocketChatService.instance.isDuressModeActive = false;
+                                        CallService.instance.isCalculatorVisibleNotifier.value = true;
+                                        SocketChatService.instance.disconnectIfNotAllowed();
                                         Navigator.of(context, rootNavigator: true)
                                             .pushAndRemoveUntil(
                                           PageRouteBuilder(

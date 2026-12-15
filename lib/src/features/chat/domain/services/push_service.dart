@@ -27,6 +27,7 @@ import 'delivery_ack_service.dart';
 import 'local_chat_storage.dart';
 import 'call_kit_service.dart';
 import 'call_service.dart';
+import 'notification_readiness_service.dart';
 import 'socket_chat_service.dart';
 import 'package:securecalc/src/features/chat/domain/models/server_models.dart';
 import 'package:securecalc/src/features/chat/domain/services/server_api_service.dart';
@@ -39,6 +40,15 @@ const AndroidNotificationChannel _channel = AndroidNotificationChannel(
   'chat', // must match default_notification_channel_id in AndroidManifest
   'Messages',
   importance: Importance.high,
+);
+
+const AndroidNotificationChannel _incomingCallsChannel =
+    AndroidNotificationChannel(
+  'incoming_calls',
+  'Incoming Calls',
+  description: 'Incoming voice and video call alerts',
+  importance: Importance.max,
+  playSound: true,
 );
 
 bool _localReady = false;
@@ -131,11 +141,11 @@ Future<void> _ensureLocalInit({
     },
     onDidReceiveBackgroundNotificationResponse: notificationTapBackground,
   );
-  await _local
+  final androidLocal = _local
       .resolvePlatformSpecificImplementation<
-      AndroidFlutterLocalNotificationsPlugin
-  >()
-      ?.createNotificationChannel(_channel);
+          AndroidFlutterLocalNotificationsPlugin>();
+  await androidLocal?.createNotificationChannel(_channel);
+  await androidLocal?.createNotificationChannel(_incomingCallsChannel);
   _localReady = true;
   if (onTap != null) {
     _onTapRegistered = true;
@@ -520,36 +530,8 @@ Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
     return;
   }
 
-  try {
-    await Firebase.initializeApp(
-      options: DefaultFirebaseOptions.currentPlatform,
-    );
-  } catch (e) {
-    debugPrint('[Push Diagnostic BACKGROUND] Firebase init exception: $e');
-  }
-
-  try {
-    await AppPreferences.init();
-  } catch (e) {
-    debugPrint('[Push Diagnostic BACKGROUND] AppPreferences init exception: $e');
-  }
-
-  try {
-    await LocalChatStorage.instance.init();
-  } catch (e) {
-    debugPrint('[Push Diagnostic BACKGROUND] LocalChatStorage init exception: $e');
-  }
-
-  // Show local notification FIRST for data-only pushes so slow network never delays the banner.
-  if (message.notification == null) {
-    await _ensureLocalInit();
-    await _showLocal(message);
-  } else {
-    debugPrint('[Push Diagnostic BACKGROUND] Message has notification payload. Handled natively by OS.');
-  }
-
-  // Automatically report message as delivered via REST API in background
-  // (runs even for muted/silent/notification-payload pushes).
+  // 2. Automatically report message as delivered via REST API FIRST
+  //    (runs before any notification plugin initialization/UI, even if OS notifications are blocked).
   try {
     final isGroupNotification =
         type == 'group_added' ||
@@ -600,6 +582,48 @@ Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
   } catch (e) {
     debugPrint('[Push Diagnostic BACKGROUND] Delivery status update exception: $e');
   }
+
+  // 3. Skip local notification work when Android OS notifications are disabled
+  if (message.notification != null) {
+    debugPrint('[Push Diagnostic BACKGROUND] Message has notification payload. Handled natively by OS.');
+    return;
+  }
+
+  if (Platform.isAndroid) {
+    try {
+      final readiness =
+          await NotificationReadinessService.instance.refresh(force: true);
+      if (!readiness.notificationsEnabled) {
+        debugPrint(
+          '[Push Diagnostic BACKGROUND] OS notifications disabled; skipped _showLocal after delivery ACK.',
+        );
+        return;
+      }
+    } catch (_) {}
+  }
+
+  try {
+    await Firebase.initializeApp(
+      options: DefaultFirebaseOptions.currentPlatform,
+    );
+  } catch (e) {
+    debugPrint('[Push Diagnostic BACKGROUND] Firebase init exception: $e');
+  }
+
+  try {
+    await AppPreferences.init();
+  } catch (e) {
+    debugPrint('[Push Diagnostic BACKGROUND] AppPreferences init exception: $e');
+  }
+
+  try {
+    await LocalChatStorage.instance.init();
+  } catch (e) {
+    debugPrint('[Push Diagnostic BACKGROUND] LocalChatStorage init exception: $e');
+  }
+
+  await _ensureLocalInit();
+  await _showLocal(message);
 }
 
 class PushService {
@@ -623,16 +647,57 @@ class PushService {
   String? _token;
   String? _voipToken;
   String? _apnsEnv;
+  bool _voipTokenRegistered = false;
 
   String? get token => _token;
   String? get voipToken => _voipToken;
 
   void _onVoipTokenUpdated(String voipToken) {
     final trimmed = voipToken.trim();
-    if (trimmed.isEmpty || trimmed == _voipToken) return;
+    if (trimmed.isEmpty) return;
+    if (trimmed == _voipToken && _voipTokenRegistered) return;
     _voipToken = trimmed;
+    _voipTokenRegistered = false;
     debugPrint('[Push Diagnostic] VoIP PushKit token updated (len=${trimmed.length})');
     unawaited(_register(_token));
+  }
+
+  Future<String?> _loadIosVoipToken() async {
+    if (!Platform.isIOS) return null;
+    try {
+      final vt = (await FlutterCallkitIncoming.getDevicePushTokenVoIP())
+          ?.toString()
+          .trim();
+      if (vt != null && vt.isNotEmpty) return vt;
+    } catch (e) {
+      debugPrint('[Push Diagnostic] getDevicePushTokenVoIP failed: $e');
+    }
+    try {
+      final nativeVt =
+          (await _securityChannel.invokeMethod<String>('getVoipToken'))
+              ?.trim();
+      if (nativeVt != null && nativeVt.isNotEmpty) return nativeVt;
+    } catch (e) {
+      debugPrint('[Push Diagnostic] native getVoipToken failed: $e');
+    }
+    return null;
+  }
+
+  Future<void> ensureVoipTokenRegisteredOnResume() async {
+    if (!Platform.isIOS) return;
+    final jwt = await getAuthToken?.call();
+    if (jwt == null || jwt.isEmpty) return;
+    _apnsEnv ??= await _securityChannel
+        .invokeMethod<String>('getApnsEnvironment')
+        .catchError((_) => null);
+    final loaded = await _loadIosVoipToken();
+    if (loaded != null && loaded.isNotEmpty && loaded != _voipToken) {
+      _voipToken = loaded;
+      _voipTokenRegistered = false;
+    }
+    if (_voipToken != null && _voipToken!.isNotEmpty && !_voipTokenRegistered) {
+      await _register(_token);
+    }
   }
 
   Future<void> updateNativeActiveChatId(String? chatId) async {
@@ -751,6 +816,8 @@ class PushService {
         _openFromPayload(r.payload);
       });
 
+      unawaited(NotificationReadinessService.instance.refresh(force: true));
+
       CallKitService.instance.onVoipTokenUpdated = _onVoipTokenUpdated;
       CallKitService.instance.initListener();
 
@@ -760,14 +827,13 @@ class PushService {
         } catch (e) {
           debugPrint('[Push Diagnostic] getApnsEnvironment failed: $e');
         }
-        try {
-          final vt = (await FlutterCallkitIncoming.getDevicePushTokenVoIP())?.toString().trim();
-          if (vt != null && vt.isNotEmpty) {
-            _voipToken = vt;
-            debugPrint('[Push Diagnostic] Initial VoIP token loaded (len=${vt.length}, env=$_apnsEnv)');
+        final vt = await _loadIosVoipToken();
+        if (vt != null && vt.isNotEmpty) {
+          _voipToken = vt;
+          debugPrint('[Push Diagnostic] Initial VoIP token loaded (len=${vt.length}, env=$_apnsEnv)');
+          if (jwtForNative != null && jwtForNative.isNotEmpty) {
+            unawaited(_register(_token));
           }
-        } catch (e) {
-          debugPrint('[Push Diagnostic] getDevicePushTokenVoIP failed: $e');
         }
       }
 
@@ -812,16 +878,37 @@ class PushService {
             final chatHeadId = int.tryParse((m.data['chat_head_id'] ?? m.data['chatId'])?.toString() ?? '0') ?? 0;
             final callerId = int.tryParse((m.data['caller_id'] ?? m.data['sender_id'] ?? m.data['peer_user_id'])?.toString() ?? '0') ?? 0;
             final callerName = m.data['caller_name']?.toString() ?? m.data['name']?.toString() ?? 'Incoming Call';
-            final callType = m.data['call_type']?.toString() ?? 'voice';
-            final avatar = (m.data['avatar'] ?? m.data['caller_avatar'])?.toString();
-            unawaited(CallKitService.instance.showIncomingCall(
-              callId: fcmCallId,
-              chatHeadId: chatHeadId,
-              callerId: callerId,
-              callerName: callerName,
-              callType: callType,
-              avatar: avatar,
-            ));
+            final callTypeStr = m.data['call_type']?.toString() ?? 'voice';
+            final avatar = (m.data['avatar'] ?? m.data['caller_avatar'])?.toString() ?? '';
+
+            var useInAppFallback = false;
+            if (Platform.isAndroid) {
+              final readiness = await NotificationReadinessService.instance.refresh(force: true);
+              useInAppFallback = readiness.isAndroidCallBlocked;
+            }
+
+            if (useInAppFallback) {
+              CallService.instance.setupIncomingFromBackground(
+                callId: fcmCallId,
+                chatHeadId: chatHeadId,
+                callerId: callerId,
+                callType: callTypeStr.toLowerCase() == 'video'
+                    ? CallType.video
+                    : CallType.voice,
+                callerName: callerName,
+                callerAvatar: avatar,
+                inAppFallback: true,
+              );
+            } else {
+              unawaited(CallKitService.instance.showIncomingCall(
+                callId: fcmCallId,
+                chatHeadId: chatHeadId,
+                callerId: callerId,
+                callerName: callerName,
+                callType: callTypeStr,
+                avatar: avatar,
+              ));
+            }
           }
           return;
         }
@@ -877,6 +964,10 @@ class PushService {
           debugPrint(
             '[Push Diagnostic FOREGROUND] iOS notification presented natively via APNs banner.',
           );
+          return;
+        }
+        if (Platform.isAndroid &&
+            !NotificationReadinessService.instance.current.notificationsEnabled) {
           return;
         }
         await _showLocal(m);
@@ -1071,9 +1162,15 @@ class PushService {
       if (Platform.isIOS) {
         try {
           _apnsEnv ??= await _securityChannel.invokeMethod<String>('getApnsEnvironment');
-          final vt = (await FlutterCallkitIncoming.getDevicePushTokenVoIP())?.toString().trim();
+          final vt = await _loadIosVoipToken();
           if (vt != null && vt.isNotEmpty) {
-            _voipToken = vt;
+            if (_voipToken != vt) {
+              _voipToken = vt;
+              _voipTokenRegistered = false;
+            }
+            if (jwt != null && jwt.isNotEmpty) {
+              await _register(_token);
+            }
           }
         } catch (_) {}
       }
@@ -1136,6 +1233,7 @@ class PushService {
       await _fm.deleteToken();
       _token = null;
       _voipToken = null;
+      _voipTokenRegistered = false;
     } catch (e) {
       debugPrint('[Push Diagnostic ERROR] Unregister on logout error: $e');
     }
@@ -1196,6 +1294,12 @@ class PushService {
         headers: _headers(jwt),
         body: jsonEncode(body),
       );
+      if (response.statusCode >= 200 &&
+          response.statusCode < 300 &&
+          _voipToken != null &&
+          _voipToken!.isNotEmpty) {
+        _voipTokenRegistered = true;
+      }
       debugPrint(
         '[Push Diagnostic] Device token registration response (${response.statusCode}): ${response.body}',
       );

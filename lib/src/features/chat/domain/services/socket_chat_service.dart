@@ -17,11 +17,44 @@ class SocketChatService {
   IO.Socket? _socket;
   IO.Socket? get rawSocket => _socket;
 
-  void _emitOnlineIfForeground() {
-    final state = WidgetsBinding.instance.lifecycleState;
-    // null = not yet known (cold start); treat only `resumed` as truly foreground
+  bool isDuressModeActive = false;
+
+  @visibleForTesting
+  AppLifecycleState? debugLifecycleStateOverride;
+
+  /// Only allows keeping a Socket.IO connection open when the user is
+  /// genuinely inside the unlocked chat vault in foreground, or during an
+  /// active/connecting/ringing call.
+  ///
+  /// When the app is backgrounded, terminated/woken by a push notification,
+  /// or sitting locked on the Calculator / Bootstrap screen, the socket must
+  /// remain disconnected so the server never marks the user as "online" for
+  /// a few seconds upon background message delivery.
+  bool canConnectSocket({bool forceForCall = false}) {
+    if (forceForCall || CallService.instance.state != CallState.idle) {
+      return true;
+    }
+    if (isDuressModeActive) {
+      return false;
+    }
+    final state =
+        debugLifecycleStateOverride ?? WidgetsBinding.instance.lifecycleState;
     if (state != AppLifecycleState.resumed) {
-      debugPrint('[SOCKET] Skipping online presence, app state: $state');
+      return false;
+    }
+    if (CallService.instance.isCalculatorVisibleNotifier.value) {
+      return false;
+    }
+    return true;
+  }
+
+  void _emitOnlineIfForeground() {
+    if (!canConnectSocket()) {
+      debugPrint(
+        '[SOCKET] Skipping online presence (lifecycle=${debugLifecycleStateOverride ?? WidgetsBinding.instance.lifecycleState}, '
+        'calcVisible=${CallService.instance.isCalculatorVisibleNotifier.value}, '
+        'duress=$isDuressModeActive, callState=${CallService.instance.state})',
+      );
       return;
     }
     try {
@@ -130,11 +163,23 @@ class SocketChatService {
       ValueNotifier<bool>(false);
 
   /// Connects to the backend Socket.IO endpoint using the active JWT.
-  void connect() {
+  void connect({bool forceForCall = false}) {
     final token = ServerApiService.instance.authToken;
     if (token == null || token.isEmpty) {
       debugPrint('[SOCKET] No auth token found. Connection deferred.');
       disconnect();
+      return;
+    }
+
+    if (!canConnectSocket(forceForCall: forceForCall)) {
+      debugPrint(
+        '[SOCKET] Connection deferred (lifecycle=${debugLifecycleStateOverride ?? WidgetsBinding.instance.lifecycleState}, '
+        'calcVisible=${CallService.instance.isCalculatorVisibleNotifier.value}, '
+        'duress=$isDuressModeActive, callState=${CallService.instance.state}).',
+      );
+      if (_socket != null) {
+        disconnect();
+      }
       return;
     }
 
@@ -166,6 +211,13 @@ class SocketChatService {
     );
 
     _socket!.onConnect((_) {
+      if (!canConnectSocket()) {
+        debugPrint(
+          '[SOCKET] Connected while backgrounded or locked; disconnecting immediately.',
+        );
+        disconnect();
+        return;
+      }
       debugPrint('[SOCKET] Connected successfully! Socket ID: ${_socket!.id}');
       connectionStateNotifier.value = true;
       PresenceStore.instance.startTimer();
@@ -482,9 +534,16 @@ class SocketChatService {
     _socket!.connect();
   }
 
+  void disconnectIfNotAllowed() {
+    if (!canConnectSocket()) {
+      disconnect();
+    }
+  }
+
   void disconnect() {
     _hasConnectedOnce = false;
     connectionStateNotifier.value = false;
+    PresenceStore.instance.stopTimer();
     if (_socket != null && _socket!.connected) {
       try {
         _socket!.emit('presence', {'status': 'offline', 'is_online': false});

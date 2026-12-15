@@ -17,6 +17,7 @@ import 'src/features/chat/domain/services/local_chat_storage.dart';
 import 'src/features/chat/domain/services/push_service.dart';
 import 'src/features/chat/domain/services/server_api_service.dart';
 import 'src/features/chat/domain/services/server_chat_manager.dart';
+import 'src/features/chat/domain/services/socket_chat_service.dart';
 
 class _MemObserver with WidgetsBindingObserver {
   @override
@@ -88,6 +89,9 @@ Future<void> _initBackgroundServices() async {
     ]);
 
     if (ServerApiService.instance.authToken != null) {
+      if (!SocketChatService.instance.canConnectSocket()) {
+        unawaited(ServerChatManager.instance.syncDeliveryReceiptsRestOnly());
+      }
       await PushService.instance.registerAfterLogin();
     }
   } catch (e) {

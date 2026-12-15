@@ -4,11 +4,13 @@ import 'package:flutter/material.dart';
 class CompactSettingsHeader extends StatelessWidget {
   final String title;
   final bool showBackButton;
+  final Widget? trailing;
 
   const CompactSettingsHeader({
     super.key,
     required this.title,
     this.showBackButton = true,
+    this.trailing,
   });
 
   @override
@@ -64,6 +66,10 @@ class CompactSettingsHeader extends StatelessWidget {
               ),
             ),
           ),
+          if (trailing != null) ...[
+            const SizedBox(width: 12),
+            trailing!,
+          ],
         ],
       ),
     );

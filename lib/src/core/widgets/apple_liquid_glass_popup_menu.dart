@@ -42,11 +42,14 @@ class AppleGlassMenuItem {
   final String? subtitle;
   final String sfSymbol;
   final IconData icon;
+  final Color? iconColor;
+  final bool iconBadge;
   final String? badge;
   final bool isSelected;
   final bool isCheckable;
   final bool isDestructive;
   final bool isEnabled;
+  final bool isMuted;
   final bool showChevron;
   final bool dividerBefore;
 
@@ -56,11 +59,14 @@ class AppleGlassMenuItem {
     this.subtitle,
     required this.sfSymbol,
     required this.icon,
+    this.iconColor,
+    this.iconBadge = false,
     this.badge,
     this.isSelected = false,
     this.isCheckable = false,
     this.isDestructive = false,
     this.isEnabled = true,
+    this.isMuted = false,
     this.showChevron = false,
     this.dividerBefore = false,
   });
@@ -72,11 +78,14 @@ class AppleGlassMenuItem {
       if (subtitle != null && subtitle!.trim().isNotEmpty)
         'subtitle': subtitle!.trim(),
       'sfSymbol': sfSymbol,
+      if (iconColor != null) 'iconColor': iconColor!.toARGB32(),
+      if (iconBadge) 'iconBadge': true,
       if (badge != null && badge!.trim().isNotEmpty) 'badge': badge!.trim(),
       'isSelected': isSelected,
       'isCheckable': isCheckable,
       'isDestructive': isDestructive,
       'isEnabled': isEnabled,
+      'isMuted': isMuted,
       'showChevron': showChevron,
       'dividerBefore': dividerBefore,
     };
@@ -120,6 +129,10 @@ class AppleLiquidGlassPopupMenu {
     required List<AppleGlassMenuItem> items,
     double preferredWidth = 228,
     AppleGlassMenuAlignment alignment = AppleGlassMenuAlignment.auto,
+    double? cornerRadius,
+    double? rowHeight,
+    double? backdropAlpha,
+    double? glassTintAlpha,
   }) async {
     if (items.isEmpty && header == null) return null;
 
@@ -153,6 +166,10 @@ class AppleLiquidGlassPopupMenu {
             },
             'isDark': isDark,
             'preferredWidth': preferredWidth,
+            'cornerRadius': ?cornerRadius,
+            'rowHeight': ?rowHeight,
+            'backdropAlpha': ?backdropAlpha,
+            'glassTintAlpha': ?glassTintAlpha,
             'alignment': alignment.name,
             if (header != null)
               'header': header.toMap(resolvedAvatarPath: resolvedAvatar),
@@ -174,6 +191,8 @@ class AppleLiquidGlassPopupMenu {
       isDark: isDark,
       preferredWidth: preferredWidth,
       alignment: alignment,
+      cornerRadius: cornerRadius,
+      backdropAlpha: backdropAlpha,
     );
   }
 
@@ -193,6 +212,8 @@ class AppleLiquidGlassPopupMenu {
     required bool isDark,
     required double preferredWidth,
     required AppleGlassMenuAlignment alignment,
+    double? cornerRadius,
+    double? backdropAlpha,
   }) {
     HapticFeedback.lightImpact();
     return showGeneralDialog<String>(
@@ -200,7 +221,9 @@ class AppleLiquidGlassPopupMenu {
       useRootNavigator: true,
       barrierDismissible: true,
       barrierLabel: 'Dismiss menu',
-      barrierColor: Colors.black.withValues(alpha: isDark ? 0.22 : 0.08),
+      barrierColor: Colors.black.withValues(
+        alpha: backdropAlpha ?? (isDark ? 0.22 : 0.08),
+      ),
       transitionDuration: const Duration(milliseconds: 240),
       transitionBuilder: (ctx, animation, _, child) => child,
       pageBuilder: (dialogContext, animation, _) {
@@ -212,6 +235,7 @@ class AppleLiquidGlassPopupMenu {
           isDark: isDark,
           preferredWidth: preferredWidth,
           alignment: alignment,
+          cornerRadius: cornerRadius ?? 24,
         );
       },
     );
@@ -226,6 +250,7 @@ class _FlutterAppleGlassMenuDialog extends StatelessWidget {
   final bool isDark;
   final double preferredWidth;
   final AppleGlassMenuAlignment alignment;
+  final double cornerRadius;
 
   const _FlutterAppleGlassMenuDialog({
     required this.animation,
@@ -235,6 +260,7 @@ class _FlutterAppleGlassMenuDialog extends StatelessWidget {
     required this.isDark,
     required this.preferredWidth,
     required this.alignment,
+    this.cornerRadius = 24,
   });
 
   @override
@@ -331,7 +357,7 @@ class _FlutterAppleGlassMenuDialog extends StatelessWidget {
               child: Container(
                 constraints: BoxConstraints(maxHeight: maxHeight),
                 decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(24),
+                  borderRadius: BorderRadius.circular(cornerRadius),
                   boxShadow: [
                     BoxShadow(
                       color: Colors.black.withValues(alpha: isDark ? 0.42 : 0.16),
@@ -341,12 +367,12 @@ class _FlutterAppleGlassMenuDialog extends StatelessWidget {
                   ],
                 ),
                 child: ClipRRect(
-                  borderRadius: BorderRadius.circular(24),
+                  borderRadius: BorderRadius.circular(cornerRadius),
                   child: BackdropFilter(
                     filter: ImageFilter.blur(sigmaX: 28, sigmaY: 28),
                     child: Container(
                       decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(24),
+                        borderRadius: BorderRadius.circular(cornerRadius),
                         gradient: LinearGradient(
                           begin: Alignment.topLeft,
                           end: Alignment.bottomRight,
@@ -493,8 +519,10 @@ class _FlutterMenuRow extends StatelessWidget {
         ? const Color(0xFFFF3B30)
         : AppTheme.primaryText(isDark);
 
+    final isMutedStyle = !item.isEnabled || item.isMuted;
+
     return Opacity(
-      opacity: item.isEnabled ? 1.0 : 0.42,
+      opacity: isMutedStyle ? 0.42 : 1.0,
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 6),
         child: Material(
@@ -503,6 +531,9 @@ class _FlutterMenuRow extends StatelessWidget {
           clipBehavior: Clip.antiAlias,
           child: InkWell(
             onTap: item.isEnabled ? onTap : null,
+            splashColor: item.isMuted ? Colors.transparent : null,
+            highlightColor: item.isMuted ? Colors.transparent : null,
+            hoverColor: item.isMuted ? Colors.transparent : null,
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
               child: Row(
@@ -520,8 +551,31 @@ class _FlutterMenuRow extends StatelessWidget {
                     ),
                     const SizedBox(width: 6),
                   ],
-                  Icon(item.icon, size: 19, color: fgColor),
-                  const SizedBox(width: 12),
+                  if (item.iconColor != null && item.iconBadge)
+                    Container(
+                      width: 34,
+                      height: 34,
+                      decoration: BoxDecoration(
+                        color: item.iconColor!.withValues(alpha: isDark ? 0.24 : 0.14),
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: item.iconColor!.withValues(alpha: isDark ? 0.34 : 0.22),
+                          width: 0.6,
+                        ),
+                      ),
+                      child: Icon(
+                        item.icon,
+                        size: 18,
+                        color: item.iconColor,
+                      ),
+                    )
+                  else
+                    Icon(
+                      item.icon,
+                      size: 19,
+                      color: item.iconColor ?? fgColor,
+                    ),
+                  SizedBox(width: (item.iconColor != null && item.iconBadge) ? 14 : 12),
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,

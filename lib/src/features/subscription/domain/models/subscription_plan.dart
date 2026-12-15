@@ -267,6 +267,7 @@ class SubscriptionPlan {
     Map<String, dynamic> rawJson, {
     AdConfig? fallbackAdConfig,
     String? fallbackSource,
+    CallQuota? fallbackFreeQuota,
   }) {
     final json = rawJson['data'] is Map<String, dynamic> &&
             !rawJson.containsKey('subscription') &&
@@ -321,11 +322,13 @@ class SubscriptionPlan {
           )
         : (isPro
               ? const CallQuota.unlimited()
-              : const CallQuota(
-                  usedSeconds: 0,
-                  limitSeconds: 900,
-                  remainingSeconds: 900,
-                ));
+              : (fallbackFreeQuota != null && !fallbackFreeQuota.isUnlimited
+                    ? fallbackFreeQuota
+                    : const CallQuota(
+                        usedSeconds: 0,
+                        limitSeconds: 900,
+                        remainingSeconds: 900,
+                      )));
 
     final rawAdCfg = json['ad_config'] ?? json['adConfig'];
     final AdConfig adConfig = rawAdCfg is Map

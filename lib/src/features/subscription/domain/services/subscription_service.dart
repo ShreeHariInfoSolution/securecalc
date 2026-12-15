@@ -100,6 +100,7 @@ class SubscriptionService {
       json,
       fallbackAdConfig: current.adConfig,
       fallbackSource: current.subscriptionSource,
+      fallbackFreeQuota: current.isPro ? null : current.callQuota,
     );
     _emit(next);
     unawaited(_persist(next));
@@ -112,6 +113,7 @@ class SubscriptionService {
       payload,
       fallbackAdConfig: current.adConfig,
       fallbackSource: current.subscriptionSource,
+      fallbackFreeQuota: current.isPro ? null : current.callQuota,
     );
     _emit(next);
     unawaited(_persist(next));
@@ -125,6 +127,26 @@ class SubscriptionService {
     }
     _emit(plan);
     unawaited(_persist(plan));
+  }
+
+  /// Deducts elapsed connected call seconds locally for Free users so quota
+  /// updates immediately after any voice/video call ends.
+  void recordCallUsageLocally(int elapsedSeconds) {
+    if (isPro || elapsedSeconds <= 0) return;
+    final quota = current.callQuota;
+    final limit = quota.limitSeconds > 0 ? quota.limitSeconds : 900;
+    final currentRem = quota.remainingSeconds ?? limit;
+    final nextRem = (currentRem - elapsedSeconds).clamp(0, limit);
+    final nextUsed = (limit - nextRem).clamp(0, limit);
+    final next = current.copyWith(
+      callQuota: quota.copyWith(
+        usedSeconds: nextUsed,
+        limitSeconds: limit,
+        remainingSeconds: nextRem,
+      ),
+    );
+    _emit(next);
+    unawaited(_persist(next));
   }
 
   /// Immediately marks remaining call seconds as 0 locally after a 402

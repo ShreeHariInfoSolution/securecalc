@@ -15,12 +15,14 @@ import 'package:securecalc/src/core/theme/app_theme.dart';
 import 'package:securecalc/src/core/utils/app_toast.dart';
 import 'package:securecalc/src/core/widgets/shake_panic_wrapper.dart';
 import 'package:securecalc/src/features/subscription/domain/services/ad_manager_service.dart';
+import 'package:securecalc/src/features/subscription/domain/services/subscription_service.dart';
 import 'package:securecalc/src/features/subscription/presentation/widgets/call_limit_dialog.dart';
 
 import '../../domain/entities/chat_conversation.dart';
 import '../../domain/entities/chat_message.dart';
 import '../../domain/models/server_models.dart';
 import '../../domain/services/attachment_cache_service.dart';
+import '../../domain/services/attachment_upload_service.dart';
 import '../../domain/services/delivery_ack_service.dart';
 import '../../domain/services/outgoing_attachment_manager.dart';
 import '../../domain/services/outgoing_message_queue_service.dart';
@@ -80,6 +82,7 @@ class _ChatDetailPageState extends State<ChatDetailPage>
   bool _hasMorePages = true;
   bool _isLoadingMore = false;
   bool _isSending = false;
+  bool _isStartingCall = false;
   bool _isSelectionMode = false;
   final Set<String> _selectedMessageIds = <String>{};
   ChatMessage? _editingMessage;
@@ -101,6 +104,9 @@ class _ChatDetailPageState extends State<ChatDetailPage>
   StreamSubscription<OutgoingMessageEvent>? _msgQueueSub;
   final ChatComposerController _composerCtl = ChatComposerController();
   Future<void> _gifQueueTail = Future.value();
+  Future<void> _stagingTail = Future.value();
+  static final Set<String> _pendingGifDownloads = <String>{};
+  static final Set<String> _pendingAttachmentStaging = <String>{};
   int _textSeq = 0;
   final Map<String, String> _failedErrorsByLocalId = <String, String>{};
   DateTime? _lastQueueErrorToastAt;
@@ -387,6 +393,8 @@ class _ChatDetailPageState extends State<ChatDetailPage>
         }
         if (merged.id != m.id ||
             merged.timestamp != m.timestamp ||
+            merged.mediaUrl != m.mediaUrl ||
+            merged.bundleId != m.bundleId ||
             merged.isDelivered != m.isDelivered ||
             merged.isRead != m.isRead ||
             merged.status != m.status ||
@@ -439,10 +447,15 @@ class _ChatDetailPageState extends State<ChatDetailPage>
         'chat_key_${widget.conversation.id}',
       );
       changed = true;
-      // The crypto service returns the original encrypted text on a failure.
-      // An empty placeholder is safer than ever showing ciphertext.
+      if (decryptedText == encryptedText) {
+        return message.copyWith(content: '');
+      }
+      final extractedBundle = extractBundleMarker(decryptedText);
+      final isFwd = hasFwdMarker(decryptedText);
       return message.copyWith(
-        content: decryptedText == encryptedText ? '' : decryptedText,
+        content: stripMessageMarkers(decryptedText),
+        bundleId: extractedBundle ?? message.bundleId,
+        isForwarded: isFwd || message.isForwarded,
       );
     }).toList();
     if (changed) {
@@ -913,6 +926,7 @@ class _ChatDetailPageState extends State<ChatDetailPage>
       callDuration: serverMessage.callDuration,
       isForwarded:
           serverMessage.forwardedFlag('chat_key_${serverMessage.chatHeadId}'),
+      bundleId: serverMessage.bundleId('chat_key_${serverMessage.chatHeadId}'),
     );
     if (_isLoadingMessages) {
       _messagesReceivedWhileLoading[incoming.id] = incoming;
@@ -931,7 +945,15 @@ class _ChatDetailPageState extends State<ChatDetailPage>
           return true;
         }
 
-        // 3. Do NOT match confirmed server messages with different server IDs!
+        // 3. Match exact clientId before falling back to heuristics
+        final incomingClientId = incoming.clientId?.trim() ?? '';
+        if (incomingClientId.isNotEmpty &&
+            (message.id == incomingClientId ||
+                message.clientId == incomingClientId)) {
+          return true;
+        }
+
+        // 4. Do NOT match confirmed server messages with different server IDs!
         final isMessageLocal = message.id.startsWith('local_') ||
             message.id.startsWith('fwd_') ||
             message.id.startsWith('temp_');
@@ -939,7 +961,11 @@ class _ChatDetailPageState extends State<ChatDetailPage>
 
         if (_matchedLocalIds.contains(message.id)) return false;
 
-        // 4. Match pending local message sent by current user
+        // If the server message carries an explicit clientId that didn't match
+        // this pending local row, do not let it steal a different pending slot.
+        if (incomingClientId.isNotEmpty) return false;
+
+        // 5. Match pending local message sent by current user (legacy fallback)
         final isIncomingFromMe = incoming.senderId == 'user' ||
             incoming.senderId == myUserIdStr ||
             serverMessage.senderId.toString() == myUserIdStr;
@@ -959,7 +985,8 @@ class _ChatDetailPageState extends State<ChatDetailPage>
           return a.isNotEmpty && a == b;   // never match media by time
         }
 
-        final contentMatches = message.content.trim() == incoming.content.trim();
+        final contentMatches = message.type == incoming.type &&
+            message.content.trim() == incoming.content.trim();
         final timeDiff = incoming.timestamp.difference(message.timestamp).inSeconds.abs();
         return contentMatches && timeDiff <= 120;
       },
@@ -979,8 +1006,9 @@ class _ChatDetailPageState extends State<ChatDetailPage>
         _pendingLocalToRealIdMap[oldLocalId] = incoming.id;
       }
       final old = _messages[existingIndex];
-      final mergedIncoming = incoming.copyWith(
+      final mergedIncoming = old.mergeOneWay(incoming).copyWith(
         isForwarded: incoming.isForwarded || old.isForwarded,
+        bundleId: incoming.bundleId ?? old.bundleId,
       );
       setState(() {
         _messages[existingIndex] = mergedIncoming;
@@ -999,6 +1027,7 @@ class _ChatDetailPageState extends State<ChatDetailPage>
       final old = _messages[dupIndex];
       final mergedIncoming = incoming.copyWith(
         isForwarded: incoming.isForwarded || old.isForwarded,
+        bundleId: incoming.bundleId ?? old.bundleId,
       );
       setState(() {
         _messages[dupIndex] = mergedIncoming;
@@ -2748,12 +2777,12 @@ class _ChatDetailPageState extends State<ChatDetailPage>
   }
 
   Future<void> _confirmClearChat() async {
-    final confirm = await showDialog<bool>(
+    final confirm = await showAdaptiveDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
+      builder: (ctx) => AlertDialog.adaptive(
         title: const Text('Clear chat?'),
-        content: const Text(
-          'Are you sure you want to delete all messages in this chat? This action cannot be undone.',
+        content: Text(
+          'Remove all messages in this chat with $_chatName? This action cannot be undone.',
         ),
         actions: [
           TextButton(
@@ -2762,7 +2791,10 @@ class _ChatDetailPageState extends State<ChatDetailPage>
           ),
           TextButton(
             onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('Clear chat', style: TextStyle(color: Colors.redAccent)),
+            child: const Text(
+              'Clear chat',
+              style: TextStyle(color: Color(0xFFFF453A)),
+            ),
           ),
         ],
       ),
@@ -2772,16 +2804,30 @@ class _ChatDetailPageState extends State<ChatDetailPage>
 
     final chatId = int.tryParse(widget.conversation.id);
     if (chatId != null && chatId > 0) {
-      await ServerApiService.instance.clearChatREST(chatId);
+      final cleared = await ServerApiService.instance.clearChatREST(chatId);
+      if (!cleared) {
+        AppToast.show(
+          'Could not clear this chat. Please try again.',
+          isError: true,
+        );
+        return;
+      }
     }
     await LocalChatStorage.instance.clearChatMessages(widget.conversation.id);
+    await LocalChatStorage.instance.updateConversation(
+      widget.conversation.id,
+      (conv) => conv.copyWith(
+        lastMessage: 'No messages yet',
+        lastMessageTime: '',
+        unreadCount: 0,
+        messages: const [],
+      ),
+    );
     if (mounted) {
       setState(() {
         _messages = [];
       });
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Chat cleared.')),
-      );
+      AppToast.show('Chat cleared');
     }
   }
 
@@ -3247,7 +3293,11 @@ class _ChatDetailPageState extends State<ChatDetailPage>
 
     setState(() => _isSending = true);
     final encryptedText = E2eCryptoService.instance.encryptText(
-      message.isForwarded ? addFwdMarker(text) : text,
+      encodeMessageMarkers(
+        text,
+        forwarded: message.isForwarded,
+        bundleId: message.bundleId,
+      ),
       'chat_key_${widget.conversation.id}',
     );
     final saved = await ServerApiService.instance.editMessageREST(
@@ -3343,12 +3393,23 @@ class _ChatDetailPageState extends State<ChatDetailPage>
     );
   }
 
-  bool _isAttachmentJobMessage(ChatMessage m) =>
-      m.id.startsWith('local_upload_') ||
-      (m.hasMedia && m.type != 'sticker' && m.type != 'image/gif');
+  bool _isAttachmentJobMessage(ChatMessage m) {
+    if (OutgoingMessageQueueService.instance
+        .itemsForChat(widget.conversation.id)
+        .any((q) => q.localId == m.id)) {
+      return false;
+    }
+    return m.id.startsWith('local_upload_') ||
+        (m.hasMedia && m.type != 'sticker' && m.type != 'image/gif');
+  }
 
   String? _failedErrorForMessage(ChatMessage m) {
     if (m.status.toLowerCase().trim() != 'failed') return null;
+    if (_isAttachmentJobMessage(m)) {
+      final err =
+          AttachmentUploadService.instance.getProgressNotifier(m.id).value.error;
+      if (err != null && err.trim().isNotEmpty) return err;
+    }
     return _failedErrorsByLocalId[m.id] ??
         OutgoingMessageQueueService.instance.errorForMessage(m.id);
   }
@@ -3414,12 +3475,15 @@ class _ChatDetailPageState extends State<ChatDetailPage>
     unawaited(OutgoingMessageQueueService.instance.discard(m.id));
   }
 
-  Future<File> _stageForUpload(File src) async {
+  Future<File> _stageForUpload(File src, {int? seq}) async {
     final docs = await getApplicationDocumentsDirectory();
     final dir = Directory('${docs.path}${Platform.pathSeparator}chat_attachments');
     if (!await dir.exists()) await dir.create(recursive: true);
     final safe = src.path.split(RegExp(r'[/\\]')).last.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
-    return src.copy('${dir.path}${Platform.pathSeparator}out_${DateTime.now().microsecondsSinceEpoch}_$safe');
+    final suffix = seq ?? _textSeq++;
+    return src.copy(
+      '${dir.path}${Platform.pathSeparator}out_${DateTime.now().microsecondsSinceEpoch}_${suffix}_$safe',
+    );
   }
 
   Future<void> _uploadAndSendAttachment({
@@ -3428,74 +3492,59 @@ class _ChatDetailPageState extends State<ChatDetailPage>
     required String fileType,
     String? caption,
     bool isHd = false,
+    String? bundleId,
   }) async {
     try {
-      var sendFile = file;
+      final chatId = widget.conversation.id;
+      final peerName = _chatName;
+      final peerUserId = widget.conversation.peerUserId;
       var sendFileName = fileName;
-
-      final staged = await _stageForUpload(sendFile);
-      sendFile = staged;
 
       final isMedia = fileType.startsWith('image/') || fileType.startsWith('video/');
       if (isHd && isMedia && !sendFileName.startsWith('hd_')) {
         sendFileName = 'hd_$sendFileName';
       }
 
-      final secretKey = 'chat_key_${widget.conversation.id}';
+      final secretKey = 'chat_key_$chatId';
+      final seq = _textSeq++;
       final localMsgId =
-          'local_upload_${DateTime.now().millisecondsSinceEpoch}_${math.Random().nextInt(9999)}';
+          'local_upload_${DateTime.now().microsecondsSinceEpoch}_$seq';
 
       final messageText = (caption != null && caption.trim().isNotEmpty)
           ? caption.trim()
           : (fileType.startsWith('image/')
-          ? 'Photo'
-          : fileType.startsWith('video/')
-          ? 'Video'
-          : fileType.startsWith('audio/')
-          ? 'Voice message'
-          : sendFileName);
+              ? 'Photo'
+              : fileType.startsWith('video/')
+                  ? 'Video'
+                  : fileType.startsWith('audio/')
+                      ? 'Voice message'
+                      : sendFileName);
 
       final replyId = _replyingMessage == null
           ? null
           : int.tryParse(_replyingMessage!.id);
 
-      final now = DateTime.now();
-      var localTimestamp = (_lastAttachmentTimestamp != null &&
-          !_lastAttachmentTimestamp!.isBefore(now))
-          ? _lastAttachmentTimestamp!.add(const Duration(milliseconds: 10))
-          : now;
-      if (_messages.isNotEmpty) {
-        final latestTs = _messages
-            .map((m) => m.timestamp)
-            .reduce((a, b) => a.isAfter(b) ? a : b);
-        if (!localTimestamp.isAfter(latestTs)) {
-          localTimestamp = latestTs.add(const Duration(milliseconds: 10));
-        }
-      }
+      final localTimestamp = _nextLocalTimestamp();
       _lastAttachmentTimestamp = localTimestamp;
 
-      // Create optimistic pending message immediately
+      // Create optimistic pending message immediately before any disk copy
       final localMsg = ChatMessage(
         id: localMsgId,
         senderId: 'user',
         content: messageText,
         timestamp: localTimestamp,
         type: fileType,
-        mediaUrl: sendFile.path,
+        mediaUrl: file.path,
         fileName: sendFileName,
         status: 'sending',
         isRead: false,
         isDelivered: false,
+        clientId: localMsgId,
         replyToId: replyId,
+        bundleId: bundleId,
       );
 
-      // Save local pending message immediately
-      await LocalChatStorage.instance.saveMessage(
-        deviceId: widget.conversation.id,
-        peerName: _chatName,
-        message: localMsg,
-        peerUserId: widget.conversation.peerUserId,
-      );
+      _pendingAttachmentStaging.add(localMsgId);
 
       if (mounted) {
         setState(() {
@@ -3510,20 +3559,93 @@ class _ChatDetailPageState extends State<ChatDetailPage>
       // Ensure system picker active state is reset
       AppPreferences.isPickerActive = false;
 
-      OutgoingAttachmentManager.instance.enqueue(OutgoingJob(
-        localId: localMsgId,
-        chatId: widget.conversation.id,
-        peerName: _chatName,
-        peerUserId: widget.conversation.peerUserId,
-        file: sendFile,
-        fileName: sendFileName,
-        fileType: fileType,
-        messageText: messageText,
-        secretKey: secretKey,
-        localTimestamp: localTimestamp,
-        replyToId: replyId,
-        isHd: isHd,
-      ));
+      // Persist immediately so leaving chat mid-copy never loses the optimistic bubble
+      final initialSave = LocalChatStorage.instance.saveMessage(
+        deviceId: chatId,
+        peerName: peerName,
+        message: localMsg,
+        peerUserId: peerUserId,
+      );
+
+      final stageFuture = _stagingTail.then((_) async {
+        try {
+          await initialSave;
+          if (AttachmentUploadService.instance.isCancelled(localMsgId)) {
+            await LocalChatStorage.instance.deleteLocalMessage(
+              chatId,
+              localMsgId,
+            );
+            return;
+          }
+
+          final staged = await _stageForUpload(file, seq: seq);
+          if (AttachmentUploadService.instance.isCancelled(localMsgId)) {
+            try {
+              await staged.delete();
+            } catch (_) {}
+            await LocalChatStorage.instance.deleteLocalMessage(
+              chatId,
+              localMsgId,
+            );
+            return;
+          }
+
+          final stagedMsg = localMsg.copyWith(mediaUrl: staged.path);
+          await LocalChatStorage.instance.saveMessage(
+            deviceId: chatId,
+            peerName: peerName,
+            message: stagedMsg,
+            peerUserId: peerUserId,
+          );
+
+          if (mounted) {
+            final idx = _messages.indexWhere((m) => m.id == localMsgId);
+            if (idx >= 0) {
+              setState(() {
+                _messages[idx] = _messages[idx].copyWith(mediaUrl: staged.path);
+              });
+            }
+          }
+
+          OutgoingAttachmentManager.instance.enqueue(OutgoingJob(
+            localId: localMsgId,
+            chatId: chatId,
+            peerName: peerName,
+            peerUserId: peerUserId,
+            file: staged,
+            fileName: sendFileName,
+            fileType: fileType,
+            messageText: messageText,
+            secretKey: secretKey,
+            localTimestamp: localTimestamp,
+            replyToId: replyId,
+            isHd: isHd,
+            bundleId: bundleId,
+          ));
+        } catch (error) {
+          debugPrint('[ATTACHMENT STAGING ERROR] $error');
+          AttachmentUploadService.instance.markFailed(
+            localMsgId,
+            'Unable to prepare file',
+          );
+          await LocalChatStorage.instance.updateLocalMessageStatus(
+            chatId,
+            localMsgId,
+            'failed',
+          );
+          if (mounted) {
+            _setMessageStatus(localMsgId, 'failed');
+            AppToast.show(
+              AppToast.userFriendlyMessage('Unable to queue attachment: $error'),
+              isError: true,
+            );
+          }
+        } finally {
+          _pendingAttachmentStaging.remove(localMsgId);
+        }
+      });
+      _stagingTail = stageFuture.catchError((_) {});
+      await stageFuture;
     } catch (error) {
       debugPrint('[ATTACHMENT DISPATCH ERROR] $error');
       if (mounted) {
@@ -3551,6 +3673,13 @@ class _ChatDetailPageState extends State<ChatDetailPage>
     for (final m in List<ChatMessage>.of(_messages)) {
       if (!m.id.startsWith('local_upload_')) continue;
       if (mgr.isActive(m.id)) continue;          // still uploading: leave it alone
+      if (_pendingGifDownloads.contains(m.id)) continue; // GIF still downloading
+      if (_pendingAttachmentStaging.contains(m.id)) continue; // staging copy in flight
+      if (OutgoingMessageQueueService.instance
+          .itemsForChat(widget.conversation.id)
+          .any((q) => q.localId == m.id)) {
+        continue; // fallback GIF/message owned by OutgoingMessageQueueService
+      }
       final path = m.mediaUrl;
       mgr.adopt(OutgoingJob(
         localId: m.id,
@@ -3564,6 +3693,7 @@ class _ChatDetailPageState extends State<ChatDetailPage>
         secretKey: 'chat_key_${widget.conversation.id}',
         localTimestamp: m.timestamp,
         replyToId: m.replyToId,
+        bundleId: m.bundleId,
       ));
       _setMessageStatus(m.id, 'failed');
     }
@@ -3577,11 +3707,16 @@ class _ChatDetailPageState extends State<ChatDetailPage>
           .reduce((a, b) => a.isAfter(b) ? a : b);
       if (!ts.isAfter(latest)) ts = latest.add(const Duration(milliseconds: 10));
     }
+    if (_lastAttachmentTimestamp != null &&
+        !ts.isAfter(_lastAttachmentTimestamp!)) {
+      ts = _lastAttachmentTimestamp!.add(const Duration(milliseconds: 10));
+    }
     return ts;
   }
 
   Future<void> _sendSticker(StickerItem sticker) async {
     final ts = _nextLocalTimestamp();
+    _lastAttachmentTimestamp = ts;
     final localId = 'local_${DateTime.now().microsecondsSinceEpoch}_${_textSeq++}';
     final optimistic = ChatMessage(
       id: localId,
@@ -3615,70 +3750,151 @@ class _ChatDetailPageState extends State<ChatDetailPage>
   }
 
   void _sendGif(GifItem gif) {
-    _gifQueueTail = _gifQueueTail
-        .then((_) => _sendGifNow(gif))
-        .catchError((e) => debugPrint('[GIF QUEUE] $e'));
-  }
-
-  Future<void> _sendGifNow(GifItem gif) async {
-    final online = await OutgoingMessageQueueService.instance.checkReachability();
-    if (online) {
-      try {
-        final docsDir = await getApplicationDocumentsDirectory();
-        final dir = Directory('${docsDir.path}${Platform.pathSeparator}chat_attachments');
-        if (!await dir.exists()) await dir.create(recursive: true);
-        final safeId = gif.id.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
-        final name = 'gif_${safeId}_${DateTime.now().microsecondsSinceEpoch}.gif';
-        final file = File('${dir.path}${Platform.pathSeparator}$name');
-
-        final res = await http.get(Uri.parse(gif.gifUrl)).timeout(const Duration(seconds: 8));
-        if (res.statusCode == 200) {
-          await file.writeAsBytes(res.bodyBytes);
-          await _uploadAndSendAttachment(
-            file: file,
-            fileName: name,
-            fileType: 'image/gif',
-            caption: 'GIF',
-          );
-          return;
-        }
-      } catch (e) {
-        debugPrint('[SEND GIF FILE ERROR] $e');
-      }
-    }
-
-    // Fallback or offline: queue the GIF URL via OutgoingMessageQueueService
+    final chatId = widget.conversation.id;
+    final peerName = _chatName;
+    final peerUserId = widget.conversation.peerUserId;
+    final secretKey = 'chat_key_$chatId';
+    final replyId =
+        _replyingMessage == null ? null : int.tryParse(_replyingMessage!.id);
     final ts = _nextLocalTimestamp();
-    final localId = 'local_${DateTime.now().microsecondsSinceEpoch}_${_textSeq++}';
+    _lastAttachmentTimestamp = ts;
+    final safeId = gif.id.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
+    final fileName = 'gif_${safeId}_${ts.microsecondsSinceEpoch}.gif';
+    final localId =
+        'local_upload_${DateTime.now().microsecondsSinceEpoch}_${_textSeq++}';
+
     final optimistic = ChatMessage(
       id: localId,
       senderId: 'user',
-      content: gif.gifUrl,
+      content: 'GIF',
       timestamp: ts,
       type: 'image/gif',
       mediaUrl: gif.gifUrl,
+      fileName: fileName,
       status: 'sending',
       isRead: false,
+      isDelivered: false,
       clientId: localId,
+      replyToId: replyId,
     );
+
+    _pendingGifDownloads.add(localId);
+
     if (mounted) {
       setState(() {
-        _messages = [..._messages, optimistic];
+        _messages = [..._messages, optimistic]..sort(_compareChatMessages);
+        _replyingMessage = null;
       });
       _scrollToBottom();
     }
-    unawaited(
-      OutgoingMessageQueueService.instance.enqueueAndSend(
-        chatId: widget.conversation.id,
-        peerName: _chatName,
-        peerUserId: widget.conversation.peerUserId,
+
+    // Persist immediately so leaving chat mid-send preserves the optimistic bubble
+    final initialSave = LocalChatStorage.instance.saveMessage(
+      deviceId: chatId,
+      peerName: peerName,
+      message: optimistic,
+      clearTyping: true,
+      peerUserId: peerUserId,
+    );
+
+    _gifQueueTail = _gifQueueTail
+        .then((_) async {
+          await initialSave;
+          await _processGifSend(
+            gif: gif,
+            optimistic: optimistic,
+            chatId: chatId,
+            peerName: peerName,
+            peerUserId: peerUserId,
+            secretKey: secretKey,
+          );
+        })
+        .catchError((e) => debugPrint('[GIF QUEUE] $e'));
+  }
+
+  Future<void> _processGifSend({
+    required GifItem gif,
+    required ChatMessage optimistic,
+    required String chatId,
+    required String peerName,
+    required int? peerUserId,
+    required String secretKey,
+  }) async {
+    try {
+      final online =
+          await OutgoingMessageQueueService.instance.checkReachability();
+      if (online) {
+        try {
+          final docsDir = await getApplicationDocumentsDirectory();
+          final dir = Directory(
+            '${docsDir.path}${Platform.pathSeparator}chat_attachments',
+          );
+          if (!await dir.exists()) await dir.create(recursive: true);
+          final name = optimistic.fileName ??
+              'gif_${DateTime.now().microsecondsSinceEpoch}.gif';
+          final file = File('${dir.path}${Platform.pathSeparator}$name');
+
+          final res = await http
+              .get(Uri.parse(gif.gifUrl))
+              .timeout(const Duration(seconds: 8));
+          if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) {
+            await file.writeAsBytes(res.bodyBytes);
+            AttachmentCacheService.instance.updateCache(gif.gifUrl, file.path);
+
+            final localFileMsg = optimistic.copyWith(mediaUrl: file.path);
+            await LocalChatStorage.instance.saveMessage(
+              deviceId: chatId,
+              peerName: peerName,
+              message: localFileMsg,
+              peerUserId: peerUserId,
+            );
+
+            if (mounted) {
+              final idx = _messages.indexWhere((m) => m.id == optimistic.id);
+              if (idx >= 0) {
+                setState(() {
+                  _messages[idx] = _messages[idx].copyWith(mediaUrl: file.path);
+                });
+              }
+            }
+
+            OutgoingAttachmentManager.instance.enqueue(
+              OutgoingJob(
+                localId: optimistic.id,
+                chatId: chatId,
+                peerName: peerName,
+                peerUserId: peerUserId,
+                file: file,
+                fileName: name,
+                fileType: 'image/gif',
+                messageText: 'GIF',
+                secretKey: secretKey,
+                localTimestamp: optimistic.timestamp,
+                replyToId: optimistic.replyToId,
+              ),
+            );
+            return;
+          }
+        } catch (e) {
+          debugPrint('[SEND GIF FILE ERROR] $e');
+        }
+      }
+
+      // Fallback or offline: queue the GIF URL via OutgoingMessageQueueService
+      await OutgoingMessageQueueService.instance.enqueueAndSend(
+        chatId: chatId,
+        peerName: peerName,
+        peerUserId: peerUserId,
         text: gif.gifUrl,
         fileType: 'image/gif',
         filePath: gif.gifUrl,
-        localTimestamp: ts,
-        localId: localId,
-      ),
-    );
+        replyToId: optimistic.replyToId,
+        localTimestamp: optimistic.timestamp,
+        localId: optimistic.id,
+      );
+    } finally {
+      _pendingGifDownloads.remove(optimistic.id);
+    }
   }
 
   void _scrollToBottom() {
@@ -3705,34 +3921,58 @@ class _ChatDetailPageState extends State<ChatDetailPage>
   }
 
   void _startVoiceCall() {
-    final chatId = int.tryParse(widget.conversation.id);
-    if (chatId == null) return;
-    try {
-      CallService.instance.startCall(
-        chatHeadId: chatId,
-        type: CallType.voice,
-        name: _chatName,
-        avatar: _chatAvatar,
-        peerUserId: widget.conversation.peerUserId,
-      ).catchError(_handleCallStartError);
-    } catch (e) {
-      _handleCallStartError(e);
-    }
+    unawaited(_startCallWithAdGate(CallType.voice));
   }
 
   void _startVideoCall() {
+    unawaited(_startCallWithAdGate(CallType.video));
+  }
+
+  Future<void> _startCallWithAdGate(CallType type) async {
+    if (_isStartingCall) return;
     final chatId = int.tryParse(widget.conversation.id);
     if (chatId == null) return;
+
+    if (CallService.instance.state != CallState.idle) {
+      AppToast.show('You are already in a call', isError: true);
+      return;
+    }
+
+    final sub = SubscriptionService.instance;
+    if (!sub.isPro && sub.remainingCallSeconds == 0) {
+      unawaited(
+        CallLimitDialog.show(
+          context,
+          serverMessage: 'Your 15-minute free call limit has been reached.',
+        ),
+      );
+      return;
+    }
+
+    _isStartingCall = true;
     try {
-      CallService.instance.startCall(
+      final adResult = await AdManagerService.instance.showRewardedBeforeCall();
+      if (adResult != PreCallAdResult.proceed) {
+        if (mounted) {
+          AppToast.show('Watch the full ad to start your call.', isError: true);
+        }
+        return;
+      }
+      if (CallService.instance.state != CallState.idle ||
+          CallService.instance.isCalculatorVisibleNotifier.value) {
+        return;
+      }
+      await CallService.instance.startCall(
         chatHeadId: chatId,
-        type: CallType.video,
+        type: type,
         name: _chatName,
         avatar: _chatAvatar,
         peerUserId: widget.conversation.peerUserId,
-      ).catchError(_handleCallStartError);
+      );
     } catch (e) {
       _handleCallStartError(e);
+    } finally {
+      _isStartingCall = false;
     }
   }
 
@@ -4506,6 +4746,7 @@ class _ChatDetailPageState extends State<ChatDetailPage>
                               onDisappearingMessages:
                                   _showDisappearingMessagesPicker,
                               onToggleMute: _toggleMuteCurrentChat,
+                              onClearChat: _confirmClearChat,
                             ),
                           ),
 

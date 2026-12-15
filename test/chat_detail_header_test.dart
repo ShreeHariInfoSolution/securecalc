@@ -105,9 +105,9 @@ void main() {
       var searched = false;
       var openedMedia = false;
       var openedTheme = false;
-      var openedDisappearing = false;
       var toggledMute = false;
       var blocked = false;
+      var clearedChat = false;
       var videoCalled = false;
       var voiceCalled = false;
 
@@ -124,9 +124,10 @@ void main() {
               onSearchMessages: () => searched = true,
               onOpenMediaGallery: () => openedMedia = true,
               onOpenChatTheme: () => openedTheme = true,
-              onDisappearingMessages: () => openedDisappearing = true,
+              onDisappearingMessages: () {},
               onToggleMute: () => toggledMute = true,
               onBlockTap: () => blocked = true,
+              onClearChat: () => clearedChat = true,
               onVideoCallTap: () => videoCalled = true,
               onVoiceCallTap: () => voiceCalled = true,
             ),
@@ -148,7 +149,7 @@ void main() {
       expect(header.showVoiceCall, isTrue);
       expect(
         header.menuItems.map((e) => e.id).toList(),
-        ['search', 'info', 'media', 'theme', 'disappearing', 'mute', 'block'],
+        ['search', 'info', 'media', 'theme', 'mute', 'block', 'clear_chat'],
       );
 
       header.onVideoCallTap?.call();
@@ -157,9 +158,9 @@ void main() {
       header.onMenuAction('info');
       header.onMenuAction('media');
       header.onMenuAction('theme');
-      header.onMenuAction('disappearing');
       header.onMenuAction('mute');
       header.onMenuAction('block');
+      header.onMenuAction('clear_chat');
 
       expect(videoCalled, isTrue);
       expect(voiceCalled, isTrue);
@@ -167,9 +168,9 @@ void main() {
       expect(openedInfo, isTrue);
       expect(openedMedia, isTrue);
       expect(openedTheme, isTrue);
-      expect(openedDisappearing, isTrue);
       expect(toggledMute, isTrue);
       expect(blocked, isTrue);
+      expect(clearedChat, isTrue);
 
       // Progressive top-to-bottom blur & gradient scrim renders behind UiKitView
       expect(

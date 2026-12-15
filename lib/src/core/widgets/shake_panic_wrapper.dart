@@ -4,6 +4,7 @@ import '../config/app_preferences.dart';
 import '../utils/shake_detector.dart';
 import '../../features/calculator/presentation/pages/calculator_page.dart';
 import '../../features/chat/domain/services/call_service.dart';
+import '../../features/chat/domain/services/socket_chat_service.dart';
 import '../../features/calling/domain/p2p_call_service.dart' as p2p;
 
 /// Wraps secret vault pages to listen for real device shakes and instantly pop back to Calculator.
@@ -49,6 +50,9 @@ class _ShakePanicWrapperState extends State<ShakePanicWrapper> {
     SystemChannels.textInput.invokeMethod('TextInput.hide');
 
     // Instantly navigate back to CalculatorPage clearing route history
+    SocketChatService.instance.isDuressModeActive = false;
+    CallService.instance.isCalculatorVisibleNotifier.value = true;
+    SocketChatService.instance.disconnectIfNotAllowed();
     Navigator.of(context).pushAndRemoveUntil(
       PageRouteBuilder(
         transitionDuration: Duration.zero,

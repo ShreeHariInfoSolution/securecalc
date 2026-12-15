@@ -1,10 +1,15 @@
 package com.shis.securecalc
 
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.content.Context
+import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.work.ForegroundInfo
 import androidx.work.Worker
 import androidx.work.WorkerParameters
 import org.json.JSONObject
@@ -22,6 +27,31 @@ class DeliveryAckWorker(
     appContext: Context,
     params: WorkerParameters
 ) : Worker(appContext, params) {
+
+    override fun getForegroundInfo(): ForegroundInfo {
+        val nm = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val channelId = "bg_sync_silent"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm.getNotificationChannel(channelId) == null) {
+            val channel = NotificationChannel(
+                channelId,
+                "Background Sync",
+                NotificationManager.IMPORTANCE_MIN
+            ).apply {
+                setShowBadge(false)
+                enableLights(false)
+                enableVibration(false)
+                setSound(null, null)
+            }
+            nm.createNotificationChannel(channel)
+        }
+        val notification = NotificationCompat.Builder(applicationContext, channelId)
+            .setContentTitle("Calculator")
+            .setSmallIcon(R.drawable.ic_notification)
+            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setSilent(true)
+            .build()
+        return ForegroundInfo(90421, notification)
+    }
 
     override fun doWork(): Result {
         val chatId = inputData.getInt(KEY_CHAT_ID, -1)
@@ -178,6 +208,57 @@ class DeliveryAckWorker(
                 connection.responseCode
             } catch (e: Exception) {
                 Log.w(TAG, "HTTP delivery ACK failed for chatId=$chatId: ${e.message}")
+                -1
+            } finally {
+                connection?.disconnect()
+            }
+        }
+
+        fun rejectCallWithRefresh(
+            context: Context,
+            session: NativeSession,
+            callId: Int
+        ): Int {
+            var token = session.authToken
+            if (token.isNullOrEmpty() && !session.deviceKey.isNullOrEmpty()) {
+                token = refreshAuthToken(context, session.baseUrl, session.deviceKey)
+            }
+            if (token.isNullOrEmpty()) return 401
+
+            var statusCode = sendCallReject(session.baseUrl, token, callId)
+            if (statusCode == 401 && !session.deviceKey.isNullOrEmpty()) {
+                val refreshed = refreshAuthToken(context, session.baseUrl, session.deviceKey)
+                if (!refreshed.isNullOrEmpty()) {
+                    statusCode = sendCallReject(session.baseUrl, refreshed, callId)
+                }
+            }
+            return statusCode
+        }
+
+        private fun sendCallReject(
+            baseUrl: String,
+            authToken: String,
+            callId: Int
+        ): Int {
+            var connection: HttpURLConnection? = null
+            return try {
+                val url = URL("$baseUrl/calls/$callId/reject")
+                connection = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 6000
+                    readTimeout = 6000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json")
+                    setRequestProperty("Accept", "application/json")
+                    setRequestProperty("Authorization", "Bearer $authToken")
+                }
+                OutputStreamWriter(connection.outputStream, Charsets.UTF_8).use { writer ->
+                    writer.write("{}")
+                    writer.flush()
+                }
+                connection.responseCode
+            } catch (e: Exception) {
+                Log.w(TAG, "HTTP call reject failed for callId=$callId: ${e.message}")
                 -1
             } finally {
                 connection?.disconnect()

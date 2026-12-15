@@ -10,6 +10,7 @@ import 'package:securecalc/src/core/utils/media_compression_service.dart';
 
 import '../entities/chat_message.dart';
 import '../utils/chat_link_parser.dart';
+import '../utils/forward_marker.dart';
 import 'attachment_cache_service.dart';
 import 'attachment_upload_service.dart';
 import 'e2e_crypto_service.dart';
@@ -48,6 +49,7 @@ class OutgoingJob {
   final File file; // permanent staged copy, never deleted
   final DateTime localTimestamp;
   final bool isHd;
+  final String? bundleId;
   int attempt = 0;
   bool autoRetryOnReconnect;
   OutgoingJob({
@@ -63,6 +65,7 @@ class OutgoingJob {
     this.peerUserId,
     this.replyToId,
     this.isHd = false,
+    this.bundleId,
     this.autoRetryOnReconnect = false,
   });
 
@@ -79,6 +82,7 @@ class OutgoingJob {
         'localTimestampMs': localTimestamp.millisecondsSinceEpoch,
         'replyToId': replyToId,
         'isHd': isHd,
+        'bundleId': bundleId,
         'autoRetryOnReconnect': autoRetryOnReconnect,
       };
 
@@ -103,6 +107,7 @@ class OutgoingJob {
       ),
       replyToId: int.tryParse(json['replyToId']?.toString() ?? ''),
       isHd: json['isHd'] == true,
+      bundleId: json['bundleId']?.toString(),
       autoRetryOnReconnect: json['autoRetryOnReconnect'] == true,
     );
   }
@@ -123,6 +128,7 @@ class OutgoingAttachmentManager {
   SharedPreferences? _prefs;
   int? _accountId;
   int _accountEpoch = 0;
+  DateTime? _lastOfflineToastAt;
 
   final _events = StreamController<OutgoingEvent>.broadcast();
   Stream<OutgoingEvent> get events => _events.stream;
@@ -331,10 +337,15 @@ class OutgoingAttachmentManager {
       OutgoingMessageQueueService.instance.onConnectivityChanged(
         isLikelyOnline: false,
       );
-      AppToast.show(
-        'No internet connection. ${j.fileName} will send when online.',
-        isError: true,
-      );
+      final now = DateTime.now();
+      if (_lastOfflineToastAt == null ||
+          now.difference(_lastOfflineToastAt!).inSeconds >= 3) {
+        _lastOfflineToastAt = now;
+        AppToast.show(
+          'No internet connection. Attachments will send when online.',
+          isError: true,
+        );
+      }
       return;
     }
 
@@ -406,7 +417,7 @@ class OutgoingAttachmentManager {
           final sm = await ServerApiService.instance.sendMessageREST(
             chatId: int.tryParse(j.chatId) ?? 0,
             message: E2eCryptoService.instance.encryptText(
-              j.messageText,
+              encodeMessageMarkers(j.messageText, bundleId: j.bundleId),
               j.secretKey,
             ),
             file: tmp,
@@ -457,6 +468,7 @@ class OutgoingAttachmentManager {
             peerUserId: j.peerUserId,
             replyToId: j.replyToId,
             clientId: j.localId,
+            bundleId: j.bundleId,
           );
           if (fb == null) throw Exception('The file message could not be sent.');
           return (
@@ -515,6 +527,7 @@ class OutgoingAttachmentManager {
             ? 'read'
             : (r.isDelivered ? 'delivered' : 'sent'),
         replyToId: j.replyToId,
+        bundleId: j.bundleId,
       );
       await LocalChatStorage.instance.saveMessage(
         deviceId: j.chatId,

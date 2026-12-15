@@ -1,16 +1,22 @@
 package com.shis.securecalc
 
+import android.app.ActivityManager
+import android.app.NotificationManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.util.Log
+import androidx.core.app.NotificationManagerCompat
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkManager
 import org.json.JSONObject
 import java.util.concurrent.Executors
@@ -23,14 +29,27 @@ class DeliveryAckReceiver : BroadcastReceiver() {
         val type = extractString(extras, listOf("type"))?.lowercase()
         val status = extractString(extras, listOf("status"))?.lowercase()
         val callId = extractInt(extras, listOf("call_id", "callId"))
+        val appContext = context.applicationContext ?: context
 
-        // Ignore incoming call signaling pushes
-        val isCallEvent = type == "incoming_call" ||
+        val isCallEnded = type == "call_ended" ||
+            status in setOf("ended", "cancelled", "rejected", "missed", "busy")
+        if (isCallEnded) {
+            IncomingCallActivity.dismissIfActive(appContext, callId)
+            SecureCallConnectionService.endConnection(callId)
+            return
+        }
+
+        val isIncomingCall = type == "incoming_call" ||
             type == "call" ||
-            type == "call_ended" ||
-            (callId != null && callId > 0) ||
-            status in setOf("ringing", "calling", "incoming", "ended", "cancelled", "rejected", "missed", "busy")
-        if (isCallEvent) return
+            (callId != null && callId > 0 && status in setOf("ringing", "calling", "incoming"))
+        if (isIncomingCall) {
+            if (callId != null && callId > 0) {
+                handleIncomingCallFallback(appContext, extras, callId)
+            }
+            return
+        }
+
+        if (callId != null && callId > 0) return
 
         val chatId = extractInt(extras, listOf("chat_head_id", "chat_id", "chatId", "chatHeadId", "id"))
             ?: return
@@ -40,7 +59,6 @@ class DeliveryAckReceiver : BroadcastReceiver() {
             listOf("sender_id", "senderId", "sender_user_id", "from_id", "fromId", "user_id", "userId")
         )
 
-        val appContext = context.applicationContext ?: context
         val session = DeliveryAckWorker.readNativeSession(appContext) ?: return
         if (!session.currentUserId.isNullOrEmpty() &&
             !senderId.isNullOrEmpty() &&
@@ -72,6 +90,87 @@ class DeliveryAckReceiver : BroadcastReceiver() {
         }
     }
 
+    private fun handleIncomingCallFallback(
+        appContext: Context,
+        extras: Bundle,
+        callId: Int
+    ) {
+        val chatHeadId = extractInt(extras, listOf("chat_head_id", "chatId", "chat_id")) ?: 0
+        val callerId = extractInt(extras, listOf("caller_id", "sender_id", "peer_user_id", "callerId")) ?: 0
+        val callerName = extractString(extras, listOf("caller_name", "callerName", "nameCaller", "name")) ?: "Incoming Call"
+        val callType = extractString(extras, listOf("call_type", "callType")) ?: "voice"
+        val avatar = extractString(extras, listOf("avatar", "caller_avatar", "callerAvatar")) ?: ""
+        val isVideo = callType.equals("video", ignoreCase = true)
+
+        // When the app is in foreground, Flutter PushService / GlobalCallOverlay renders the call directly.
+        if (isAppInForeground(appContext)) return
+
+        val blocked = isCallNotificationBlocked(appContext)
+        if (!blocked) return
+
+        SecureCallConnectionService.notifyIncomingCall(
+            context = appContext,
+            callId = callId,
+            callerName = callerName,
+            isVideo = isVideo
+        )
+
+        val canOverlay = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(appContext)
+        if (canOverlay) {
+            Log.d(TAG, "Notifications/call UI blocked; launching native IncomingCallActivity for callId=$callId")
+            IncomingCallActivity.launch(
+                context = appContext,
+                callId = callId,
+                chatHeadId = chatHeadId,
+                callerId = callerId,
+                callerName = callerName,
+                callType = callType,
+                avatar = avatar
+            )
+        } else {
+            Log.d(TAG, "Notifications blocked and SYSTEM_ALERT_WINDOW not granted for callId=$callId")
+        }
+    }
+
+    private fun isCallNotificationBlocked(context: Context): Boolean {
+        val notificationsEnabled = try {
+            NotificationManagerCompat.from(context).areNotificationsEnabled()
+        } catch (_: Exception) {
+            true
+        }
+        if (!notificationsEnabled) return true
+
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm != null) {
+            val channel = nm.getNotificationChannel("incoming_calls")
+                ?: nm.getNotificationChannel("callkit_incoming_channel_id")
+            if (channel != null && channel.importance == NotificationManager.IMPORTANCE_NONE) {
+                return true
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && nm != null) {
+            try {
+                if (!nm.canUseFullScreenIntent()) return true
+            } catch (_: Exception) {
+            }
+        }
+        return false
+    }
+
+    private fun isAppInForeground(context: Context): Boolean {
+        return try {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
+            val procs = am.runningAppProcesses ?: return false
+            val pkg = context.packageName
+            procs.any {
+                it.processName == pkg &&
+                    it.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun enqueueRetryWorker(context: Context, chatId: Int, messageId: Int?) {
         try {
             val input = Data.Builder()
@@ -90,6 +189,7 @@ class DeliveryAckReceiver : BroadcastReceiver() {
             val request = OneTimeWorkRequestBuilder<DeliveryAckWorker>()
                 .setInputData(input)
                 .setConstraints(constraints)
+                .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 10, TimeUnit.SECONDS)
                 .build()
 

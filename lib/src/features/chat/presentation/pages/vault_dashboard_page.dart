@@ -8,7 +8,9 @@ import '../../../../core/widgets/shake_panic_wrapper.dart';
 import '../../../calculator/presentation/pages/calculator_page.dart';
 import '../../../private_folder/presentation/pages/private_folder_page.dart';
 import '../../domain/entities/chat_conversation.dart';
+import '../../domain/services/call_service.dart';
 import '../../domain/services/local_chat_storage.dart';
+import '../../domain/services/socket_chat_service.dart';
 import '../widgets/vault_action_card.dart';
 import '../widgets/vault_dashboard_header.dart';
 import '../widgets/vault_security_status_card.dart';
@@ -221,6 +223,9 @@ class _VaultDashboardPageState extends State<VaultDashboardPage>
                               ),
                             ),
                             onPressed: () {
+                              SocketChatService.instance.isDuressModeActive = false;
+                              CallService.instance.isCalculatorVisibleNotifier.value = true;
+                              SocketChatService.instance.disconnectIfNotAllowed();
                               Navigator.of(
                                 context,
                                 rootNavigator: true,

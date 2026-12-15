@@ -131,11 +131,28 @@ class _ChatMessageListState extends State<ChatMessageList> {
     for (final m in newMsgs) {
       if (oldIds.contains(m.id)) continue;
 
-      final i = removedLocals.indexWhere((o) =>
-      o.senderId == m.senderId &&
-          ((o.hasMedia && m.hasMedia)
-              ? o.fileName == m.fileName
-              : o.content.trim() == m.content.trim()));
+      final mClientId = m.clientId?.trim() ?? '';
+      var i = -1;
+      if (mClientId.isNotEmpty) {
+        i = removedLocals.indexWhere(
+          (o) =>
+              o.senderId == m.senderId &&
+              (o.id == mClientId || o.clientId?.trim() == mClientId),
+        );
+      }
+      if (i < 0 && mClientId.isEmpty) {
+        i = removedLocals.indexWhere((o) {
+          if (o.senderId != m.senderId) return false;
+          final oClientId = o.clientId?.trim() ?? '';
+          if (oClientId.isNotEmpty && oClientId == m.id) return true;
+          return (o.hasMedia && m.hasMedia)
+              ? (o.fileName != null &&
+                  o.fileName!.isNotEmpty &&
+                  o.fileName == m.fileName)
+              : (o.content.trim().isNotEmpty &&
+                  o.content.trim() == m.content.trim());
+        });
+      }
       if (i >= 0) {
         final o = removedLocals.removeAt(i);
         _keyAlias[m.id] = _keyAlias[o.id] ?? o.id; // same key, no remount
@@ -199,8 +216,6 @@ class _ChatMessageListState extends State<ChatMessageList> {
     return false;
   }
 
-  static const int _groupWindowMinutes = 15;
-
   bool _isMediaMessage(ChatMessage msg) {
     if (msg.isDeleted || msg.isCallMessage) return false;
     final type = msg.type.toLowerCase().trim();
@@ -236,9 +251,9 @@ class _ChatMessageListState extends State<ChatMessageList> {
     return true;
   }
 
-  /// A message continues the previous album when it has no caption of its own.
-  /// CHANGED: forwarded and normal media never share an album, so the
-  /// "Forwarded" tag always matches every item in the group.
+  /// A message continues the previous album ONLY when both share the same
+  /// persisted [bundleId] from a multi-select/forward batch, match sender and
+  /// forwarded state, and this item has no individual caption of its own.
   bool _isGroupFollower(int i) {
     if (i <= 0) return false;
     final cur = widget.messages[i];
@@ -248,18 +263,12 @@ class _ChatMessageListState extends State<ChatMessageList> {
     if (cur.senderId != prev.senderId) return false;
     if (cur.isForwarded != prev.isForwarded) return false;
 
-    final timeDiffSec = cur.timestamp.difference(prev.timestamp).inSeconds.abs();
-    if (timeDiffSec > _groupWindowMinutes * 60) return false;
+    final curBundle = cur.bundleId?.trim() ?? '';
+    final prevBundle = prev.bundleId?.trim() ?? '';
+    if (curBundle.isEmpty || curBundle != prevBundle) return false;
 
-    // A message with its own individual caption is ALWAYS its own separate message.
+    // A message with its own individual caption starts its own bubble.
     if (_hasCaption(cur)) return false;
-
-    // If cur has no caption:
-    // It follows prev if prev has no caption OR if prev and cur were sent in the same batch (<= 3s)
-    final prevHasCap = _hasCaption(prev);
-    if (prevHasCap && timeDiffSec > 3) {
-      return false;
-    }
 
     return true;
   }

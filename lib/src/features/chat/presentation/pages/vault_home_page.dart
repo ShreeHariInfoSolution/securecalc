@@ -10,9 +10,11 @@ import 'package:securecalc/src/features/chat/domain/services/server_api_service.
 import 'package:securecalc/src/features/subscription/domain/services/ad_manager_service.dart';
 import 'package:securecalc/src/features/subscription/domain/services/subscription_service.dart';
 
+import '../../domain/services/call_service.dart';
 import '../../domain/services/deeplink/deep_link_handler.dart';
 import '../../domain/services/push_service.dart';
 import '../../domain/services/server_chat_manager.dart';
+import '../../domain/services/socket_chat_service.dart';
 import 'conversation_list_page.dart';
 
 class VaultHomePage extends StatefulWidget {
@@ -35,6 +37,12 @@ class _VaultHomePageState extends State<VaultHomePage> {
 
   Future<void> _checkAuth() async {
     if (widget.isDuressMode) {
+      SocketChatService.instance.isDuressModeActive = true;
+      SocketChatService.instance.disconnectIfNotAllowed();
+      AdManagerService.instance.setVaultActive(
+        isUnlocked: false,
+        isDuressMode: true,
+      );
       if (mounted) {
         setState(() {
           _isLoggingIn = false;
@@ -42,6 +50,8 @@ class _VaultHomePageState extends State<VaultHomePage> {
       }
       return;
     }
+
+    SocketChatService.instance.isDuressModeActive = false;
 
     final isAuthenticated = ServerApiService.instance.authToken != null;
     if (!isAuthenticated) {
@@ -118,6 +128,9 @@ class _VaultHomePageState extends State<VaultHomePage> {
         FocusManager.instance.primaryFocus?.unfocus();
         FocusScope.of(context).unfocus();
         SystemChannels.textInput.invokeMethod('TextInput.hide');
+        SocketChatService.instance.isDuressModeActive = false;
+        CallService.instance.isCalculatorVisibleNotifier.value = true;
+        SocketChatService.instance.disconnectIfNotAllowed();
         Navigator.of(context).pushAndRemoveUntil(
           PageRouteBuilder(
             transitionDuration: Duration.zero,

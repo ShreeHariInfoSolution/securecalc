@@ -8,13 +8,20 @@ import '../../domain/models/subscription_plan.dart';
 import '../../domain/services/ad_manager_service.dart';
 import '../../domain/services/subscription_service.dart';
 
-/// Anchored adaptive banner ad shown ONLY at the bottom of the chat list
-/// for Free (`ads_enabled == true && ad_config.banner_enabled == true`) users.
+enum VaultBannerPlacement { top, bottom }
+
+/// Anchored adaptive banner ad shown across Vault screens for Free
+/// (`ads_enabled == true && ad_config.banner_enabled == true`) users.
 /// Collapses smoothly to 0px and disposes immediately if `isPro` flips true.
 class VaultBannerAd extends StatefulWidget {
   final bool isDuressMode;
+  final VaultBannerPlacement placement;
 
-  const VaultBannerAd({super.key, this.isDuressMode = false});
+  const VaultBannerAd({
+    super.key,
+    this.isDuressMode = false,
+    this.placement = VaultBannerPlacement.top,
+  });
 
   @override
   State<VaultBannerAd> createState() => _VaultBannerAdState();
@@ -106,8 +113,10 @@ class _VaultBannerAdState extends State<VaultBannerAd> {
       return;
     }
 
-    AdSize? size = await AdSize.getLargeAnchoredAdaptiveBannerAdSize(width);
-    size ??= AdSize.banner;
+    final AdSize size = widget.placement == VaultBannerPlacement.top
+        ? AdSize.banner
+        : (await AdSize.getLargeAnchoredAdaptiveBannerAdSize(width) ??
+              AdSize.banner);
     if (!mounted || !_shouldShow) {
       _isLoading = false;
       _loadedWidth = null;
@@ -115,7 +124,7 @@ class _VaultBannerAdState extends State<VaultBannerAd> {
     }
 
     debugPrint(
-      '[ADS] Loading banner ad unitId=$unitId size=${size.width}x${size.height}',
+      '[ADS] Loading ${widget.placement.name} banner ad unitId=$unitId size=${size.width}x${size.height}',
     );
 
     final ad = BannerAd(
@@ -147,6 +156,7 @@ class _VaultBannerAdState extends State<VaultBannerAd> {
             '[ADS] Banner failed to load (code=${error.code}, domain=${error.domain}): ${error.message}',
           );
           AdManagerService.instance.isBannerVisibleNotifier.value = false;
+          AdManagerService.instance.setTopBannerHeight(0.0);
           if (mounted) {
             if (_isLoaded || _bannerAd != null) {
               setState(() {
@@ -192,12 +202,29 @@ class _VaultBannerAdState extends State<VaultBannerAd> {
     _isLoading = false;
     _loadedWidth = null;
     AdManagerService.instance.isBannerVisibleNotifier.value = false;
+    if (widget.placement == VaultBannerPlacement.top) {
+      AdManagerService.instance.setTopBannerHeight(0.0);
+    }
+  }
+
+  void _syncTopHeightIfNeeded(double targetHeight) {
+    if (widget.placement != VaultBannerPlacement.top) return;
+    if ((AdManagerService.instance.topBannerHeightNotifier.value - targetHeight)
+            .abs() <=
+        0.2) {
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      AdManagerService.instance.setTopBannerHeight(targetHeight);
+    });
   }
 
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final bottomInset = MediaQuery.paddingOf(context).bottom;
+    final mediaPadding = MediaQuery.paddingOf(context);
+    final isTop = widget.placement == VaultBannerPlacement.top;
 
     return ValueListenableBuilder<SubscriptionPlan>(
       valueListenable: SubscriptionService.instance.planNotifier,
@@ -214,23 +241,40 @@ class _VaultBannerAdState extends State<VaultBannerAd> {
                 _isLoaded &&
                 _bannerAd != null;
 
+            final computedHeight = visible
+                ? ((isTop ? mediaPadding.top : mediaPadding.bottom) +
+                      _bannerAd!.size.height.toDouble() +
+                      1.0)
+                : 0.0;
+            _syncTopHeightIfNeeded(computedHeight);
+
             return AnimatedSize(
               duration: const Duration(milliseconds: 240),
               curve: Curves.easeOutCubic,
-              alignment: Alignment.bottomCenter,
+              alignment: isTop ? Alignment.topCenter : Alignment.bottomCenter,
               child: visible
                   ? Container(
                       width: double.infinity,
-                      padding: EdgeInsets.only(bottom: bottomInset),
+                      padding: isTop
+                          ? EdgeInsets.only(top: mediaPadding.top)
+                          : EdgeInsets.only(bottom: mediaPadding.bottom),
                       decoration: BoxDecoration(
                         color: isDark
                             ? const Color(0xFF141416)
                             : const Color(0xFFF6F6FA),
                         border: Border(
-                          top: BorderSide(
-                            color: AppTheme.listDivider(isDark),
-                            width: 0.6,
-                          ),
+                          top: isTop
+                              ? BorderSide.none
+                              : BorderSide(
+                                  color: AppTheme.listDivider(isDark),
+                                  width: 0.6,
+                                ),
+                          bottom: isTop
+                              ? BorderSide(
+                                  color: AppTheme.listDivider(isDark),
+                                  width: 0.6,
+                                )
+                              : BorderSide.none,
                         ),
                       ),
                       child: Center(

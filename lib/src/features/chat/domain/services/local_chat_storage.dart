@@ -8,6 +8,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../entities/chat_conversation.dart';
 import '../entities/chat_message.dart';
 import '../models/server_models.dart';
+import '../utils/forward_marker.dart';
 import 'bot_assistant_service.dart';
 import 'presence_store.dart';
 
@@ -421,7 +422,8 @@ class LocalChatStorage {
         }
 
         final rawContent = m['content'] as String? ?? '';
-        final cleanContent = cleanMessageContentString(rawContent);
+        final extractedBundle = extractBundleMarker(rawContent);
+        final cleanContent = stripFwdMarker(cleanMessageContentString(rawContent));
 
         final msg = ChatMessage(
           id: m['id'] as String,
@@ -466,6 +468,7 @@ class LocalChatStorage {
           callType: m['callType'] as String?,
           callStatus: m['callStatus'] as String?,
           callDuration: m['callDuration'] as int?,
+          bundleId: (m['bundleId'] as String?) ?? extractedBundle,
         );
         if (!isMessageExpired(
           msg,
@@ -595,21 +598,35 @@ class LocalChatStorage {
       // 1. Save Message
       final messages = await loadMessages(deviceId);
       if (epoch != _accountEpoch) return;
+    bool isPendingLocalId(String id) =>
+        id.startsWith('local_') ||
+        id.startsWith('fwd_') ||
+        id.startsWith('temp_');
+    final incomingIsLocal = isPendingLocalId(message.id);
+    final incomingClientId = message.clientId?.trim() ?? '';
+
     final existingIdx = messages.indexWhere((m) {
       if (m.id == message.id) return true;
-      if (message.clientId != null &&
-          message.clientId!.isNotEmpty &&
-          (m.id == message.clientId || m.clientId == message.clientId)) {
+      final existingClientId = m.clientId?.trim() ?? '';
+      if (incomingClientId.isNotEmpty &&
+          (m.id == incomingClientId || existingClientId == incomingClientId)) {
         return true;
       }
-      if (m.clientId != null &&
-          m.clientId!.isNotEmpty &&
-          m.clientId == message.id) {
+      if (existingClientId.isNotEmpty && existingClientId == message.id) {
         return true;
       }
-      final isLocalId = m.id.startsWith('local_') ||
-          m.id.startsWith('fwd_') ||
-          message.id.startsWith('local_');
+
+      // A new outgoing pending message must never merge with an existing row
+      // unless its id or clientId matched above.
+      if (incomingIsLocal) return false;
+
+      // Only reconcile a server-confirmed message against a pending local row.
+      if (!isPendingLocalId(m.id)) return false;
+
+      // If the confirmed message carried an explicit clientId that did not match
+      // this pending row, never steal another message's pending slot.
+      if (incomingClientId.isNotEmpty) return false;
+
       final isMediaMsg = m.hasMedia ||
           message.hasMedia ||
           m.type == 'image/gif' ||
@@ -618,28 +635,21 @@ class LocalChatStorage {
       if (isMediaMsg) {
         final sameSender = m.senderId == message.senderId ||
             (m.senderId == 'user' && message.senderId == 'user');
-        final sameFileName = (m.fileName != null &&
+        final sameFileName = m.fileName != null &&
             message.fileName != null &&
             m.fileName!.isNotEmpty &&
-            m.fileName == message.fileName);
+            m.fileName == message.fileName;
         final sameUrl = m.mediaUrl != null &&
             m.mediaUrl!.isNotEmpty &&
             m.mediaUrl == message.mediaUrl;
-        final sameContent = m.content.trim().isNotEmpty &&
-            m.content.trim() == message.content.trim() &&
-            m.content.trim() != '[Attachment]' &&
-            m.content.trim() != 'Photo' &&
-            m.content.trim() != 'Video';
         final closeTime =
-            m.timestamp.difference(message.timestamp).inSeconds.abs() <= 60;
+            m.timestamp.difference(message.timestamp).inSeconds.abs() <= 120;
 
-        return isLocalId &&
-            sameSender &&
-            (sameUrl || sameFileName || (sameContent && closeTime));
+        return sameSender && (sameUrl || (sameFileName && closeTime));
       }
 
-      return isLocalId &&
-          m.senderId == message.senderId &&
+      return m.senderId == message.senderId &&
+          m.type == message.type &&
           m.content.trim() == message.content.trim() &&
           m.timestamp.difference(message.timestamp).inSeconds.abs() <= 3;
     });

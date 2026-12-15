@@ -1912,9 +1912,13 @@ class ServerMessageModel {
   bool forwardedFlag(String secretKey) =>
       msgType == 'system' ? false : hasFwdMarker(_decryptRaw(secretKey));
 
+  /// Persisted media bundle ID encoded inside the ciphertext (zero-backend).
+  String? bundleId(String secretKey) =>
+      msgType == 'system' ? null : extractBundleMarker(_decryptRaw(secretKey));
+
   String decryptedContent(String secretKey) => msgType == 'system'
       ? _decryptRaw(secretKey)
-      : stripFwdMarker(_decryptRaw(secretKey));
+      : stripMessageMarkers(_decryptRaw(secretKey));
 }
 
 /// Response returned by Auth Login/Register endpoints.

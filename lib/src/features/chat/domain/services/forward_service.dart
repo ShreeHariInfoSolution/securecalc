@@ -31,14 +31,18 @@ class ForwardService {
     final ordered = [...messages]
       ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
 
-    for (final t in targets) {
-      for (final m in ordered) {
+    for (var targetIdx = 0; targetIdx < targets.length; targetIdx++) {
+      final t = targets[targetIdx];
+      final bundleIds = _computeBundleIdsForBatch(ordered, targetIdx);
+      for (var i = 0; i < ordered.length; i++) {
+        final m = ordered[i];
         if (m.isDeleted || m.type == 'call' || m.msgType == 'call') continue;
+        final bundleId = bundleIds[i];
         try {
           if (_isFileBacked(m)) {
-            await _forwardFile(m, sourceChatId, t);
+            await _forwardFile(m, sourceChatId, t, bundleId: bundleId);
           } else {
-            await _forwardPlain(m, t);
+            await _forwardPlain(m, t, bundleId: bundleId);
           }
         } catch (e) {
           failures++;
@@ -48,6 +52,51 @@ class ForwardService {
     }
     unawaited(ServerChatManager.instance.syncChats());
     return failures;
+  }
+
+  static bool _isPhotoOrVideo(ChatMessage m) {
+    if (m.isDeleted || m.isCallMessage) return false;
+    final type = m.type.toLowerCase().trim();
+    if (type.contains('gif') || type == 'sticker') return false;
+    final url = (m.mediaUrl ?? '').toLowerCase().trim();
+    final name = (m.fileName ?? '').toLowerCase().trim();
+    final isImage = type.contains('image') ||
+        type == 'photo' ||
+        ['jpg', 'jpeg', 'png', 'webp', 'heic']
+            .any((e) => url.contains('.$e') || name.endsWith('.$e'));
+    final isVideo = type.contains('video') ||
+        ['mp4', 'mov', 'avi', 'mkv', 'webm', 'm4v']
+            .any((e) => url.contains('.$e') || name.endsWith('.$e'));
+    return (isImage || isVideo) && url.isNotEmpty;
+  }
+
+  /// Assigns a shared [bundleId] to each contiguous run of 2+ photo/video items
+  /// in a single forward batch so albums preserve WhatsApp-style grouping.
+  static List<String?> _computeBundleIdsForBatch(
+    List<ChatMessage> ordered,
+    int targetIdx,
+  ) {
+    final result = List<String?>.filled(ordered.length, null);
+    final baseTs = DateTime.now().microsecondsSinceEpoch;
+    var i = 0;
+    while (i < ordered.length) {
+      if (!_isPhotoOrVideo(ordered[i])) {
+        i++;
+        continue;
+      }
+      var end = i + 1;
+      while (end < ordered.length && _isPhotoOrVideo(ordered[end])) {
+        end++;
+      }
+      if (end - i >= 2) {
+        final bid = 'b_${baseTs}_${targetIdx}_$i';
+        for (var j = i; j < end; j++) {
+          result[j] = bid;
+        }
+      }
+      i = end;
+    }
+    return result;
   }
 
   static bool _isSticker(ChatMessage m) =>
@@ -61,7 +110,11 @@ class ForwardService {
   static bool _isFileBacked(ChatMessage m) =>
       m.hasMedia && !_isSticker(m) && !_isRemoteLink(m);
 
-  static Future<void> _forwardPlain(ChatMessage m, ChatConversation t) async {
+  static Future<void> _forwardPlain(
+    ChatMessage m,
+    ChatConversation t, {
+    String? bundleId,
+  }) async {
     final sticker = _isSticker(m);
     final link = _isRemoteLink(m);
     final sent = await ServerChatManager.instance.sendMessage(
@@ -72,6 +125,7 @@ class ForwardService {
       fileType: sticker ? 'sticker' : (link ? m.type : null),
       peerUserId: t.peerUserId,
       forwarded: true,
+      bundleId: bundleId,
     );
     if (sent == null) throw Exception('send failed');
   }
@@ -92,7 +146,11 @@ class ForwardService {
   }
 
   static Future<void> _forwardFile(
-      ChatMessage m, String sourceChatId, ChatConversation t) async {
+    ChatMessage m,
+    String sourceChatId,
+    ChatConversation t, {
+    String? bundleId,
+  }) async {
     final plain = await _plainFile(m, sourceChatId);
     final targetKey = 'chat_key_${t.id}';
     final fileName = (m.fileName?.isNotEmpty == true)
@@ -106,16 +164,23 @@ class ForwardService {
         '${tmpDir.path}${Platform.pathSeparator}fwd_${DateTime.now().microsecondsSinceEpoch}.tmp');
     await tmp.writeAsBytes(enc, flush: true);
 
+    final fwdClientId = 'fwd_${DateTime.now().microsecondsSinceEpoch}';
     try {
       final sm = await ServerApiService.instance.sendMessageREST(
         chatId: int.parse(t.id),
         // marker travels inside the encrypted text
-        message: E2eCryptoService.instance
-            .encryptText(addFwdMarker(m.content), targetKey),
+        message: E2eCryptoService.instance.encryptText(
+          encodeMessageMarkers(
+            m.content,
+            forwarded: true,
+            bundleId: bundleId,
+          ),
+          targetKey,
+        ),
         file: tmp,
         fileName: fileName,
         fileType: m.type,
-        clientId: 'fwd_${DateTime.now().microsecondsSinceEpoch}',
+        clientId: fwdClientId,
       );
       final serverPath = sm.filePath ?? '';
 
@@ -151,8 +216,10 @@ class ForwardService {
           type: m.type,
           mediaUrl: serverPath,
           fileName: fileName,
+          clientId: sm.clientId ?? fwdClientId,
           status: 'sent',
           isForwarded: true,
+          bundleId: bundleId,
         ),
       );
     } finally {

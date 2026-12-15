@@ -30,6 +30,7 @@ class ChatMessage {
   final String? callType;
   final String? callStatus;
   final int? callDuration;
+  final String? bundleId;
 
   MessageStatus get messageStatus {
     final s = status.toLowerCase().trim();
@@ -197,6 +198,7 @@ class ChatMessage {
     this.callType,
     this.callStatus,
     this.callDuration,
+    this.bundleId,
   });
 
   ChatMessage copyWith({
@@ -228,6 +230,7 @@ class ChatMessage {
     String? callType,
     String? callStatus,
     int? callDuration,
+    String? bundleId,
   }) {
     // Status can only move forward: sending (0) -> sent (1) -> delivered (2) -> read (3)
     // Special case: 'failed' can supersede 'sending' when local upload/send fails.
@@ -297,8 +300,14 @@ class ChatMessage {
       callType: callType ?? this.callType,
       callStatus: callStatus ?? this.callStatus,
       callDuration: callDuration ?? this.callDuration,
+      bundleId: bundleId ?? this.bundleId,
     );
   }
+
+  static bool _isPendingLocalId(String value) =>
+      value.startsWith('local_') ||
+      value.startsWith('fwd_') ||
+      value.startsWith('temp_');
 
   /// Monotonic one-way merge with a newer or server snapshot [incoming],
   /// guaranteeing ticks never downgrade from `read` -> `delivered` -> `sent`.
@@ -326,7 +335,22 @@ class ChatMessage {
       mergedStatus = status == 'delivered' ? 'sent' : status;
     }
 
+    final effectiveId =
+        (!_isPendingLocalId(id) && _isPendingLocalId(incoming.id))
+            ? id
+            : incoming.id;
+    final effectiveClientId =
+        (incoming.clientId != null && incoming.clientId!.isNotEmpty)
+            ? incoming.clientId
+            : clientId;
+
+    final effectiveBundleId =
+        (incoming.bundleId != null && incoming.bundleId!.isNotEmpty)
+            ? incoming.bundleId
+            : bundleId;
+
     return incoming.copyWith(
+      id: effectiveId,
       content: (incoming.content.trim().isEmpty || incoming.content == '[Attachment]') &&
               content.trim().isNotEmpty &&
               content != '[Attachment]'
@@ -345,10 +369,11 @@ class ChatMessage {
       status: mergedStatus,
       deliveredAt: incoming.deliveredAt ?? deliveredAt,
       readAt: incoming.readAt ?? readAt,
-      clientId: incoming.clientId ?? clientId,
+      clientId: effectiveClientId,
       allDelivered: mergedAllDelivered,
       isSaved: incoming.isSaved || isSaved,
       isForwarded: incoming.isForwarded || isForwarded,
+      bundleId: effectiveBundleId,
     );
   }
 
@@ -381,6 +406,7 @@ class ChatMessage {
         'callType': callType,
         'callStatus': callStatus,
         'callDuration': callDuration,
+        'bundleId': bundleId,
       };
 
   static int _effectiveRank(ChatMessage m) {

@@ -179,6 +179,7 @@ class ChatDetailHeader extends StatelessWidget {
   final VoidCallback? onOpenChatTheme;
   final VoidCallback? onDisappearingMessages;
   final VoidCallback? onToggleMute;
+  final VoidCallback? onClearChat;
 
   const ChatDetailHeader({
     super.key,
@@ -199,6 +200,7 @@ class ChatDetailHeader extends StatelessWidget {
     this.onOpenChatTheme,
     this.onDisappearingMessages,
     this.onToggleMute,
+    this.onClearChat,
   });
 
   @override
@@ -275,14 +277,14 @@ class ChatDetailHeader extends StatelessWidget {
                 title: 'Chat theme',
                 sfSymbol: 'paintpalette',
               ),
-            if (onDisappearingMessages != null &&
-                (!((liveConv?.isGroup ?? conversation.isGroup)) ||
-                    (liveConv?.isGroupAdmin ?? conversation.isGroupAdmin)))
-              const IosLiquidGlassChatHeaderMenuItem(
-                id: 'disappearing',
-                title: 'Disappearing messages',
-                sfSymbol: 'timer',
-              ),
+            // if (onDisappearingMessages != null &&
+            //     (!((liveConv?.isGroup ?? conversation.isGroup)) ||
+            //         (liveConv?.isGroupAdmin ?? conversation.isGroupAdmin)))
+            //   const IosLiquidGlassChatHeaderMenuItem(
+            //     id: 'disappearing',
+            //     title: 'Disappearing messages',
+            //     sfSymbol: 'timer',
+            //   ),
             if (onToggleMute != null)
               IosLiquidGlassChatHeaderMenuItem(
                 id: 'mute',
@@ -296,6 +298,13 @@ class ChatDetailHeader extends StatelessWidget {
                 title: effectiveBlocked ? 'Unblock user' : 'Block user',
                 sfSymbol: effectiveBlocked ? 'lock.open' : 'hand.raised.slash',
                 isDestructive: !effectiveBlocked,
+              ),
+            if (onClearChat != null)
+              const IosLiquidGlassChatHeaderMenuItem(
+                id: 'clear_chat',
+                title: 'Clear chat',
+                sfSymbol: 'minus.circle',
+                isDestructive: true,
               ),
           ];
 
@@ -385,15 +394,18 @@ class ChatDetailHeader extends StatelessWidget {
                             case 'theme':
                               onOpenChatTheme?.call();
                               break;
-                            case 'disappearing':
-                              onDisappearingMessages?.call();
-                              break;
+                            // case 'disappearing':
+                            //   onDisappearingMessages?.call();
+                            //   break;
                             case 'mute':
                               onToggleMute?.call();
                               break;
                             case 'block':
                               (effectiveBlocked ? onUnblockTap : onBlockTap)
                                   ?.call();
+                              break;
+                            case 'clear_chat':
+                              onClearChat?.call();
                               break;
                           }
                         },
@@ -773,6 +785,13 @@ class ChatDetailHeader extends StatelessWidget {
                                           ? onUnblockTap
                                           : onBlockTap)
                                       ?.call(),
+                                ),
+                              if (onClearChat != null)
+                                GlassMenuItem(
+                                  icon: CupertinoIcons.minus_circle,
+                                  title: 'Clear Chat',
+                                  iconColor: const Color(0xFFFF3B30),
+                                  onTap: () => onClearChat?.call(),
                                 ),
                             ],
                           );

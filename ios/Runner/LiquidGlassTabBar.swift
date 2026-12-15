@@ -142,14 +142,21 @@ private final class LiquidGlassTabBarView: UIView, UITabBarDelegate {
     callsItem.tag = 1
     callsItem.badgeColor = .systemRed
 
+    let inviteItem = UITabBarItem(
+      title: "Invite",
+      image: UIImage(systemName: "person.3"),
+      selectedImage: UIImage(systemName: "person.3.fill")
+    )
+    inviteItem.tag = 2
+
     let profileItem = UITabBarItem(
       title: "Profile",
       image: UIImage(systemName: "person.crop.circle"),
       selectedImage: UIImage(systemName: "person.crop.circle.fill")
     )
-    profileItem.tag = 2
+    profileItem.tag = 3
 
-    tabItems = [chatsItem, callsItem, profileItem]
+    tabItems = [chatsItem, callsItem, inviteItem, profileItem]
 
     addSubview(tabBar)
     applyAppearance()
@@ -358,7 +365,7 @@ private final class LiquidGlassTabBarView: UIView, UITabBarDelegate {
   }
 
   private func updateProfileItemImages(with source: UIImage) {
-    let profileItem = tabItems[2]
+    let profileItem = tabItems[3]
     profileItem.image = renderCircularAvatar(source, size: 22, borderColor: nil)
       .withRenderingMode(.alwaysOriginal)
     profileItem.selectedImage = renderCircularAvatar(source, size: 22, borderColor: primaryColor)
@@ -372,7 +379,7 @@ private final class LiquidGlassTabBarView: UIView, UITabBarDelegate {
   }
 
   private func resetProfileItemToSymbol() {
-    let profileItem = tabItems[2]
+    let profileItem = tabItems[3]
     profileItem.image = UIImage(systemName: "person.crop.circle")
     profileItem.selectedImage = UIImage(systemName: "person.crop.circle.fill")
     if bounds.width > 0 {

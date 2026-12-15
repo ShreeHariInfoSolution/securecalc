@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'dart:ui';
 
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
 import 'package:flutter/services.dart';
@@ -19,6 +20,7 @@ import '../../domain/services/server_api_service.dart';
 import '../../domain/services/server_chat_manager.dart';
 import 'chat_bubble.dart';
 import 'chat_wallpaper_widget.dart';
+import 'ios_liquid_glass_peek_menu.dart';
 import 'locked_chat_pin_sheets.dart';
 import 'sticker_picker_panel.dart';
 
@@ -52,25 +54,12 @@ class _ChatPeekPreviewDialogState extends State<ChatPeekPreviewDialog>
   late final AnimationController _drag = AnimationController.unbounded(
     vsync: this,
   );
-  late final AnimationController _expand = AnimationController(
-    vsync: this,
-    value: 0.0,
-    lowerBound: 0.0,
-    upperBound: 1.0,
-  );
-
-  final ScrollController _menuScrollCtl = ScrollController();
 
   static const _dismissDistance = 110.0;
   static const _spring = SpringDescription(mass: 1, stiffness: 420, damping: 30);
-  static const _expandSpring =
-      SpringDescription(mass: 1, stiffness: 360, damping: 30);
 
   bool _closing = false;
   bool _pastThreshold = false;
-  bool _expandedHapticSent = false;
-  double _lastMenuPointerDy = 0.0;
-  double _menuDragAccum = 0.0;
 
   List<ChatMessage> _last = const []; // newest first
 
@@ -85,8 +74,6 @@ class _ChatPeekPreviewDialogState extends State<ChatPeekPreviewDialog>
   void dispose() {
     _enter.dispose();
     _drag.dispose();
-    _expand.dispose();
-    _menuScrollCtl.dispose();
     super.dispose();
   }
 
@@ -141,64 +128,9 @@ class _ChatPeekPreviewDialogState extends State<ChatPeekPreviewDialog>
     }
   }
 
-  // ---------- Menu Expand/Collapse Pointer Tracking ----------
-  void _onMenuPointerDown(PointerDownEvent e) {
-    _lastMenuPointerDy = 0.0;
-    _menuDragAccum = 0.0;
-    _expandedHapticSent = _expand.value >= 0.95;
-  }
-
-  void _onMenuPointerMove(PointerMoveEvent e, bool canExpand) {
-    if (_closing || !canExpand) return;
-    final dy = e.delta.dy;
-    _lastMenuPointerDy = dy;
-    _menuDragAccum += dy.abs();
-
-    final atScrollTop =
-        !_menuScrollCtl.hasClients || _menuScrollCtl.offset <= 0.5;
-
-    if (dy < 0 && _expand.value < 1.0) {
-      // Expanding upward: grow menu & shrink preview card simultaneously
-      _expand.value = (_expand.value - dy / 140.0).clamp(0.0, 1.0);
-      if (_menuScrollCtl.hasClients && _menuScrollCtl.offset != 0) {
-        _menuScrollCtl.jumpTo(0);
-      }
-      if (_expand.value >= 0.98 && !_expandedHapticSent) {
-        _expandedHapticSent = true;
-        HapticFeedback.selectionClick();
-      }
-    } else if (dy > 0 && _expand.value > 0.0 && atScrollTop) {
-      // Collapsing downward: shrink menu & restore preview card size
-      _expand.value = (_expand.value - dy / 140.0).clamp(0.0, 1.0);
-      if (_expand.value <= 0.02 && _expandedHapticSent) {
-        _expandedHapticSent = false;
-        HapticFeedback.selectionClick();
-      }
-    }
-  }
-
-  void _onMenuPointerUp(bool canExpand) {
-    if (_closing || !canExpand || _menuDragAccum < 12.0) return;
-    final cur = _expand.value;
-    if (cur <= 0.0 || cur >= 1.0) return;
-    final shouldExpand = cur > 0.30 || _lastMenuPointerDy < -2.5;
-    final target = shouldExpand ? 1.0 : 0.0;
-    if (shouldExpand && !_expandedHapticSent) {
-      HapticFeedback.selectionClick();
-    }
-    _expand.animateWith(
-      SpringSimulation(
-        _expandSpring,
-        cur,
-        target,
-        (-_lastMenuPointerDy * 25.0).clamp(-4.0, 4.0),
-      ),
-    );
-  }
-
   Future<void> _dismiss({bool slide = false}) async {
     if (_closing) return;
-    _closing = true;
+    setState(() => _closing = true);
     final h = MediaQuery.sizeOf(context).height;
     if (slide) {
       await _drag.animateTo(
@@ -530,32 +462,42 @@ class _ChatPeekPreviewDialogState extends State<ChatPeekPreviewDialog>
 
     return [
       _MenuItem(
+        'unread',
         c.unreadCount > 0 ? 'Mark as read' : 'Mark as unread',
         c.unreadCount > 0
             ? CupertinoIcons.chat_bubble
             : CupertinoIcons.chat_bubble_text,
+        c.unreadCount > 0 ? 'message' : 'message.badge',
         () => _act(() => LocalChatStorage.instance.toggleUnreadConversation(c.id)),
       ),
       _MenuItem(
+        'pin',
         c.isPinned ? 'Unpin' : 'Pin',
         c.isPinned ? CupertinoIcons.pin_slash : CupertinoIcons.pin,
+        c.isPinned ? 'pin.slash' : 'pin',
         () => _act(() => LocalChatStorage.instance.togglePinConversation(c.id)),
       ),
       _MenuItem(
+        'archive',
         c.isArchived ? 'Unarchive' : 'Archive',
         CupertinoIcons.archivebox,
+        'archivebox',
         () => _act(
           () => LocalChatStorage.instance.toggleArchiveConversation(c.id),
         ),
       ),
       _MenuItem(
+        'mute',
         c.isMuted ? 'Unmute' : 'Mute',
         c.isMuted ? CupertinoIcons.bell : CupertinoIcons.bell_slash,
+        c.isMuted ? 'bell' : 'bell.slash',
         () => _act(() => LocalChatStorage.instance.toggleMuteConversation(c.id)),
       ),
       _MenuItem(
+        'lock',
         c.isLocked ? 'Unlock chat' : 'Lock chat',
         c.isLocked ? CupertinoIcons.lock_open : CupertinoIcons.lock,
+        c.isLocked ? 'lock.open' : 'lock',
         () => _act(() async {
           final id = int.tryParse(c.id);
           if (id == null || id <= 0) return;
@@ -578,8 +520,10 @@ class _ChatPeekPreviewDialogState extends State<ChatPeekPreviewDialog>
       ),
       if (canTargetPeer)
         _MenuItem(
+          'profile_visibility',
           c.isProfileHidden ? 'Show my profile' : 'Hide my profile',
           c.isProfileHidden ? CupertinoIcons.eye : CupertinoIcons.eye_slash,
+          c.isProfileHidden ? 'eye' : 'eye.slash',
           () => _act(() async {
             final hide = !c.isProfileHidden;
             final ok = await ServerChatManager.instance
@@ -593,18 +537,24 @@ class _ChatPeekPreviewDialogState extends State<ChatPeekPreviewDialog>
         ),
       if (canTargetPeer)
         _MenuItem(
+          'block',
           c.isBlocked ? 'Unblock ${c.name}' : 'Block ${c.name}',
           c.isBlocked ? CupertinoIcons.lock_open : CupertinoIcons.nosign,
+          c.isBlocked ? 'lock.open' : 'hand.raised.slash',
           () => _act(() => _confirmToggleBlock(peer, c.isBlocked)),
         ),
       _MenuItem(
+        'clear',
         'Clear chat',
         CupertinoIcons.minus_circle,
+        'minus.circle',
         () => _act(_confirmClear),
       ),
       _MenuItem(
+        'delete',
         'Delete chat',
         CupertinoIcons.trash,
+        'trash',
         () => _act(_confirmDelete),
         destructive: true,
       ),
@@ -749,42 +699,58 @@ class _ChatPeekPreviewDialogState extends State<ChatPeekPreviewDialog>
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final size = MediaQuery.sizeOf(context);
     final safe = MediaQuery.paddingOf(context);
+    final useNativeIosGlass =
+        !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
 
     final items = _menuItems();
-    const rowH = 46.0;
-    const menuPadV = 8.0;
+    const rowH = 42.0;
+    const menuPadV = 6.0;
+    const gap = 12.0;
     final fullMenuH = items.length * rowH + menuPadV * 2;
 
-    final topMargin = safe.top + 10.0;
-    final bottomMargin = safe.bottom + 14.0;
-    final available = (size.height - topMargin - bottomMargin).clamp(400.0, 1400.0);
+    final topMargin = safe.top + 8.0;
+    final bottomMargin = safe.bottom + 10.0;
+    final available = math.max(320.0, size.height - topMargin - bottomMargin);
 
     final previewW = (size.width - 28.0).clamp(280.0, 430.0);
     final leftEdge = (size.width - previewW) / 2;
-    final compactPreviewH = (available * 0.56).clamp(230.0, 440.0);
-    final compactMenuH =
-        math.min(fullMenuH, (available - compactPreviewH - 12.0).clamp(180.0, 292.0));
+
+    final minPreviewH = (available * 0.28).clamp(160.0, 230.0);
+    final maxPreviewH = (available * 0.56).clamp(220.0, 440.0);
+    final maxMenuBudget = math.max(160.0, available - minPreviewH - gap);
+    final menuH = math.min(fullMenuH, maxMenuBudget);
+    final needsScroll = fullMenuH > menuH + 0.5;
+    final previewH = (available - menuH - gap).clamp(minPreviewH, maxPreviewH);
     final menuW = (size.width * 0.72).clamp(245.0, 295.0);
 
-    final canExpand = fullMenuH > compactMenuH + 4.0;
-    final maxExpandedMenuH = math.min(fullMenuH, available * 0.66);
-    final expandedScale = canExpand
-        ? ((available - maxExpandedMenuH - 12.0) / compactPreviewH)
-            .clamp(0.56, 0.74)
-        : 1.0;
+    final extraSpace = math.max(0.0, available - (previewH + gap + menuH));
+    final contentTop = topMargin + (extraSpace * 0.35).clamp(0.0, 120.0);
 
-    // Origin offset relative to preview card's final top-left position
+    // Origin offset relative to preview card's final center
     final originCenter =
         (widget.originRect != null && widget.originRect != Rect.zero)
             ? widget.originRect!.center
             : Offset(size.width / 2, size.height / 2);
 
     final fromOffset = originCenter -
-        Offset(leftEdge + previewW / 2, topMargin + compactPreviewH / 2);
+        Offset(leftEdge + previewW / 2, contentTop + previewH / 2);
 
     final previewCard = RepaintBoundary(
-      child: _previewCard(isDark, previewW, compactPreviewH),
+      child: _previewCard(isDark, previewW, previewH),
     );
+
+    final iosMenuItems = useNativeIosGlass
+        ? items
+            .map(
+              (item) => IosLiquidGlassPeekMenuItem(
+                id: item.id,
+                title: item.label,
+                sfSymbol: item.sfSymbol,
+                isDestructive: item.destructive,
+              ),
+            )
+            .toList()
+        : const <IosLiquidGlassPeekMenuItem>[];
 
     return PopScope(
       canPop: false,
@@ -822,25 +788,23 @@ class _ChatPeekPreviewDialogState extends State<ChatPeekPreviewDialog>
               ),
             ),
 
-            // 2. Preview Card (anchored top-left so shrinking on menu-expand glides smoothly)
+            // 2. Preview Card (pops from chat row & supports drag-down-to-dismiss)
             AnimatedBuilder(
-              animation: Listenable.merge([_enter, _drag, _expand]),
+              animation: Listenable.merge([_enter, _drag]),
               child: previewCard,
               builder: (_, child) {
                 final t = Curves.easeOutBack.transform(_enter.value);
                 final d = _drag.value;
                 final dragShrink =
                     (d.clamp(0.0, 600.0) / 900.0).clamp(0.0, 0.12);
-                final expandScale =
-                    lerpDouble(1.0, expandedScale, _expand.value)!;
                 final entryScale = lerpDouble(0.35, 1.0, t)!;
-                final scale = entryScale * (1 - dragShrink) * expandScale;
+                final scale = entryScale * (1 - dragShrink);
 
                 final off = Offset.lerp(fromOffset, Offset.zero, t)! +
                     Offset(0, d);
 
                 return Positioned(
-                  top: topMargin,
+                  top: contentTop,
                   left: leftEdge,
                   child: GestureDetector(
                     behavior: HitTestBehavior.translucent,
@@ -855,7 +819,7 @@ class _ChatPeekPreviewDialogState extends State<ChatPeekPreviewDialog>
                         offset: off,
                         child: Transform.scale(
                           scale: scale,
-                          alignment: Alignment.topLeft,
+                          alignment: Alignment.center,
                           child: child,
                         ),
                       ),
@@ -865,60 +829,65 @@ class _ChatPeekPreviewDialogState extends State<ChatPeekPreviewDialog>
               },
             ),
 
-            // 3. Liquid Glass Action Menu (slides up and grows taller as card shrinks)
+            // 3. Action Menu (all items fit cleanly below card without scrolling)
             AnimatedBuilder(
-              animation: Listenable.merge([_enter, _drag, _expand]),
+              animation: Listenable.merge([_enter, _drag]),
               builder: (_, _) {
                 final land = Curves.easeOut.transform(
-                  ((_enter.value - 0.42) / 0.58).clamp(0.0, 1.0),
+                  ((_enter.value - 0.35) / 0.65).clamp(0.0, 1.0),
                 );
                 final dragFade = (1 - _drag.value.abs() / 60.0).clamp(0.0, 1.0);
                 final m = land * dragFade;
-
-                final currentCardScale =
-                    lerpDouble(1.0, expandedScale, _expand.value)!;
-                final visualPreviewH = compactPreviewH * currentCardScale;
-                final menuTop = topMargin + visualPreviewH + 12.0;
-
-                final maxMenuHere =
-                    (available - visualPreviewH - 12.0).clamp(180.0, fullMenuH);
-                final currentMenuH = math.min(
-                  fullMenuH,
-                  lerpDouble(compactMenuH, maxMenuHere, _expand.value)!,
-                );
-
-                final allowInnerScroll = !canExpand || _expand.value >= 0.98;
+                final menuTop = contentTop + previewH + gap;
 
                 return Positioned(
                   top: menuTop,
                   left: leftEdge,
                   child: IgnorePointer(
                     ignoring: m < 0.85,
-                    child: Opacity(
-                      opacity: m,
-                      child: Transform.translate(
-                        offset: Offset(0, _drag.value * 0.35 - (1 - m) * 12),
-                        child: Transform.scale(
-                          scale: 0.92 + 0.08 * m,
-                          alignment: Alignment.topLeft,
-                          child: Listener(
-                            onPointerDown: _onMenuPointerDown,
-                            onPointerMove: (e) =>
-                                _onMenuPointerMove(e, canExpand),
-                            onPointerUp: (_) => _onMenuPointerUp(canExpand),
-                            onPointerCancel: (_) => _onMenuPointerUp(canExpand),
-                            child: _LiquidGlassContextMenu(
-                              items: items,
-                              width: menuW,
-                              height: currentMenuH,
-                              isDark: isDark,
-                              scrollController: _menuScrollCtl,
-                              allowInnerScroll: allowInnerScroll,
-                              shouldIgnoreTap: () => _menuDragAccum > 12.0,
-                            ),
-                          ),
-                        ),
+                    child: Transform.translate(
+                      offset: Offset(
+                        0,
+                        useNativeIosGlass
+                            ? _drag.value * 0.35
+                            : _drag.value * 0.35 - (1 - m) * 12,
                       ),
+                      child: useNativeIosGlass
+                          ? IosLiquidGlassPeekMenu(
+                              items: iosMenuItems,
+                              width: menuW,
+                              height: menuH,
+                              rowHeight: rowH,
+                              verticalPad: menuPadV,
+                              isDark: isDark,
+                              needsScroll: needsScroll,
+                              dragFade: dragFade,
+                              isClosing: _closing,
+                              onItemSelected: (selectedId) {
+                                for (final item in items) {
+                                  if (item.id == selectedId) {
+                                    item.onTap();
+                                    break;
+                                  }
+                                }
+                              },
+                            )
+                          : Opacity(
+                              opacity: m,
+                              child: Transform.scale(
+                                scale: 0.92 + 0.08 * m,
+                                alignment: Alignment.topLeft,
+                                child: _AndroidPeekActionMenu(
+                                  items: items,
+                                  width: menuW,
+                                  height: menuH,
+                                  rowHeight: rowH,
+                                  verticalPad: menuPadV,
+                                  isDark: isDark,
+                                  needsScroll: needsScroll,
+                                ),
+                              ),
+                            ),
                     ),
                   ),
                 );
@@ -1063,141 +1032,249 @@ class _PeekBubble extends StatelessWidget {
 
 class _MenuItem {
   const _MenuItem(
+    this.id,
     this.label,
     this.icon,
+    this.sfSymbol,
     this.onTap, {
     this.destructive = false,
   });
+  final String id;
   final String label;
   final IconData icon;
+  final String sfSymbol;
   final VoidCallback onTap;
   final bool destructive;
 }
 
-class _LiquidGlassContextMenu extends StatelessWidget {
-  const _LiquidGlassContextMenu({
+class _AndroidPeekActionMenu extends StatefulWidget {
+  const _AndroidPeekActionMenu({
     required this.items,
     required this.width,
     required this.height,
+    required this.rowHeight,
+    required this.verticalPad,
     required this.isDark,
-    required this.scrollController,
-    required this.allowInnerScroll,
-    required this.shouldIgnoreTap,
+    required this.needsScroll,
   });
 
   final List<_MenuItem> items;
   final double width;
   final double height;
+  final double rowHeight;
+  final double verticalPad;
   final bool isDark;
-  final ScrollController scrollController;
-  final bool allowInnerScroll;
-  final bool Function() shouldIgnoreTap;
+  final bool needsScroll;
+
+  @override
+  State<_AndroidPeekActionMenu> createState() => _AndroidPeekActionMenuState();
+}
+
+class _AndroidPeekActionMenuState extends State<_AndroidPeekActionMenu> {
+  int? _hoveredIndex;
+  bool _trackingTouch = false;
+
+  int? _indexAtOffset(Offset localPosition) {
+    if (localPosition.dx < 0 || localPosition.dx > widget.width) {
+      return null;
+    }
+    final y = localPosition.dy - widget.verticalPad;
+    if (y < 0 || y >= widget.items.length * widget.rowHeight) {
+      return null;
+    }
+    final idx = (y / widget.rowHeight).floor();
+    if (idx < 0 || idx >= widget.items.length) return null;
+    return idx;
+  }
+
+  void _onPointerDown(PointerDownEvent e) {
+    if (widget.needsScroll) return;
+    _trackingTouch = true;
+    final idx = _indexAtOffset(e.localPosition);
+    if (idx != _hoveredIndex) {
+      setState(() => _hoveredIndex = idx);
+    }
+  }
+
+  void _onPointerMove(PointerMoveEvent e) {
+    if (widget.needsScroll || !_trackingTouch) return;
+    final idx = _indexAtOffset(e.localPosition);
+    if (idx != _hoveredIndex) {
+      setState(() => _hoveredIndex = idx);
+      if (idx != null) {
+        HapticFeedback.selectionClick();
+      }
+    }
+  }
+
+  void _onPointerUp(PointerUpEvent e) {
+    if (widget.needsScroll || !_trackingTouch) return;
+    _trackingTouch = false;
+    final idx = _indexAtOffset(e.localPosition);
+    if (_hoveredIndex != null) {
+      setState(() => _hoveredIndex = null);
+    }
+    if (idx != null && idx < widget.items.length) {
+      HapticFeedback.selectionClick();
+      widget.items[idx].onTap();
+    }
+  }
+
+  void _onPointerCancel(PointerCancelEvent e) {
+    if (!_trackingTouch) return;
+    _trackingTouch = false;
+    if (_hoveredIndex != null) {
+      setState(() => _hoveredIndex = null);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
-    final radius = BorderRadius.circular(26);
+    final radius = BorderRadius.circular(22);
+
+    Widget content = widget.needsScroll
+        ? ListView.builder(
+            padding: EdgeInsets.symmetric(vertical: widget.verticalPad),
+            physics: const ClampingScrollPhysics(),
+            itemCount: widget.items.length,
+            itemBuilder: (_, index) => _AndroidMenuRow(
+              item: widget.items[index],
+              rowHeight: widget.rowHeight,
+              isDark: widget.isDark,
+              enableTap: true,
+              externalHighlighted: false,
+            ),
+          )
+        : Listener(
+            behavior: HitTestBehavior.opaque,
+            onPointerDown: _onPointerDown,
+            onPointerMove: _onPointerMove,
+            onPointerUp: _onPointerUp,
+            onPointerCancel: _onPointerCancel,
+            child: Padding(
+              padding: EdgeInsets.symmetric(vertical: widget.verticalPad),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: List.generate(widget.items.length, (index) {
+                  return _AndroidMenuRow(
+                    item: widget.items[index],
+                    rowHeight: widget.rowHeight,
+                    isDark: widget.isDark,
+                    enableTap: false,
+                    externalHighlighted: _hoveredIndex == index,
+                  );
+                }),
+              ),
+            ),
+          );
 
     return Container(
-      width: width,
-      height: height,
+      width: widget.width,
+      height: widget.height,
       decoration: BoxDecoration(
         borderRadius: radius,
         boxShadow: [
           BoxShadow(
-            color: Colors.black.withValues(alpha: isDark ? 0.38 : 0.16),
-            blurRadius: 30,
-            offset: const Offset(0, 12),
+            color: Colors.black.withValues(alpha: widget.isDark ? 0.42 : 0.16),
+            blurRadius: 24,
+            offset: const Offset(0, 10),
           ),
         ],
       ),
       child: ClipRRect(
         borderRadius: radius,
-        child: Stack(
-          children: [
-            BackdropFilter(
-              filter: ImageFilter.blur(sigmaX: 32, sigmaY: 32),
-              child: Container(
-                decoration: BoxDecoration(
-                  borderRadius: radius,
-                  gradient: LinearGradient(
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                    colors: isDark
-                        ? [
-                            const Color(0xDE2C2C2F),
-                            const Color(0xC91C1C1F),
-                          ]
-                        : [
-                            Colors.white.withValues(alpha: 0.88),
-                            const Color(0xD8F2F2F7),
-                          ],
-                  ),
-                  border: Border.all(
-                    color: Colors.white.withValues(alpha: isDark ? 0.16 : 0.90),
-                    width: 0.8,
-                  ),
-                ),
-                child: ListView.builder(
-                  controller: scrollController,
-                  padding: const EdgeInsets.symmetric(vertical: 8),
-                  physics: allowInnerScroll
-                      ? const BouncingScrollPhysics()
-                      : const NeverScrollableScrollPhysics(),
-                  itemCount: items.length,
-                  itemBuilder: (_, index) => _MenuRow(
-                    item: items[index],
-                    shouldIgnoreTap: shouldIgnoreTap,
-                  ),
-                ),
+        child: BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: 28, sigmaY: 28),
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              borderRadius: radius,
+              color: widget.isDark
+                  ? const Color(0xEB222226)
+                  : Colors.white.withValues(alpha: 0.93),
+              border: Border.all(
+                color: widget.isDark
+                    ? Colors.white.withValues(alpha: 0.14)
+                    : Colors.black.withValues(alpha: 0.08),
+                width: 0.8,
               ),
             ),
-            // Top Liquid Glass specular edge streak
-            Positioned(
-              top: 0,
-              left: 16,
-              right: 16,
-              height: 1,
-              child: IgnorePointer(
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      colors: [
-                        Colors.white.withValues(alpha: 0),
-                        Colors.white.withValues(alpha: isDark ? 0.45 : 0.95),
-                        Colors.white.withValues(alpha: 0),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ],
+            child: content,
+          ),
         ),
       ),
     );
   }
 }
 
-class _MenuRow extends StatefulWidget {
-  const _MenuRow({
+class _AndroidMenuRow extends StatefulWidget {
+  const _AndroidMenuRow({
     required this.item,
-    required this.shouldIgnoreTap,
+    required this.rowHeight,
+    required this.isDark,
+    required this.enableTap,
+    required this.externalHighlighted,
   });
+
   final _MenuItem item;
-  final bool Function() shouldIgnoreTap;
+  final double rowHeight;
+  final bool isDark;
+  final bool enableTap;
+  final bool externalHighlighted;
+
   @override
-  State<_MenuRow> createState() => _MenuRowState();
+  State<_AndroidMenuRow> createState() => _AndroidMenuRowState();
 }
 
-class _MenuRowState extends State<_MenuRow> {
+class _AndroidMenuRowState extends State<_AndroidMenuRow> {
   bool _down = false;
 
   @override
   Widget build(BuildContext context) {
-    final dark = Theme.of(context).brightness == Brightness.dark;
     final c = widget.item.destructive
         ? const Color(0xFFFF453A)
-        : (dark ? Colors.white : Colors.black87);
+        : (widget.isDark ? Colors.white : Colors.black87);
+    final highlighted = widget.externalHighlighted || _down;
+
+    final row = AnimatedContainer(
+      duration: const Duration(milliseconds: 70),
+      height: widget.rowHeight,
+      margin: const EdgeInsets.symmetric(horizontal: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 14),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(14),
+        color: highlighted
+            ? (widget.isDark ? Colors.white : Colors.black)
+                .withValues(alpha: 0.11)
+            : Colors.transparent,
+      ),
+      child: Row(
+        children: [
+          SizedBox(
+            width: 24,
+            child: Center(
+              child: Icon(widget.item.icon, size: 19, color: c),
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Text(
+              widget.item.label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 15.5,
+                color: c,
+                fontWeight: FontWeight.w400,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+
+    if (!widget.enableTap) {
+      return row;
+    }
 
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
@@ -1205,45 +1282,10 @@ class _MenuRowState extends State<_MenuRow> {
       onTapCancel: () => setState(() => _down = false),
       onTapUp: (_) => setState(() => _down = false),
       onTap: () {
-        if (widget.shouldIgnoreTap()) return;
         HapticFeedback.selectionClick();
         widget.item.onTap();
       },
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 90),
-        height: 46,
-        margin: const EdgeInsets.symmetric(horizontal: 6),
-        padding: const EdgeInsets.symmetric(horizontal: 14),
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(14),
-          color: _down
-              ? (dark ? Colors.white : Colors.black).withValues(alpha: 0.10)
-              : Colors.transparent,
-        ),
-        child: Row(
-          children: [
-            SizedBox(
-              width: 24,
-              child: Center(
-                child: Icon(widget.item.icon, size: 19, color: c),
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Text(
-                widget.item.label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 16,
-                  color: c,
-                  fontWeight: FontWeight.w400,
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
+      child: row,
     );
   }
 }

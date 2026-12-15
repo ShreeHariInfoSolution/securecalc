@@ -22,6 +22,8 @@ import 'package:securecalc/src/features/chat/domain/services/call_service.dart';
 import 'package:securecalc/src/features/chat/domain/services/local_chat_storage.dart';
 import 'package:securecalc/src/features/chat/domain/services/server_api_service.dart';
 import 'package:securecalc/src/features/chat/presentation/pages/chat_detail_page.dart';
+import 'package:securecalc/src/features/subscription/domain/services/ad_manager_service.dart';
+import 'package:securecalc/src/features/subscription/domain/services/subscription_service.dart';
 import 'package:securecalc/src/features/subscription/presentation/widgets/call_limit_dialog.dart';
 
 enum CallHistoryFilter { all, missed }
@@ -52,6 +54,7 @@ class CallHistoryViewState extends State<CallHistoryView> {
   bool _isSelectionMode = false;
   final Set<int> _selectedIds = {};
   bool _isDeleting = false;
+  bool _isStartingCall = false;
   int? _activeSwipedLogId;
 
   static final ValueNotifier<int> missedCallsNotifier = ValueNotifier<int>(0);
@@ -348,13 +351,61 @@ class CallHistoryViewState extends State<CallHistoryView> {
       return;
     }
 
-    CallService.instance.startCall(
+    unawaited(_startCallFromHistoryWithAdGate(
       chatHeadId: chatHeadId,
       type: type,
       name: peerName,
       avatar: peerAvatar,
       peerUserId: peerId,
-    ).catchError((e) {
+    ));
+  }
+
+  Future<void> _startCallFromHistoryWithAdGate({
+    required int chatHeadId,
+    required CallType type,
+    required String name,
+    required String avatar,
+    required int peerUserId,
+  }) async {
+    if (_isStartingCall) return;
+
+    if (CallService.instance.state != CallState.idle) {
+      AppToast.show('You are already in a call', isError: true);
+      return;
+    }
+
+    final sub = SubscriptionService.instance;
+    if (!sub.isPro && sub.remainingCallSeconds == 0) {
+      unawaited(
+        CallLimitDialog.show(
+          context,
+          serverMessage: 'Your 15-minute free call limit has been reached.',
+        ),
+      );
+      return;
+    }
+
+    _isStartingCall = true;
+    try {
+      final adResult = await AdManagerService.instance.showRewardedBeforeCall();
+      if (adResult != PreCallAdResult.proceed) {
+        if (mounted) {
+          AppToast.show('Watch the full ad to start your call.', isError: true);
+        }
+        return;
+      }
+      if (CallService.instance.state != CallState.idle ||
+          CallService.instance.isCalculatorVisibleNotifier.value) {
+        return;
+      }
+      await CallService.instance.startCall(
+        chatHeadId: chatHeadId,
+        type: type,
+        name: name,
+        avatar: avatar,
+        peerUserId: peerUserId,
+      );
+    } catch (e) {
       if (!mounted) return;
       if (e is CallException && e.isQuotaExceeded) {
         CallLimitDialog.show(context, serverMessage: e.message);
@@ -363,7 +414,9 @@ class CallHistoryViewState extends State<CallHistoryView> {
       } else {
         AppToast.show(AppToast.userFriendlyMessage('$e'), isError: true);
       }
-    });
+    } finally {
+      _isStartingCall = false;
+    }
   }
 
   String _formatCallDate(DateTime date) {

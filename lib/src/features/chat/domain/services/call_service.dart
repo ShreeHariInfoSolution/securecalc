@@ -8,10 +8,13 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:socket_io_client/socket_io_client.dart' as io;
 
+import 'dart:io';
+
 import 'package:securecalc/src/app.dart';
 import 'package:securecalc/src/core/utils/app_toast.dart';
 import 'call_kit_service.dart';
 import 'local_chat_storage.dart';
+import 'notification_readiness_service.dart';
 import 'server_api_service.dart';
 import 'socket_chat_service.dart';
 import 'package:securecalc/src/features/calling/presentation/pages/call_history_view.dart';
@@ -118,9 +121,11 @@ class CallService extends ChangeNotifier {
   List<MediaDeviceInfo> availableAudioDevices = [];
 
   final ValueNotifier<bool> isMinimizedNotifier = ValueNotifier<bool>(false);
-  final ValueNotifier<bool> isCalculatorVisibleNotifier = ValueNotifier<bool>(false);
+  final ValueNotifier<bool> isCalculatorVisibleNotifier = ValueNotifier<bool>(true);
   bool allowOverlayOverCalculator = false;
+  bool inAppIncomingCallFallbackActive = false;
   bool _needsCameraRetryOnResume = false;
+  Timer? _incomingVibrationTimer;
 
   DateTime? activeSince;
   Duration get duration =>
@@ -163,6 +168,8 @@ class CallService extends ChangeNotifier {
   final Stopwatch _callQuotaStopwatch = Stopwatch();
   final Stopwatch _connectedStopwatch = Stopwatch();
   int? _callQuotaSeedSeconds;
+  int? _inviteRemainingSeconds;
+  bool _localQuotaTriggered = false;
   bool _warned60s = false;
   bool _warned30s = false;
   StreamSubscription<SubscriptionPlan>? _subscriptionSub;
@@ -377,6 +384,19 @@ class CallService extends ChangeNotifier {
     });
   }
 
+  void _clearVideoRenderers() {
+    try {
+      if (localRenderer.textureId != null) {
+        localRenderer.srcObject = null;
+      }
+    } catch (_) {}
+    try {
+      if (remoteRenderer.textureId != null) {
+        remoteRenderer.srcObject = null;
+      }
+    } catch (_) {}
+  }
+
   void setupIncomingFromBackground({
     required int callId,
     required int chatHeadId,
@@ -384,9 +404,9 @@ class CallService extends ChangeNotifier {
     required CallType callType,
     required String callerName,
     String callerAvatar = '',
+    bool inAppFallback = false,
   }) {
-    localRenderer.srcObject = null;
-    remoteRenderer.srcObject = null;
+    _clearVideoRenderers();
     hasFirstLocalFrame = false;
     hasFirstRemoteFrame = false;
     if (_localStream != null) {
@@ -407,7 +427,16 @@ class CallService extends ChangeNotifier {
     isCaller = false;
     isMinimizedNotifier.value = false;
     allowOverlayOverCalculator = true;
+    inAppIncomingCallFallbackActive = inAppFallback;
     _setState(CallState.incomingRinging);
+  }
+
+  @visibleForTesting
+  void resetForTesting() {
+    allowOverlayOverCalculator = false;
+    inAppIncomingCallFallbackActive = false;
+    isCalculatorVisibleNotifier.value = true;
+    _cleanup(notifyEnd: null);
   }
 
   Future<void> retryVideoTrackIfNeeded() async {
@@ -468,8 +497,7 @@ class CallService extends ChangeNotifier {
       );
     }
 
-    localRenderer.srcObject = null;
-    remoteRenderer.srcObject = null;
+    _clearVideoRenderers();
     hasFirstLocalFrame = false;
     hasFirstRemoteFrame = false;
     if (_localStream != null) {
@@ -480,6 +508,9 @@ class CallService extends ChangeNotifier {
     if (!await _ensurePermissions(type)) {
       throw CallException(403, 'Microphone/camera permission is required');
     }
+
+    _localQuotaTriggered = false;
+    _inviteRemainingSeconds = null;
 
     peerName = name ?? peerName;
     peerAvatar = avatar ?? peerAvatar;
@@ -497,6 +528,13 @@ class CallService extends ChangeNotifier {
         SubscriptionService.instance.markQuotaExhaustedLocally(limitSeconds: limit);
       }
       rethrow;
+    }
+
+    if (data.containsKey('remaining_seconds') ||
+        data.containsKey('remainingSeconds')) {
+      _inviteRemainingSeconds = _asInt(
+        data['remaining_seconds'] ?? data['remainingSeconds'],
+      );
     }
 
     callId = _asInt(data['call_id']);
@@ -543,11 +581,16 @@ class CallService extends ChangeNotifier {
   Future<void> acceptCall() async {
     if (_isAccepting || state != CallState.incomingRinging || callId == null) return;
     _isAccepting = true;
+    _localQuotaTriggered = false;
+    _inviteRemainingSeconds = null;
+    _stopRingtone();
+    inAppIncomingCallFallbackActive = false;
 
     FocusManager.instance.primaryFocus?.unfocus();
     unawaited(SystemChannels.textInput.invokeMethod('TextInput.hide'));
 
     try {
+      SocketChatService.instance.connect(forceForCall: true);
       await init();
       final id = callId;
       if (id == null) return;
@@ -608,14 +651,19 @@ class CallService extends ChangeNotifier {
 
   Future<void> rejectCall() async {
     if (state != CallState.incomingRinging || callId == null) return;
+    _stopRingtone();
+    inAppIncomingCallFallbackActive = false;
     final id = callId!;
-    await _emit('call_reject', {'call_id': id}).catchError((_) => <String, dynamic>{});
+    if (_socket != null && _socket!.connected) {
+      await _emit('call_reject', {'call_id': id}).catchError((_) => <String, dynamic>{});
+    } else {
+      await ServerApiService.instance.rejectCallREST(id);
+    }
     if (callId == id) _cleanup(notifyEnd: null);
   }
 
   Future<void> hangUp() async {
-    localRenderer.srcObject = null;
-    remoteRenderer.srcObject = null;
+    _clearVideoRenderers();
     if (_localStream != null) {
       _stopStream(_localStream!);
       _localStream = null;
@@ -1712,8 +1760,7 @@ class CallService extends ChangeNotifier {
       return;
     }
 
-    localRenderer.srcObject = null;
-    remoteRenderer.srcObject = null;
+    _clearVideoRenderers();
     hasFirstLocalFrame = false;
     hasFirstRemoteFrame = false;
     if (_localStream != null) {
@@ -1750,9 +1797,22 @@ class CallService extends ChangeNotifier {
       } catch (_) {}
     }
 
+    var useInAppFallback = false;
+    if (Platform.isAndroid) {
+      final readiness = await NotificationReadinessService.instance.refresh(force: true);
+      if (callId != incomingCallId) return;
+      useInAppFallback = readiness.isAndroidCallBlocked;
+    }
+
+    inAppIncomingCallFallbackActive = useInAppFallback;
+    if (useInAppFallback) {
+      allowOverlayOverCalculator = true;
+    }
     _setState(CallState.incomingRinging);
 
-    if (callId != null && chatHeadId != null) {
+    if (useInAppFallback) {
+      _playRingtone(isOutgoing: false);
+    } else if (callId != null && chatHeadId != null) {
       unawaited(
         CallKitService.instance.showIncomingCall(
           callId: callId!,
@@ -2018,6 +2078,26 @@ class CallService extends ChangeNotifier {
     });
   }
 
+  /// Ensures the 15-minute Free plan call countdown is running once a voice
+  /// or video call becomes active, even if the socket accept payload omitted
+  /// `remaining_seconds`.
+  void ensureQuotaCountdownStarted() {
+    final sub = SubscriptionService.instance;
+    if (sub.isPro) {
+      if (_callQuotaSeedSeconds != null) {
+        _clearCallCountdown();
+      }
+      return;
+    }
+    if (_callQuotaSeedSeconds != null) return;
+    final fallbackLimit = sub.current.callQuota.limitSeconds > 0
+        ? sub.current.callQuota.limitSeconds
+        : 900;
+    final seed =
+        _inviteRemainingSeconds ?? sub.remainingCallSeconds ?? fallbackLimit;
+    _seedCallCountdown(seed);
+  }
+
   void _updateQuotaCountdownTick() {
     final seed = _callQuotaSeedSeconds;
     if (seed == null) return;
@@ -2028,10 +2108,58 @@ class CallService extends ChangeNotifier {
     if (left <= 60 && left > 30 && !_warned60s) {
       _warned60s = true;
       callQuotaWarningNotifier.value = 60;
-    } else if (left <= 30 && !_warned30s) {
+    } else if (left <= 30 && left > 0 && !_warned30s) {
       _warned30s = true;
       callQuotaWarningNotifier.value = 30;
     }
+    if (left <= 0 &&
+        !_localQuotaTriggered &&
+        state != CallState.idle &&
+        state != CallState.ended &&
+        !SubscriptionService.instance.isPro) {
+      _localQuotaTriggered = true;
+      unawaited(_handleLocalQuotaExceeded());
+    }
+  }
+
+  Future<void> _handleLocalQuotaExceeded() async {
+    final id = callId;
+    final chId = chatHeadId;
+    if (id == null || state == CallState.idle || state == CallState.ended) {
+      return;
+    }
+    const msg = 'Your 15-minute free call limit has been reached.';
+    endReasonMessage = msg;
+    _setState(CallState.ended);
+
+    _clearVideoRenderers();
+    if (_localStream != null) {
+      _stopStream(_localStream!);
+      _localStream = null;
+    }
+
+    unawaited(
+      _emit('call_end', {
+        'call_id': id,
+        'reason': 'quota_exceeded',
+      }).catchError((_) => <String, dynamic>{}),
+    );
+    SubscriptionService.instance.markQuotaExhaustedLocally();
+    unawaited(SubscriptionService.instance.refreshStatus());
+    unawaited(CallKitService.instance.endCall(id.toString()));
+
+    _cleanup(
+      notifyEnd: CallEndInfo(
+        id,
+        chId ?? 0,
+        'ended',
+        null,
+        reason: 'quota_exceeded',
+      ),
+    );
+    _quotaExceededCtrl.add(
+      CallQuotaExceededEvent(message: msg, callId: id),
+    );
   }
 
   void _clearCallCountdown() {
@@ -2221,8 +2349,7 @@ class CallService extends ChangeNotifier {
     final reasonStr = d['reason']?.toString().toLowerCase();
     final isQuotaExceeded = reasonStr == 'quota_exceeded';
 
-    localRenderer.srcObject = null;
-    remoteRenderer.srcObject = null;
+    _clearVideoRenderers();
     if (_localStream != null) {
       _stopStream(_localStream!);
       _localStream = null;
@@ -2296,8 +2423,7 @@ class CallService extends ChangeNotifier {
   // =====================================================================
 
   Future<void> _prepare(int id, CallType type) async {
-    localRenderer.srcObject = null;
-    remoteRenderer.srcObject = null;
+    _clearVideoRenderers();
     camOn = type == CallType.video;
     remoteVideoOn = type == CallType.video;
 
@@ -2491,9 +2617,23 @@ class CallService extends ChangeNotifier {
 
   void _playRingtone({required bool isOutgoing}) async {
     _stopRingtone();
-    if (!isOutgoing) {
+    if (!isOutgoing && !inAppIncomingCallFallbackActive) {
       // System CallKit / Telecom handles native incoming ringtone cleanly without duplicate audio
       return;
+    }
+    if (!isOutgoing && inAppIncomingCallFallbackActive) {
+      unawaited(HapticFeedback.heavyImpact());
+      _incomingVibrationTimer = Timer.periodic(
+        const Duration(milliseconds: 1400),
+        (_) {
+          if (state == CallState.incomingRinging && inAppIncomingCallFallbackActive) {
+            unawaited(HapticFeedback.heavyImpact());
+          } else {
+            _incomingVibrationTimer?.cancel();
+            _incomingVibrationTimer = null;
+          }
+        },
+      );
     }
     final currentToken = ++_ringtoneToken;
 
@@ -2553,6 +2693,8 @@ class CallService extends ChangeNotifier {
 
   void _stopRingtone() {
     _ringtoneToken++;
+    _incomingVibrationTimer?.cancel();
+    _incomingVibrationTimer = null;
     try {
       _ringtonePlayer?.stop();
       _ringtonePlayer?.dispose();
@@ -2566,10 +2708,16 @@ class CallService extends ChangeNotifier {
 
   void _cleanup({required CallEndInfo? notifyEnd}) {
     final hadConnectedCall = activeSince != null;
+    final elapsedConnectedSeconds =
+        (hadConnectedCall && _connectedStopwatch.isRunning)
+            ? _connectedStopwatch.elapsed.inSeconds
+            : 0;
     _stopRingtone();
     _tick?.cancel();
     _tick = null;
     _clearCallCountdown();
+    _inviteRemainingSeconds = null;
+    _localQuotaTriggered = false;
     _connectedStopwatch
       ..stop()
       ..reset();
@@ -2588,8 +2736,7 @@ class CallService extends ChangeNotifier {
     _localStream = null;
     if (s != null) _stopStream(s);
 
-    localRenderer.srcObject = null;
-    remoteRenderer.srcObject = null;
+    _clearVideoRenderers();
     hasFirstLocalFrame = false;
     hasFirstRemoteFrame = false;
     _prepared = null;
@@ -2628,6 +2775,7 @@ class CallService extends ChangeNotifier {
     remoteVideoOn = false;
     isMinimizedNotifier.value = false;
     allowOverlayOverCalculator = false;
+    inAppIncomingCallFallbackActive = false;
     _needsCameraRetryOnResume = false;
     userSelectedAudioRoute = null;
     setKeepScreenOn(false);
@@ -2638,6 +2786,16 @@ class CallService extends ChangeNotifier {
       if (notifyEnd != null) _endCtrl.add(notifyEnd);
     }
     _setState(CallState.idle);
+    SocketChatService.instance.disconnectIfNotAllowed();
+
+    if (hadConnectedCall &&
+        !SubscriptionService.instance.isPro &&
+        elapsedConnectedSeconds > 0 &&
+        notifyEnd?.reason != 'quota_exceeded') {
+      SubscriptionService.instance.recordCallUsageLocally(
+        elapsedConnectedSeconds,
+      );
+    }
 
     if (hadConnectedCall && ServerApiService.instance.authToken != null) {
       unawaited(SubscriptionService.instance.refreshStatus());
@@ -2731,7 +2889,7 @@ class CallService extends ChangeNotifier {
 
     if (socket == null || !socket.connected) {
       debugPrint('[CALL] Socket not connected for event $event. Connecting...');
-      SocketChatService.instance.connect();
+      SocketChatService.instance.connect(forceForCall: true);
 
       final deadline = DateTime.now().add(const Duration(seconds: 7));
       while (DateTime.now().isBefore(deadline)) {
@@ -2828,6 +2986,7 @@ class CallService extends ChangeNotifier {
       setKeepScreenOn(true);
     } else if (s == CallState.active) {
       _stopRingtone();
+      ensureQuotaCountdownStarted();
       if (callId != null) {
         unawaited(CallKitService.instance.setCallConnected(callId!));
       }

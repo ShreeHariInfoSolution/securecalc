@@ -8,6 +8,7 @@ import AVFoundation
 import WebRTC
 import CallKit
 import PushKit
+import BackgroundTasks
 import flutter_callkit_incoming
 
 // MARK: - Keychain Helper
@@ -84,6 +85,7 @@ class KeychainHelper {
 @objc class AppDelegate: FlutterAppDelegate, CallkitIncomingAppDelegate, PKPushRegistryDelegate, CXProviderDelegate {
 
   static let appGroupSuite = "group.com.shis.securecalc"
+  static let deliverySyncTaskIdentifier = "com.shis.securecalc.deliverySync"
   static var activeChatId: String? = nil
   static var currentUserId: String? = nil
 
@@ -155,6 +157,16 @@ class KeychainHelper {
       LiquidGlassPopupMenuPlugin.register(with: controller.binaryMessenger)
     }
 
+    if let registrar = self.registrar(forPlugin: "LiquidGlassPeekMenuPlugin") {
+      let factory = LiquidGlassPeekMenuFactory(messenger: registrar.messenger())
+      registrar.register(factory, withId: "com.shis.securecalc/liquid_glass_peek_menu")
+    }
+
+    if let registrar = self.registrar(forPlugin: "LiquidGlassComposerShellPlugin") {
+      let factory = LiquidGlassComposerShellFactory(messenger: registrar.messenger())
+      registrar.register(factory, withId: "com.shis.securecalc/liquid_glass_composer_shell")
+    }
+
     NotificationCenter.default.addObserver(
       self,
       selector: #selector(didTakeScreenshotNotification),
@@ -168,6 +180,19 @@ class KeychainHelper {
       name: UIApplication.didBecomeActiveNotification,
       object: nil
     )
+
+    if #available(iOS 13.0, *) {
+      BGTaskScheduler.shared.register(
+        forTaskWithIdentifier: AppDelegate.deliverySyncTaskIdentifier,
+        using: nil
+      ) { [weak self] task in
+        guard let refreshTask = task as? BGAppRefreshTask else {
+          task.setTaskCompleted(success: false)
+          return
+        }
+        self?.handleDeliverySyncTask(refreshTask)
+      }
+    }
 
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
@@ -184,6 +209,9 @@ class KeychainHelper {
     super.applicationDidEnterBackground(application)
     AppDelegate.activeChatId = nil
     UserDefaults(suiteName: AppDelegate.appGroupSuite)?.removeObject(forKey: "active_chat_id")
+    if #available(iOS 13.0, *) {
+      scheduleDeliverySyncIfNeeded()
+    }
   }
 
   @objc private func didBecomeActiveNotification() {
@@ -842,6 +870,210 @@ class KeychainHelper {
     }.resume()
   }
 
+  @available(iOS 13.0, *)
+  private func scheduleDeliverySyncIfNeeded() {
+    let sharedDefaults = UserDefaults(suiteName: AppDelegate.appGroupSuite)
+    let token = sharedDefaults?.string(forKey: "auth_token") ?? KeychainHelper.loadValue(account: "token")
+    let deviceKey = KeychainHelper.loadValue(account: "device_key") ?? KeychainHelper.load()
+    guard (token != nil && !token!.isEmpty) || (deviceKey != nil && !deviceKey!.isEmpty) else {
+      return
+    }
+    let request = BGAppRefreshTaskRequest(identifier: AppDelegate.deliverySyncTaskIdentifier)
+    request.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
+    do {
+      try BGTaskScheduler.shared.submit(request)
+    } catch {
+      print("[Push iOS] BGTaskScheduler submit error: \(error.localizedDescription)")
+    }
+  }
+
+  @available(iOS 13.0, *)
+  private func handleDeliverySyncTask(_ task: BGAppRefreshTask) {
+    scheduleDeliverySyncIfNeeded()
+    var activeDataTask: URLSessionDataTask?
+    let workGroup = DispatchGroup()
+    var expired = false
+
+    task.expirationHandler = {
+      expired = true
+      activeDataTask?.cancel()
+    }
+
+    syncChatsDeliveryRest(
+      onTaskCreated: { dataTask in
+        activeDataTask = dataTask
+      },
+      isCancelled: { expired },
+      group: workGroup
+    ) { success in
+      task.setTaskCompleted(success: success && !expired)
+    }
+  }
+
+  private func syncChatsDeliveryRest(
+    onTaskCreated: @escaping (URLSessionDataTask) -> Void,
+    isCancelled: @escaping () -> Bool,
+    group: DispatchGroup,
+    completion: @escaping (Bool) -> Void
+  ) {
+    let sharedDefaults = UserDefaults(suiteName: AppDelegate.appGroupSuite)
+    let baseUrl = (sharedDefaults?.string(forKey: "base_url") ?? "https://synqerp.com/calculatorchat/api")
+      .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    let token = sharedDefaults?.string(forKey: "auth_token") ?? KeychainHelper.loadValue(account: "token")
+    let deviceKey = KeychainHelper.loadValue(account: "device_key") ?? KeychainHelper.load()
+    var currentUserId = AppDelegate.currentUserId ?? sharedDefaults?.string(forKey: "current_user_id")
+    if (currentUserId == nil || currentUserId!.isEmpty),
+       let cachedUserJson = KeychainHelper.loadValue(account: "cached_user"),
+       let cachedData = cachedUserJson.data(using: .utf8),
+       let cachedObj = try? JSONSerialization.jsonObject(with: cachedData) as? [String: Any],
+       let cachedId = AppDelegate.parseIntValue(cachedObj["id"]) {
+      currentUserId = "\(cachedId)"
+    }
+
+    func runFetch(with authToken: String, allowRefresh: Bool) {
+      guard !isCancelled(),
+            let url = URL(string: "\(baseUrl)/chats?page=1&limit=30") else {
+        completion(false)
+        return
+      }
+      var request = URLRequest(url: url)
+      request.httpMethod = "GET"
+      request.timeoutInterval = 8
+      request.setValue("application/json", forHTTPHeaderField: "Accept")
+      request.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
+
+      let task = URLSession.shared.dataTask(with: request) { [weak self] data, response, _ in
+        guard !isCancelled() else {
+          completion(false)
+          return
+        }
+        let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+        if code == 401, allowRefresh, let dk = deviceKey, !dk.isEmpty {
+          self?.refreshTokenWithDeviceKey(baseUrl: baseUrl, deviceKey: dk) { newToken in
+            guard let refreshed = newToken, !refreshed.isEmpty else {
+              completion(false)
+              return
+            }
+            runFetch(with: refreshed, allowRefresh: false)
+          }
+          return
+        }
+        guard code == 200, let data = data,
+              let chats = AppDelegate.extractChatArray(from: data) else {
+          completion(code == 200)
+          return
+        }
+
+        for chat in chats {
+          guard !isCancelled(),
+                let chatId = AppDelegate.parseIntValue(chat["id"] ?? chat["chat_head_id"] ?? chat["chatHeadId"]),
+                chatId > 0 else {
+            continue
+          }
+          let hasUndelivered = AppDelegate.parseOptionalBool(
+            chat["has_undelivered_incoming"] ?? chat["hasUndeliveredIncoming"]
+          ) ?? false
+          let unreadCount = AppDelegate.parseIntValue(
+            chat["unread_count"] ?? chat["unreadCount"] ?? chat["unread"]
+          ) ?? 0
+          let lastMsg = (chat["last_message"] as? [String: Any])
+            ?? (chat["lastMessage"] as? [String: Any])
+          let lastSenderId = AppDelegate.parseIntValue(
+            lastMsg?["sender_id"] ?? lastMsg?["senderId"] ?? chat["last_message_sender_id"]
+          )
+          let lastDelivered = AppDelegate.parseOptionalBool(
+            lastMsg?["is_delivered"] ?? lastMsg?["isDelivered"] ?? chat["last_message_is_delivered"]
+          )
+          let lastRead = AppDelegate.parseOptionalBool(
+            lastMsg?["is_read"] ?? lastMsg?["isRead"] ?? chat["last_message_is_read"]
+          )
+          let lastStatus = (lastMsg?["status"] as? String ?? chat["last_message_status"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+          let isIncomingLast = lastSenderId != nil &&
+            currentUserId != nil &&
+            "\(lastSenderId!)" != currentUserId!
+          let isLastPending = isIncomingLast &&
+            (lastDelivered == false || (lastDelivered == nil && lastRead != true && lastStatus == "sent"))
+
+          if hasUndelivered || unreadCount > 0 || isLastPending {
+            let msgId = hasUndelivered
+              ? nil
+              : AppDelegate.parseIntValue(lastMsg?["id"] ?? chat["last_message_id"] ?? chat["lastMessageId"])
+            group.enter()
+            self?.postDeliveryAck(
+              baseUrl: baseUrl,
+              token: authToken,
+              chatId: chatId,
+              messageId: msgId
+            ) { _ in
+              group.leave()
+            }
+          }
+        }
+        group.notify(queue: .global(qos: .utility)) {
+          completion(true)
+        }
+      }
+      onTaskCreated(task)
+      task.resume()
+    }
+
+    if let activeToken = token, !activeToken.isEmpty {
+      runFetch(with: activeToken, allowRefresh: true)
+    } else if let dk = deviceKey, !dk.isEmpty {
+      refreshTokenWithDeviceKey(baseUrl: baseUrl, deviceKey: dk) { newToken in
+        guard let refreshed = newToken, !refreshed.isEmpty else {
+          completion(false)
+          return
+        }
+        runFetch(with: refreshed, allowRefresh: false)
+      }
+    } else {
+      completion(false)
+    }
+  }
+
+  private static func parseIntValue(_ raw: Any?) -> Int? {
+    if let i = raw as? Int { return i }
+    if let n = raw as? NSNumber { return n.intValue }
+    if let s = raw as? String {
+      return Int(s.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+    return nil
+  }
+
+  private static func parseOptionalBool(_ raw: Any?) -> Bool? {
+    if let b = raw as? Bool { return b }
+    if let n = raw as? NSNumber { return n.intValue != 0 }
+    if let s = raw as? String {
+      let lower = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      if lower == "true" || lower == "1" { return true }
+      if lower == "false" || lower == "0" { return false }
+    }
+    return nil
+  }
+
+  private static func extractChatArray(from data: Foundation.Data) -> [[String: Any]]? {
+    guard let obj = try? JSONSerialization.jsonObject(with: data) else { return nil }
+    if let arr = obj as? [[String: Any]] {
+      return arr
+    }
+    if let dict = obj as? [String: Any] {
+      if let dataArr = dict["data"] as? [[String: Any]] {
+        return dataArr
+      }
+      if let dataDict = dict["data"] as? [String: Any],
+         let chats = dataDict["chats"] as? [[String: Any]] {
+        return chats
+      }
+      if let chats = dict["chats"] as? [[String: Any]] {
+        return chats
+      }
+    }
+    return nil
+  }
+
   static func setupSecurityChannel(with messenger: FlutterBinaryMessenger) {
     let securityChannel = FlutterMethodChannel(
       name: "com.shis.securecalc/security",
@@ -1016,6 +1248,59 @@ class KeychainHelper {
 
       case "getApnsEnvironment":
         result(AppDelegate.apnsEnvironment())
+
+      case "getVoipToken":
+        let token = UserDefaults.standard.string(forKey: "DevicePushTokenVoIP")
+        result((token != nil && !token!.isEmpty) ? token : nil)
+
+      case "getNotificationStatus":
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+          let statusStr: String
+          let enabled: Bool
+          switch settings.authorizationStatus {
+          case .authorized:
+            statusStr = "authorized"
+            enabled = true
+          case .provisional:
+            statusStr = "provisional"
+            enabled = true
+          case .ephemeral:
+            statusStr = "ephemeral"
+            enabled = true
+          case .denied:
+            statusStr = "denied"
+            enabled = false
+          case .notDetermined:
+            statusStr = "notDetermined"
+            enabled = false
+          @unknown default:
+            statusStr = "unknown"
+            enabled = false
+          }
+          DispatchQueue.main.async {
+            result([
+              "notificationsEnabled": enabled,
+              "authorizationStatus": statusStr,
+              "callChannelEnabled": true,
+              "canUseFullScreenIntent": true,
+              "canDrawOverlays": true
+            ])
+          }
+        }
+
+      case "openNotificationSettings":
+        DispatchQueue.main.async {
+          let urlStr: String
+          if #available(iOS 16.0, *) {
+            urlStr = UIApplication.openNotificationSettingsURLString
+          } else {
+            urlStr = UIApplication.openSettingsURLString
+          }
+          if let url = URL(string: urlStr), UIApplication.shared.canOpenURL(url) {
+            UIApplication.shared.open(url, options: [:], completionHandler: nil)
+          }
+        }
+        result(true)
 
       case "consumePendingAcceptedCall":
         if let appDelegate = UIApplication.shared.delegate as? AppDelegate,

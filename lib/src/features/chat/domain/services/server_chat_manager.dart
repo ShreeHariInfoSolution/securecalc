@@ -216,6 +216,93 @@ class ServerChatManager {
   }
 
   int _syncSequence = 0;
+  DateTime? _lastRestDeliverySyncAt;
+  Future<int>? _restDeliverySyncInFlight;
+
+  /// Pure-HTTP delivery catch-up (`GET /chats` -> `POST /chats/delivered`).
+  /// Never touches `SocketChatService`, so locked Calculator sessions remain
+  /// strictly Offline while still flipping sender ticks to delivered (`✓✓`).
+  Future<int> syncDeliveryReceiptsRestOnly({
+    Duration minInterval = const Duration(seconds: 10),
+    Future<ServerChatListPageModel> Function()? fetchChatsOverride,
+    Future<bool> Function(int chatId, int? messageId)? ackOverride,
+  }) async {
+    final token = ServerApiService.instance.authToken;
+    if (fetchChatsOverride == null && (token == null || token.isEmpty)) {
+      return 0;
+    }
+
+    final inFlight = _restDeliverySyncInFlight;
+    if (inFlight != null) return inFlight;
+
+    final now = DateTime.now();
+    final last = _lastRestDeliverySyncAt;
+    if (fetchChatsOverride == null &&
+        last != null &&
+        now.difference(last) < minInterval) {
+      return 0;
+    }
+
+    Future<int> run() async {
+      try {
+        final pageRes = await (fetchChatsOverride?.call() ??
+            ServerApiService.instance.getChatsPage(page: 1, limit: 30));
+        _lastRestDeliverySyncAt = DateTime.now();
+        final currentUserId = pageRes.viewerId > 0
+            ? pageRes.viewerId
+            : ServerApiService.instance.currentUserId;
+
+        var ackCount = 0;
+        for (final sc in pageRes.chats) {
+          if (sc.id <= 0) continue;
+          final chatIdStr = sc.id.toString();
+          final isIncomingLastMsg = sc.lastMessageId != null &&
+              sc.lastMessageSenderId != null &&
+              currentUserId != null &&
+              sc.lastMessageSenderId != currentUserId;
+          final isLastPendingDelivery = isIncomingLastMsg &&
+              (sc.lastMessageIsDelivered == false ||
+                  (sc.lastMessageIsDelivered == null &&
+                      sc.lastMessageIsRead != true &&
+                      sc.lastMessageStatus?.toLowerCase().trim() == 'sent'));
+          final hasPendingIncomingDelivery = sc.hasUndeliveredIncoming ||
+              sc.unreadCount > 0 ||
+              isLastPendingDelivery;
+          if (!hasPendingIncomingDelivery) continue;
+
+          final targetMsgId =
+              isIncomingLastMsg && !sc.hasUndeliveredIncoming ? sc.lastMessageId : null;
+          final ackMarker = sc.lastMessageId ?? -1;
+          if (sc.hasUndeliveredIncoming ||
+              _lastAckedMessageIdByChat[chatIdStr] != ackMarker) {
+            _lastAckedMessageIdByChat[chatIdStr] = ackMarker;
+            final ok = await (ackOverride != null
+                ? ackOverride(sc.id, targetMsgId)
+                : DeliveryAckService.instance.ackDelivered(
+                    chatId: sc.id,
+                    messageId: targetMsgId,
+                    force: sc.hasUndeliveredIncoming,
+                  ));
+            if (ok) ackCount++;
+          }
+        }
+        return ackCount;
+      } catch (e) {
+        debugPrint('[SERVER CHAT MANAGER] syncDeliveryReceiptsRestOnly error: $e');
+        return 0;
+      }
+    }
+
+    final future = run();
+    _restDeliverySyncInFlight = future;
+    try {
+      return await future;
+    } finally {
+      if (identical(_restDeliverySyncInFlight, future)) {
+        _restDeliverySyncInFlight = null;
+      }
+    }
+  }
 
   /// Fetches paginated chats from GET /api/chats?page={page}&limit={limit} and updates the chat list.
   Future<List<ChatConversation>> syncChats({
@@ -377,9 +464,14 @@ class ServerChatManager {
           sc.lastMessageSenderId != null &&
           currentUserId != null &&
           sc.lastMessageSenderId != currentUserId;
+      final isLastPendingDelivery = isIncomingLastMsg &&
+          (sc.lastMessageIsDelivered == false ||
+              (sc.lastMessageIsDelivered == null &&
+                  sc.lastMessageIsRead != true &&
+                  sc.lastMessageStatus?.toLowerCase().trim() == 'sent'));
       final hasPendingIncomingDelivery = sc.hasUndeliveredIncoming ||
           sc.unreadCount > 0 ||
-          (isIncomingLastMsg && sc.lastMessageIsDelivered == false);
+          isLastPendingDelivery;
       if (sc.id > 0 && hasPendingIncomingDelivery) {
         final targetMsgId =
             isIncomingLastMsg && !sc.hasUndeliveredIncoming ? sc.lastMessageId : null;
@@ -964,6 +1056,8 @@ class ServerChatManager {
           callDuration: sm.callDuration,
           isForwarded: sm.forwardedFlag('chat_key_$targetChatId') ||
               (cachedMessage?.isForwarded ?? false),
+          bundleId:
+              sm.bundleId('chat_key_$targetChatId') ?? cachedMessage?.bundleId,
         );
 
         if (!isMessageExpired(
@@ -1003,15 +1097,25 @@ class ServerChatManager {
             message.id: message,
       };
       for (final message in messages) {
-        if (message.clientId != null && message.clientId!.isNotEmpty) {
-          mergedById.removeWhere(
-            (key, value) =>
-                key == message.clientId ||
-                (value.id.startsWith('local_') &&
-                    value.clientId == message.clientId),
-          );
+        ChatMessage? removedLocal;
+        final msgClientId = message.clientId?.trim() ?? '';
+        if (msgClientId.isNotEmpty) {
+          final matchingKeys = mergedById.entries
+              .where(
+                (entry) =>
+                    entry.key == msgClientId ||
+                    ((entry.value.id.startsWith('local_') ||
+                            entry.value.id.startsWith('fwd_') ||
+                            entry.value.id.startsWith('temp_')) &&
+                        entry.value.clientId == msgClientId),
+              )
+              .map((entry) => entry.key)
+              .toList();
+          for (final key in matchingKeys) {
+            removedLocal ??= mergedById.remove(key);
+          }
         }
-        final existing = mergedById[message.id];
+        final existing = mergedById[message.id] ?? removedLocal;
         mergedById[message.id] =
             existing != null ? existing.mergeOneWay(message) : message;
       }
@@ -1082,6 +1186,7 @@ class ServerChatManager {
     int? replyToId,
     bool forwarded = false,
     String? clientId,
+    String? bundleId,
   }) async {
     final requestUserId = ServerApiService.instance.currentUserId;
     final requestToken = ServerApiService.instance.authToken;
@@ -1099,7 +1204,7 @@ class ServerChatManager {
 
     final chatKey = 'chat_key_$chatId';
     final encryptedText = E2eCryptoService.instance.encryptText(
-      forwarded ? addFwdMarker(text) : text,
+      encodeMessageMarkers(text, forwarded: forwarded, bundleId: bundleId),
       chatKey,
     );
 
@@ -1222,6 +1327,7 @@ class ServerChatManager {
       isEdited: serverMessage.isEdited,
       replyToId: serverMessage.replyToId ?? replyToId,
       isForwarded: forwarded,
+      bundleId: serverMessage.bundleId(chatKey) ?? bundleId,
     );
 
     await LocalChatStorage.instance.saveMessage(
@@ -1250,6 +1356,7 @@ class ServerChatManager {
     int? replyToId,
     bool forwarded = false,
     String? clientId,
+    String? bundleId,
   }) async {
     final res = await sendMessageDetailed(
       chatId: chatId,
@@ -1263,6 +1370,7 @@ class ServerChatManager {
       replyToId: replyToId,
       forwarded: forwarded,
       clientId: clientId,
+      bundleId: bundleId,
     );
     return res.message;
   }
@@ -1875,6 +1983,7 @@ class ServerChatManager {
           callStatus: sm.callStatus,
           callDuration: sm.callDuration,
           isForwarded: sm.forwardedFlag('chat_key_${sm.chatHeadId}'),
+          bundleId: sm.bundleId('chat_key_${sm.chatHeadId}'),
         );
 
         final conversations =

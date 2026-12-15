@@ -15,6 +15,7 @@ import 'package:permission_handler/permission_handler.dart';
 import '../../../../core/config/app_preferences.dart';
 import '../../../../core/theme/app_theme.dart';
 import '../../../../core/utils/app_toast.dart';
+import '../../../../core/widgets/apple_liquid_glass_popup_menu.dart';
 import '../../domain/entities/chat_conversation.dart';
 import '../../domain/entities/chat_message.dart';
 import '../../domain/models/server_models.dart';
@@ -25,6 +26,7 @@ import '../pages/image_preview_editor_page.dart';
 import '../pages/location_picker_page.dart';
 import 'chat_reply_preview.dart';
 import 'gif_picker_panel.dart';
+import 'ios_liquid_glass_composer_shell.dart';
 import 'sticker_picker_panel.dart';
 import 'voice_record_widgets.dart';
 import 'voice_recorder_controller.dart';
@@ -78,6 +80,7 @@ class ChatComposer extends StatefulWidget {
     required String fileType,
     String? caption,
     bool isHd,
+    String? bundleId,
   }) onSendAttachment;
   final Function(StickerItem sticker)? onSendSticker;
   final Function(GifItem gif)? onSendGif;
@@ -112,7 +115,9 @@ class ChatComposer extends StatefulWidget {
 class _ChatComposerState extends State<ChatComposer>
     with TickerProviderStateMixin, WidgetsBindingObserver {
   static const double _ctl = 32;   // button size
-  static const double _slot = 40;  // one-line row height
+  static const double _slot = 40;  // one-line row height (Android)
+  static const double _iosCircle = 48; // separated iOS + glass circle (matches chat header)
+  static const double _iosGap = 10; // spacing inside UIGlassContainerEffect
   static const double _pad = 4;    // pill padding
 
   static const _spring =
@@ -123,9 +128,14 @@ class _ChatComposerState extends State<ChatComposer>
       AnimationController.unbounded(vsync: this, value: 1);
   bool _sendMode = false;
 
+  // ───────── iOS native composer height / banner state ─────────
+  double _iosPillHeight = _iosCircle;
+  bool _iosBannerClosing = false;
+  Timer? _iosBannerCloseTimer;
+  Timer? _iosCancelFinishTimer;
+
   // ───────── GIF panel state ─────────
   static double _kbH = AppPreferences.savedKeyboardHeight; // remembers real keyboard height from preferences
-  double _lastInset = 0;
   bool _showGifPicker = false;
   bool _gifSearching = false;
   bool _closing = false;
@@ -172,6 +182,21 @@ class _ChatComposerState extends State<ChatComposer>
       old.controller?._close = null;
       widget.controller?._close = _closeGif;
       widget.controller?.isPanelOpen.value = _showGifPicker;
+    }
+    final hadBanner = old.editingMessage != null || old.replyingMessage != null;
+    final hasBanner = widget.editingMessage != null || widget.replyingMessage != null;
+    if (hadBanner && !hasBanner) {
+      _iosBannerCloseTimer?.cancel();
+      _iosBannerClosing = true;
+      _iosBannerCloseTimer = Timer(const Duration(milliseconds: 220), () {
+        if (mounted) setState(() => _iosBannerClosing = false);
+      });
+    } else if (!hadBanner && hasBanner) {
+      _iosBannerCloseTimer?.cancel();
+      _iosBannerClosing = false;
+    }
+    if (widget.inputController.text.isEmpty && widget.editingMessage == null) {
+      _iosPillHeight = _iosCircle;
     }
     _syncMode(); // editingMessage may have changed
   }
@@ -237,6 +262,31 @@ class _ChatComposerState extends State<ChatComposer>
 
   Timer? _typingDebounce;
   DateTime? _lastTypingEmitted;
+  Animation<double>? _routeAnim;
+  bool _isRouteAnimating = false;
+
+  void _attachRouteAnimation() {
+    final anim = ModalRoute.of(context)?.animation;
+    if (anim == _routeAnim) return;
+    _routeAnim?.removeListener(_onRouteAnimChanged);
+    _routeAnim = anim;
+    _routeAnim?.addListener(_onRouteAnimChanged);
+    _isRouteAnimating = _routeAnim != null && _routeAnim!.value < 0.999;
+  }
+
+  void _onRouteAnimChanged() {
+    if (!mounted) return;
+    final next = _routeAnim != null && _routeAnim!.value < 0.999;
+    if (next != _isRouteAnimating) {
+      setState(() => _isRouteAnimating = next);
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _attachRouteAnimation();
+  }
 
   @override
   void initState() {
@@ -275,12 +325,16 @@ class _ChatComposerState extends State<ChatComposer>
     _insetTick.dispose();
     _settle?.cancel();
     _kbSave?.cancel();
+    _iosBannerCloseTimer?.cancel();
+    _iosCancelFinishTimer?.cancel();
     _gifAnim.dispose();
     _searchAnim.dispose();
     widget.inputController.removeListener(_syncMode);
     _merge.dispose();
     _pop.dispose();
     _typingDebounce?.cancel();
+    _routeAnim?.removeListener(_onRouteAnimChanged);
+    _routeAnim = null;
     _voice
       ..removeListener(_onVoiceChanged)
       ..dispose();
@@ -302,7 +356,6 @@ class _ChatComposerState extends State<ChatComposer>
   /// Save the real keyboard height only after it has STOPPED moving.
   /// (Saving while it rises makes the panel height change mid-animation.)
   void _rememberKeyboard(double inset) {
-    _lastInset = inset;
     _kbSave?.cancel();
     if (inset > 180) {
       _kbSave = Timer(const Duration(milliseconds: 120), () {
@@ -456,6 +509,14 @@ class _ChatComposerState extends State<ChatComposer>
       widget.onTypingChanged(false);
       _closeGif();
     }
+    if (_voice.state == VoiceState.cancelling &&
+        mounted &&
+        Theme.of(context).platform == TargetPlatform.iOS) {
+      _iosCancelFinishTimer?.cancel();
+      _iosCancelFinishTimer = Timer(const Duration(milliseconds: 200), () {
+        if (mounted) _voice.finishCancel();
+      });
+    }
     _lastVoiceState = _voice.state;
   }
 
@@ -592,21 +653,41 @@ class _ChatComposerState extends State<ChatComposer>
         widget.inputController.clear();
       }
 
+      var bundlableCount = 0;
+      for (final rawFile in editorResult.images) {
+        final fileName = rawFile.path.split(Platform.pathSeparator).last;
+        final type = _attachmentType(fileName);
+        if ((type.startsWith('image/') || type.startsWith('video/')) &&
+            !type.contains('gif')) {
+          bundlableCount++;
+        }
+      }
+      final String? batchBundleId = bundlableCount > 1
+          ? 'b_${DateTime.now().microsecondsSinceEpoch}'
+          : null;
+
       for (int i = 0; i < editorResult.images.length; i++) {
         final rawFile = editorResult.images[i];
         final fileName = rawFile.path.split(Platform.pathSeparator).last;
+        final fileType = _attachmentType(fileName);
+        final isBundlable = (fileType.startsWith('image/') ||
+                fileType.startsWith('video/')) &&
+            !fileType.contains('gif');
         final itemCaption = (i < editorResult.captions.length && editorResult.captions[i].isNotEmpty)
             ? editorResult.captions[i]
             : (i == 0 && editorResult.caption.isNotEmpty
                 ? editorResult.caption
                 : (i == 0 && existingText.isNotEmpty ? existingText : null));
 
-        await widget.onSendAttachment(
-          file: rawFile,
-          fileName: fileName,
-          fileType: _attachmentType(fileName),
-          caption: itemCaption,
-          isHd: editorResult.isHd,
+        unawaited(
+          widget.onSendAttachment(
+            file: rawFile,
+            fileName: fileName,
+            fileType: fileType,
+            caption: itemCaption,
+            isHd: editorResult.isHd,
+            bundleId: isBundlable ? batchBundleId : null,
+          ),
         );
       }
     } catch (error) {
@@ -652,23 +733,26 @@ class _ChatComposerState extends State<ChatComposer>
       if (caption.isNotEmpty) {
         widget.inputController.clear();
       }
-      for (final picked in files) {
+      for (int i = 0; i < files.length; i++) {
+        final picked = files[i];
         var path = picked.path;
         if (path == null || path.isEmpty) {
           final temporaryDirectory = await getTemporaryDirectory();
           final safeName = picked.name.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
           path =
-          '${temporaryDirectory.path}/${DateTime.now().millisecondsSinceEpoch}_$safeName';
+              '${temporaryDirectory.path}/${DateTime.now().microsecondsSinceEpoch}_${i}_$safeName';
           await File(path)
               .writeAsBytes(await picked.readAsBytes(), flush: true);
         }
         final sendFile = File(path);
-        await widget.onSendAttachment(
-          file: sendFile,
-          fileName: picked.name,
-          fileType: _attachmentType(picked.name),
-          caption: caption.isNotEmpty ? caption : null,
-          isHd: false,
+        unawaited(
+          widget.onSendAttachment(
+            file: sendFile,
+            fileName: picked.name,
+            fileType: _attachmentType(picked.name),
+            caption: (i == 0 && caption.isNotEmpty) ? caption : null,
+            isHd: false,
+          ),
         );
       }
     } catch (error) {
@@ -705,12 +789,18 @@ class _ChatComposerState extends State<ChatComposer>
     }
 
     if (!mounted) return;
-    _showAttachmentOptions(context);
+    await _showAttachmentOptions(context);
   }
 
   // ───────────────────────── Attachment menu ─────────────────────────
 
-  void _showAttachmentOptions(BuildContext context) {
+  Future<void> _showAttachmentOptions(BuildContext context) async {
+    final isIos = Theme.of(context).platform == TargetPlatform.iOS;
+    if (isIos) {
+      await _showIosLiquidGlassAttachmentMenu(context);
+      return;
+    }
+
     final pillBox = _pillKey.currentContext?.findRenderObject() as RenderBox?;
     final plusBox = _plusKey.currentContext?.findRenderObject() as RenderBox?;
     if (pillBox == null || plusBox == null) return;
@@ -743,7 +833,7 @@ class _ChatComposerState extends State<ChatComposer>
             () => widget.onDisappearingTap?.call()),
     ];
 
-    showGeneralDialog<void>(
+    await showGeneralDialog<void>(
       context: context,
       barrierDismissible: true,
       barrierLabel: 'Attachments',
@@ -852,6 +942,104 @@ class _ChatComposerState extends State<ChatComposer>
     });
   }
 
+  Future<void> _showIosLiquidGlassAttachmentMenu(BuildContext context) async {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final entries = <({AppleGlassMenuItem item, VoidCallback action})>[
+      (
+        item: const AppleGlassMenuItem(
+          id: 'camera',
+          title: 'Camera',
+          sfSymbol: 'camera.fill',
+          icon: CupertinoIcons.camera_fill,
+          iconColor: Color(0xFF007AFF),
+          iconBadge: true,
+        ),
+        action: () => _pickAndSendImage(ImageSource.camera),
+      ),
+      (
+        item: const AppleGlassMenuItem(
+          id: 'gallery',
+          title: 'Gallery',
+          sfSymbol: 'photo.on.rectangle.angled',
+          icon: CupertinoIcons.photo_fill_on_rectangle_fill,
+          iconColor: Color(0xFFFF2D55),
+          iconBadge: true,
+        ),
+        action: () => _pickAndSendMedia(ImageSource.gallery),
+      ),
+      (
+        item: const AppleGlassMenuItem(
+          id: 'location',
+          title: 'Location',
+          sfSymbol: 'location.fill',
+          icon: CupertinoIcons.location_fill,
+          iconColor: Color(0xFFFF9500),
+          iconBadge: true,
+        ),
+        action: _openLocationPicker,
+      ),
+      (
+        item: const AppleGlassMenuItem(
+          id: 'files',
+          title: 'Files',
+          sfSymbol: 'doc.fill',
+          icon: CupertinoIcons.doc_fill,
+          iconColor: Color(0xFF5856D6),
+          iconBadge: true,
+        ),
+        action: _pickAndSendFile,
+      ),
+      (
+        item: const AppleGlassMenuItem(
+          id: 'voice',
+          title: 'Voice',
+          sfSymbol: 'mic.fill',
+          icon: CupertinoIcons.mic_fill,
+          iconColor: Color(0xFFAF52DE),
+          iconBadge: true,
+        ),
+        action: () => _voice.startLocked(),
+      ),
+      if (widget.conversation.disappearType != 0)
+        (
+          item: const AppleGlassMenuItem(
+            id: 'disappearing',
+            title: 'Disappearing',
+            sfSymbol: 'timer',
+            icon: CupertinoIcons.timer,
+            iconColor: Color(0xFF5856D6),
+            iconBadge: true,
+          ),
+          action: () => widget.onDisappearingTap?.call(),
+        ),
+    ];
+
+    try {
+      final selectedId = await AppleLiquidGlassPopupMenu.show(
+        context: context,
+        anchorKey: _plusKey,
+        alignment: AppleGlassMenuAlignment.left,
+        preferredWidth: 248,
+        cornerRadius: 28,
+        rowHeight: 50,
+        backdropAlpha: isDark ? 0.22 : 0.06,
+        glassTintAlpha: isDark ? 0.46 : 0.40,
+        items: entries.map((e) => e.item).toList(),
+      );
+      if (!mounted || selectedId == null) return;
+      for (final entry in entries) {
+        if (entry.item.id == selectedId) {
+          entry.action();
+          break;
+        }
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _menuOpen = false);
+      }
+    }
+  }
+
   /// Rows ripple in from the bottom (closest to the + button) upward.
   static Widget _stagger(Animation<double> a, int i, int n, Widget child) {
     final start = (0.05 * (n - 1 - i)).clamp(0.0, 0.5);
@@ -923,7 +1111,7 @@ class _ChatComposerState extends State<ChatComposer>
 
   // ───────────────────────── Composer bar ─────────────────────────
 
-  /// Content inside the frosted pill. Swaps by voice state.
+  /// Content inside the frosted pill (Android). Swaps by voice state.
   Widget _barContent(bool isDark) {
     final v = _voice;
     final Widget child;
@@ -1005,6 +1193,34 @@ class _ChatComposerState extends State<ChatComposer>
     );
   }
 
+  void _handleIosPlusTap() {
+    if (_voice.state == VoiceState.locked) {
+      HapticFeedback.lightImpact();
+      _voice.cancel();
+    } else if (_voice.state == VoiceState.idle) {
+      _openAttachmentMenu();
+    }
+  }
+
+  void _handleIosGifTap() {
+    HapticFeedback.selectionClick();
+    _showGifPicker ? _gifToKeyboard() : _openGif();
+  }
+
+  void _handleIosCameraTap() {
+    HapticFeedback.selectionClick();
+    widget.inputFocusNode.unfocus();
+    _closeGif();
+    _pickAndSendImage(ImageSource.camera);
+  }
+
+  String? _replyThumbnailPath() {
+    final m = widget.replyingMessage;
+    if (m == null || !m.hasMedia) return null;
+    if (!m.previewText.contains('📷')) return null;
+    return AttachmentCacheService.instance.resolveLocalPathSync(m.mediaUrl);
+  }
+
   /// GIF badge; turns into a keyboard icon while the panel is open.
   Widget _buildGifButton(bool isDark) {
     final c = isDark ? Colors.white70 : Colors.black54;
@@ -1057,7 +1273,10 @@ class _ChatComposerState extends State<ChatComposer>
 
   /// slot 1 = camera, slot 2 = GIF. Both slide onto the send/mic button,
   /// shrink and fade, with the same spring (_merge) as before.
-  Widget _mergingButton({required int slot, required Widget child}) {
+  Widget _mergingButton({
+    required int slot,
+    required Widget child,
+  }) {
     return Positioned(
       right: _pad + 4 + (_ctl + 2) * slot,
       bottom: _pad + (_slot - _ctl) / 2,
@@ -1089,6 +1308,7 @@ class _ChatComposerState extends State<ChatComposer>
   }
 
   Widget _buildCameraButton(bool isDark) {
+    final c = isDark ? Colors.white70 : Colors.black54;
     return GestureDetector(
       key: _camKey,
       behavior: HitTestBehavior.opaque,
@@ -1105,7 +1325,7 @@ class _ChatComposerState extends State<ChatComposer>
           child: Icon(
             CupertinoIcons.camera_fill,
             size: 20,
-            color: isDark ? Colors.white70 : Colors.black54,
+            color: c,
           ),
         ),
       ),
@@ -1352,10 +1572,183 @@ class _ChatComposerState extends State<ChatComposer>
     );
   }
 
-  Widget _buildComposerBar(bool isDark) {
+  Widget _buildComposerBar(bool isDark, {required bool isIos}) {
+    if (isIos) {
+      return _buildIosComposerBar(isDark);
+    }
+    return _buildAndroidComposerBar(isDark);
+  }
+
+  Widget _buildIosComposerBar(bool isDark) {
+    final v = _voice;
+    final isHolding = v.state == VoiceState.holding;
+    final isEditing = widget.editingMessage != null;
+    final hasBanner = isEditing || widget.replyingMessage != null;
+    const bannerTotal = 62.0; // 54pt glass reply card + 8pt gap
+    final pillH = isHolding
+        ? _iosCircle
+        : _iosPillHeight.clamp(_iosCircle, 128.0);
+    final barH = pillH + (hasBanner ? bannerTotal : 0.0);
+    final extraTop = (isHolding ? 132.0 : 0.0) +
+        (!hasBanner && _iosBannerClosing ? bannerTotal : 0.0);
+
+    final String bannerTitle;
+    final String bannerSubtitle;
+    if (isEditing) {
+      bannerTitle = 'Editing message';
+      bannerSubtitle = widget.editingMessage!.content;
+    } else if (widget.replyingMessage != null) {
+      bannerTitle = _replyTitle();
+      bannerSubtitle = _replySubtitle();
+    } else {
+      bannerTitle = '';
+      bannerSubtitle = '';
+    }
+
+    return SizedBox(
+      key: _pillKey,
+      height: barH,
+      width: double.infinity,
+      child: Stack(
+        clipBehavior: Clip.none,
+        children: [
+          Positioned(
+            top: -extraTop,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            child: IosLiquidGlassComposerShell(
+              inputController: widget.inputController,
+              inputFocusNode: widget.inputFocusNode,
+              isDark: isDark,
+              circleSize: _iosCircle,
+              gap: _iosGap,
+              cornerRadius: _iosCircle / 2,
+              extraTop: extraTop,
+              menuOpen: _menuOpen,
+              gifOpen: _showGifPicker,
+              isEditing: isEditing,
+              hasBanner: hasBanner,
+              bannerKind: isEditing ? 'edit' : 'reply',
+              bannerTitle: bannerTitle,
+              bannerSubtitle: bannerSubtitle,
+              bannerThumbnailPath: isEditing ? null : _replyThumbnailPath(),
+              voiceState: v.state.name,
+              voiceElapsedMs: v.elapsed.inMilliseconds,
+              voiceIsPaused: v.isPaused,
+              voiceDragDx: v.dragDx,
+              voiceCancelProgress: v.cancelProgress,
+              voiceLockProgress: v.lockProgress,
+              voiceLevels: List<double>.from(v.levels),
+              onPlusTap: _handleIosPlusTap,
+              onGifTap: _handleIosGifTap,
+              onCameraTap: _handleIosCameraTap,
+              onSendTap: _handleSendTap,
+              onCancelBanner:
+                  isEditing ? widget.onCancelEditing : widget.onCancelReply,
+              onTextChanged: _onInputChanged,
+              onHeightChanged: (h) {
+                final clamped = h.clamp(_iosCircle, 128.0);
+                if ((clamped - _iosPillHeight).abs() > 0.5 && mounted) {
+                  setState(() => _iosPillHeight = clamped);
+                  WidgetsBinding.instance.addPostFrameCallback(
+                    (_) => _publishSpace(),
+                  );
+                }
+              },
+              onVoiceDown: v.pointerDown,
+              onVoiceMove: v.pointerMove,
+              onVoiceUp: v.pointerUp,
+              onVoiceCancel: v.pointerCancel,
+              onVoiceTogglePause: v.togglePause,
+              onVoiceSend: v.send,
+            ),
+          ),
+          // Invisible anchor boxes so the + Liquid Glass menu and Camera genie
+          // route align identically with the native UIKit controls underneath.
+          Positioned(
+            left: 0,
+            bottom: 0,
+            child: IgnorePointer(
+              child: SizedBox(
+                key: _plusKey,
+                width: _iosCircle,
+                height: _iosCircle,
+              ),
+            ),
+          ),
+          Positioned(
+            right: 43,
+            bottom: 7,
+            child: IgnorePointer(
+              child: SizedBox(
+                key: _camKey,
+                width: 34,
+                height: 34,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildAndroidComposerBar(bool isDark) {
     final v = _voice;
     final holding = v.state == VoiceState.holding;
     final locked = v.state == VoiceState.locked;
+    final useBlur = !_isRouteAnimating;
+
+    final pillBody = Container(
+      padding: const EdgeInsets.all(_pad),
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: useBlur
+              ? (isDark
+                  ? const [Color(0xB32C2C2E), Color(0x991C1C1E)]
+                  : [
+                      Colors.white.withValues(alpha: 0.74),
+                      Colors.white.withValues(alpha: 0.50),
+                    ])
+              : (isDark
+                  ? const [Color(0xE82C2C2E), Color(0xDD1C1C1E)]
+                  : [
+                      Colors.white.withValues(alpha: 0.92),
+                      Colors.white.withValues(alpha: 0.84),
+                    ]),
+        ),
+      ),
+      child: AnimatedSize(
+        duration: const Duration(milliseconds: 160),
+        curve: Curves.easeOutCubic,
+        alignment: Alignment.bottomCenter,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (widget.editingMessage != null)
+              ChatReplyPreview(
+                isDark: isDark,
+                icon: CupertinoIcons.pencil,
+                title: 'Editing message',
+                subtitle: widget.editingMessage!.content,
+                onCancel: widget.onCancelEditing,
+              )
+            else if (widget.replyingMessage != null)
+              ChatReplyPreview(
+                isDark: isDark,
+                title: _replyTitle(),
+                subtitle: _replySubtitle(),
+                thumbnail: _replyThumbnail(),
+                onCancel: widget.onCancelReply,
+              ),
+            _barContent(isDark),
+          ],
+        ),
+      ),
+    );
 
     final pill = DecoratedBox(
       key: _pillKey,
@@ -1364,9 +1757,14 @@ class _ChatComposerState extends State<ChatComposer>
         borderRadius: BorderRadius.circular(24),
         boxShadow: [
           BoxShadow(
-            color: Colors.black.withValues(alpha: isDark ? 0.30 : 0.10),
-            blurRadius: 24,
-            offset: const Offset(0, 6),
+            color: Colors.black.withValues(alpha: isDark ? 0.28 : 0.08),
+            blurRadius: 16,
+            offset: const Offset(0, 3),
+          ),
+          BoxShadow(
+            color: Colors.black.withValues(alpha: isDark ? 0.14 : 0.04),
+            blurRadius: 4,
+            offset: const Offset(0, 1),
           ),
         ],
       ),
@@ -1374,52 +1772,12 @@ class _ChatComposerState extends State<ChatComposer>
         foregroundPainter: _GlassRimPainter(radius: 24, isDark: isDark),
         child: ClipRRect(
           borderRadius: BorderRadius.circular(24),
-          child: BackdropFilter(
-            filter: ImageFilter.blur(sigmaX: 30, sigmaY: 30),
-            child: Container(
-              padding: const EdgeInsets.all(_pad),
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: isDark
-                      ? const [Color(0xB32C2C2E), Color(0x991C1C1E)]
-                      : [
-                          Colors.white.withValues(alpha: 0.74),
-                          Colors.white.withValues(alpha: 0.50),
-                        ],
-                ),
-              ),
-              child: AnimatedSize(
-                duration: const Duration(milliseconds: 160),
-                curve: Curves.easeOutCubic,
-                alignment: Alignment.bottomCenter,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    if (widget.editingMessage != null)
-                      ChatReplyPreview(
-                        isDark: isDark,
-                        icon: CupertinoIcons.pencil,
-                        title: 'Editing message',
-                        subtitle: widget.editingMessage!.content,
-                        onCancel: widget.onCancelEditing,
-                      )
-                    else if (widget.replyingMessage != null)
-                      ChatReplyPreview(
-                        isDark: isDark,
-                        title: _replyTitle(),
-                        subtitle: _replySubtitle(),
-                        thumbnail: _replyThumbnail(),
-                        onCancel: widget.onCancelReply,
-                      ),
-                    _barContent(isDark),
-                  ],
-                ),
-              ),
-            ),
-          ),
+          child: useBlur
+              ? BackdropFilter(
+                  filter: ImageFilter.blur(sigmaX: 30, sigmaY: 30),
+                  child: pillBody,
+                )
+              : pillBody,
         ),
       ),
     );
@@ -1454,9 +1812,10 @@ class _ChatComposerState extends State<ChatComposer>
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final isIos = Theme.of(context).platform == TargetPlatform.iOS;
     final bar = ListenableBuilder(
       listenable: _voice,
-      builder: (context, _) => _buildComposerBar(isDark),
+      builder: (context, _) => _buildComposerBar(isDark, isIos: isIos),
     );
 
     return AnimatedBuilder(
@@ -1471,20 +1830,44 @@ class _ChatComposerState extends State<ChatComposer>
 
         final panelBottomPad =
             l.safeBottom * (1 - (l.inset / _targetPanelHeight()).clamp(0.0, 1.0));
+        final horizontalPad = isIos ? 12.0 : 10.0;
+        final canvas = AppTheme.chatCanvas(isDark);
+        final showIosBottomFade = isIos && !_showGifPicker && l.inset < 10;
 
         return Column(
           mainAxisSize: MainAxisSize.min,
           children: [
             // pill collapses while the user searches GIFs (same widget, never rebuilt)
             ClipRect(
+              clipBehavior: l.s > 0.001 ? Clip.hardEdge : Clip.none,
               child: Align(
                 alignment: Alignment.bottomCenter,
                 heightFactor: (1 - l.s).clamp(0.0, 1.0),
                 child: IgnorePointer(
                   ignoring: l.s > 0.5,
-                  child: Padding(
-                    padding: EdgeInsets.fromLTRB(10, 6, 10, l.pad),
-                    child: bar,
+                  child: DecoratedBox(
+                    decoration: showIosBottomFade
+                        ? BoxDecoration(
+                            gradient: LinearGradient(
+                              begin: Alignment.topCenter,
+                              end: Alignment.bottomCenter,
+                              stops: const [0.76, 1.0],
+                              colors: [
+                                canvas.withValues(alpha: 0.0),
+                                canvas.withValues(alpha: isDark ? 0.28 : 0.22),
+                              ],
+                            ),
+                          )
+                        : const BoxDecoration(),
+                    child: Padding(
+                      padding: EdgeInsets.fromLTRB(
+                        horizontalPad,
+                        6,
+                        horizontalPad,
+                        l.pad,
+                      ),
+                      child: bar,
+                    ),
                   ),
                 ),
               ),
@@ -1558,7 +1941,7 @@ class _GlassRimPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     final rrect = RRect.fromRectAndRadius(
-      (Offset.zero & size).deflate(0.4),
+      (Offset.zero & size).deflate(0.45),
       Radius.circular(radius),
     );
     final paint = Paint()

@@ -16,18 +16,21 @@ import 'package:securecalc/src/core/widgets/shake_panic_wrapper.dart';
 import 'package:securecalc/src/core/widgets/vault_edge_panel_wrapper.dart';
 import 'package:securecalc/src/features/calculator/presentation/pages/calculator_page.dart';
 import 'package:securecalc/src/features/calling/presentation/pages/call_history_view.dart';
+import 'package:securecalc/src/features/invite/presentation/pages/invite_page.dart';
 import 'package:securecalc/src/features/private_folder/presentation/pages/private_folder_page.dart';
-import 'package:securecalc/src/features/subscription/domain/services/ad_manager_service.dart';
-import 'package:securecalc/src/features/subscription/presentation/widgets/vault_banner_ad.dart';
+import 'package:securecalc/src/features/subscription/domain/services/subscription_service.dart';
 
 import 'package:securecalc/src/app.dart' show appRouteObserver;
 import '../../domain/entities/chat_conversation.dart';
 import '../../domain/models/server_models.dart';
+import '../../domain/services/call_service.dart';
 import '../../domain/services/local_chat_storage.dart';
 import '../../domain/services/attachment_cache_service.dart';
+import '../../domain/services/notification_readiness_service.dart';
 import '../../domain/services/server_api_service.dart';
 import '../../domain/services/server_chat_manager.dart';
 import '../../domain/services/chat_invite_service.dart';
+import '../../domain/services/socket_chat_service.dart';
 import '../widgets/conversation_tile.dart';
 import '../widgets/chat_peek_preview_dialog.dart';
 import '../widgets/create_group_sheet.dart';
@@ -35,6 +38,7 @@ import '../widgets/first_time_connect_guide_dialog.dart';
 import '../widgets/group_invite_preview_sheet.dart';
 import '../widgets/ios_liquid_glass_tab_bar.dart';
 import '../widgets/locked_chat_pin_sheets.dart';
+import '../widgets/notification_readiness_widgets.dart';
 import '../../domain/services/bot_assistant_service.dart';
 import 'archived_list_page.dart';
 import 'bot_chat_detail_page.dart';
@@ -58,7 +62,7 @@ class ConversationListPage extends StatefulWidget {
 }
 
 class _ConversationListPageState extends State<ConversationListPage>
-    with WidgetsBindingObserver, RouteAware {
+    with WidgetsBindingObserver, RouteAware, SingleTickerProviderStateMixin {
   final TextEditingController _searchController = TextEditingController();
   final FocusNode _searchFocusNode = FocusNode();
   final ScrollController _scrollController = ScrollController();
@@ -68,6 +72,11 @@ class _ConversationListPageState extends State<ConversationListPage>
   late final PageController _pageController;
   final ValueNotifier<bool> _isPeekPreviewOpen = ValueNotifier<bool>(false);
 
+  late final AnimationController _lockedBannerController;
+  late final Animation<double> _lockedBannerSizeAnim;
+  late final Animation<Offset> _lockedBannerSlideAnim;
+  late final Animation<double> _lockedBannerFadeAnim;
+
   ConversationFilter _filter = ConversationFilter.all;
   int _selectedTabIndex = 0;
   bool _showFilterChips = false;
@@ -76,6 +85,10 @@ class _ConversationListPageState extends State<ConversationListPage>
   String? _revealedLockPin;
   ServerChatListPageModel? _revealedLockedPage;
   bool _isVerifyingLockPin = false;
+  String? _verifyingPinValue;
+  String? _pendingSubmitPin;
+  String? _lastFailedSearchPin;
+  Timer? _pinSearchDebounceTimer;
   bool _openingLockedChats = false;
   bool _isFirstTimeGuideOpen = false;
   ModalRoute<void>? _subscribedRoute;
@@ -88,6 +101,31 @@ class _ConversationListPageState extends State<ConversationListPage>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _lockedBannerController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 420),
+      reverseDuration: const Duration(milliseconds: 220),
+    );
+    _lockedBannerSizeAnim = CurvedAnimation(
+      parent: _lockedBannerController,
+      curve: Curves.easeOutCubic,
+      reverseCurve: Curves.easeInCubic,
+    );
+    _lockedBannerSlideAnim = Tween<Offset>(
+      begin: const Offset(0, -0.65),
+      end: Offset.zero,
+    ).animate(
+      CurvedAnimation(
+        parent: _lockedBannerController,
+        curve: Curves.easeOutCubic,
+        reverseCurve: Curves.easeInCubic,
+      ),
+    );
+    _lockedBannerFadeAnim = CurvedAnimation(
+      parent: _lockedBannerController,
+      curve: const Interval(0.08, 1.0, curve: Curves.easeOut),
+      reverseCurve: Curves.easeIn,
+    );
     _pageController = PageController(initialPage: _selectedTabIndex);
     _scrollController.addListener(_onScroll);
     _searchController.addListener(_onSearchChanged);
@@ -95,6 +133,7 @@ class _ConversationListPageState extends State<ConversationListPage>
     _warmAttachmentCache();
     _refreshServerChats();
     if (!widget.isDuressMode) {
+      unawaited(NotificationReadinessService.instance.refresh(force: true));
       WidgetsBinding.instance.addPostFrameCallback((_) {
         _maybeShowFirstTimeConnectGuide();
       });
@@ -120,8 +159,10 @@ class _ConversationListPageState extends State<ConversationListPage>
       appRouteObserver.unsubscribe(this);
       _subscribedRoute = null;
     }
+    _pinSearchDebounceTimer?.cancel();
     _hideLockedBanner(clearSessionPin: true, updateUi: false);
     WidgetsBinding.instance.removeObserver(this);
+    _lockedBannerController.dispose();
     _pageController.dispose();
     _searchController.removeListener(_onSearchChanged);
     _searchController.dispose();
@@ -132,16 +173,40 @@ class _ConversationListPageState extends State<ConversationListPage>
     super.dispose();
   }
 
+  void _revealLockedBanner({
+    required String pin,
+    required ServerChatListPageModel page,
+  }) {
+    if (!mounted) return;
+    if (_scrollController.hasClients && _scrollController.offset > 0) {
+      unawaited(
+        _scrollController.animateTo(
+          0,
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+        ),
+      );
+    }
+    setState(() {
+      _isLockedChatsUnlocked = true;
+      _revealedLockPin = pin;
+      _revealedLockedPage = page;
+    });
+    _lockedBannerController.forward(from: 0.0);
+  }
+
   void _hideLockedBanner({
     bool clearSessionPin = true,
     bool updateUi = true,
   }) {
+    _pinSearchDebounceTimer?.cancel();
     if (clearSessionPin) {
       ServerChatManager.instance.clearSessionLockPin();
     }
     if (_isLockedChatsUnlocked ||
         _revealedLockPin != null ||
         _revealedLockedPage != null) {
+      _lockedBannerController.reset();
       if (updateUi && mounted) {
         setState(() {
           _isLockedChatsUnlocked = false;
@@ -185,27 +250,67 @@ class _ConversationListPageState extends State<ConversationListPage>
     }
   }
 
+  String _extractCleanSearchPin(String raw) {
+    final query = raw.trim();
+    return query.endsWith('=') ? query.substring(0, query.length - 1) : query;
+  }
+
   void _onSearchChanged() {
     setState(() {});
+    _pinSearchDebounceTimer?.cancel();
+
+    final cleanQuery = _extractCleanSearchPin(_searchController.text);
+    if (cleanQuery.isEmpty) {
+      _lastFailedSearchPin = null;
+      return;
+    }
+
+    if (widget.isDuressMode ||
+        !RegExp(r'^\d{4,6}$').hasMatch(cleanQuery) ||
+        cleanQuery == _lastFailedSearchPin) {
+      return;
+    }
+
+    _pinSearchDebounceTimer = Timer(
+      const Duration(milliseconds: 450),
+      () => unawaited(_verifySearchLockPin(cleanQuery, fromSubmit: false)),
+    );
   }
 
   Future<void> _onSearchSubmitted(String raw) async {
+    _pinSearchDebounceTimer?.cancel();
     _searchFocusNode.unfocus();
     FocusManager.instance.primaryFocus?.unfocus();
 
-    final query = raw.trim();
-    final cleanQuery =
-        query.endsWith('=') ? query.substring(0, query.length - 1) : query;
-    if (widget.isDuressMode ||
-        _isVerifyingLockPin ||
-        !RegExp(r'^\d{4,6}$').hasMatch(cleanQuery)) {
+    final cleanQuery = _extractCleanSearchPin(raw);
+    if (widget.isDuressMode || !RegExp(r'^\d{4,6}$').hasMatch(cleanQuery)) {
+      return;
+    }
+
+    await _verifySearchLockPin(cleanQuery, fromSubmit: true);
+  }
+
+  Future<void> _verifySearchLockPin(
+    String cleanQuery, {
+    required bool fromSubmit,
+  }) async {
+    if (!mounted || widget.isDuressMode) return;
+    if (_isVerifyingLockPin) {
+      if (fromSubmit && _verifyingPinValue != cleanQuery) {
+        _pendingSubmitPin = cleanQuery;
+      }
       return;
     }
 
     _isVerifyingLockPin = true;
+    _verifyingPinValue = cleanQuery;
     try {
       final status = await ServerApiService.instance.getLockPinStatus();
       if (!mounted) return;
+      if (!fromSubmit &&
+          _extractCleanSearchPin(_searchController.text) != cleanQuery) {
+        return;
+      }
       if (status.isLockedOut) {
         AppToast.show(
           'Too many incorrect PIN attempts. Please try again later.',
@@ -222,21 +327,29 @@ class _ConversationListPageState extends State<ConversationListPage>
       );
       if (!mounted) return;
 
+      _pendingSubmitPin = null;
+      _lastFailedSearchPin = null;
       ServerChatManager.instance.setSessionLockPin(cleanQuery);
+      _searchFocusNode.unfocus();
+      FocusManager.instance.primaryFocus?.unfocus();
       _searchController.clear();
-      setState(() {
-        _isLockedChatsUnlocked = true;
-        _revealedLockPin = cleanQuery;
-        _revealedLockedPage = page;
-      });
+      _revealLockedBanner(pin: cleanQuery, page: page);
       HapticFeedback.mediumImpact();
     } on ApiException catch (e) {
       if (e.isRateLimited) {
         AppToast.show(e.message, isError: true);
+      } else if (e.statusCode == 401 || e.statusCode == 403) {
+        _lastFailedSearchPin = cleanQuery;
       }
     } catch (_) {
     } finally {
       _isVerifyingLockPin = false;
+      _verifyingPinValue = null;
+      final queuedPin = _pendingSubmitPin;
+      _pendingSubmitPin = null;
+      if (queuedPin != null && mounted && !_isLockedChatsUnlocked) {
+        unawaited(_verifySearchLockPin(queuedPin, fromSubmit: true));
+      }
     }
   }
 
@@ -354,11 +467,22 @@ class _ConversationListPageState extends State<ConversationListPage>
         FocusManager.instance.primaryFocus?.unfocus();
         SystemChannels.textInput.invokeMethod('TextInput.hide');
         _hideLockedBanner();
+        SocketChatService.instance.isDuressModeActive = false;
+        CallService.instance.isCalculatorVisibleNotifier.value = true;
+        SocketChatService.instance.disconnectIfNotAllowed();
         Navigator.of(context).push(
           MaterialPageRoute(
             builder: (context) => const CalculatorPage(),
           ),
-        );
+        ).then((_) {
+          if (mounted) {
+            CallService.instance.isCalculatorVisibleNotifier.value = false;
+            SocketChatService.instance.isDuressModeActive = widget.isDuressMode;
+            if (!widget.isDuressMode) {
+              SocketChatService.instance.connect();
+            }
+          }
+        });
         break;
       case 'vault':
         _hideLockedBanner();
@@ -457,13 +581,14 @@ class _ConversationListPageState extends State<ConversationListPage>
 
   Future<void> _showPlusMenu() async {
     HapticFeedback.selectionClick();
+    final isPro = SubscriptionService.instance.isPro;
     final selectedId = await AppleLiquidGlassPopupMenu.show(
       context: context,
       anchorKey: _newChatButtonKey,
       preferredWidth: 214,
       alignment: AppleGlassMenuAlignment.right,
-      items: const [
-        AppleGlassMenuItem(
+      items: [
+        const AppleGlassMenuItem(
           id: 'new_chat',
           title: 'New Chat',
           sfSymbol: 'person.badge.plus',
@@ -474,6 +599,7 @@ class _ConversationListPageState extends State<ConversationListPage>
           title: 'New Group',
           sfSymbol: 'person.2.fill',
           icon: CupertinoIcons.person_2_fill,
+          isMuted: !isPro,
         ),
       ],
     );
@@ -481,6 +607,10 @@ class _ConversationListPageState extends State<ConversationListPage>
     if (selectedId == 'new_chat') {
       _showNewChatActionsSheet();
     } else if (selectedId == 'new_group') {
+      if (!SubscriptionService.instance.isPro) {
+        AppToast.show("You don't have a Pro plan. Buy Pro to get full features");
+        return;
+      }
       final conv = await CreateGroupSheet.show(context);
       if (conv != null && mounted) {
         Navigator.of(context).push(
@@ -789,6 +919,16 @@ class _ConversationListPageState extends State<ConversationListPage>
               Expanded(
                 child: _buildBottomBarNavItem(
                   index: 2,
+                  icon: CupertinoIcons.person_3_fill,
+                  inactiveIcon: CupertinoIcons.person_3,
+                  label: 'Invite',
+                  badgeCount: 0,
+                  isDark: isDark,
+                ),
+              ),
+              Expanded(
+                child: _buildBottomBarNavItem(
+                  index: 3,
                   icon: CupertinoIcons.person_crop_circle_fill,
                   inactiveIcon: CupertinoIcons.person_crop_circle,
                   label: 'Profile',
@@ -802,29 +942,21 @@ class _ConversationListPageState extends State<ConversationListPage>
           ),
         );
 
-        return ValueListenableBuilder<bool>(
-          valueListenable: AdManagerService.instance.isBannerVisibleNotifier,
-          builder: (context, isBannerVisible, _) {
-            final bannerActiveHere = _selectedTabIndex == 0 && isBannerVisible;
-            return Positioned(
-              left: 18,
-              right: 18,
-              bottom: bannerActiveHere
-                  ? 8
-                  : (bottomPadding > 0 ? bottomPadding + 6 : 14),
-              child: Center(
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(32),
-                  child: isPeekOpen
-                      ? pillContent
-                      : BackdropFilter(
-                          filter: ImageFilter.blur(sigmaX: 25, sigmaY: 25),
-                          child: pillContent,
-                        ),
-                ),
-              ),
-            );
-          },
+        return Positioned(
+          left: 18,
+          right: 18,
+          bottom: bottomPadding > 0 ? bottomPadding + 6 : 14,
+          child: Center(
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(32),
+              child: isPeekOpen
+                  ? pillContent
+                  : BackdropFilter(
+                      filter: ImageFilter.blur(sigmaX: 25, sigmaY: 25),
+                      child: pillContent,
+                    ),
+            ),
+          ),
         );
       },
     );
@@ -844,7 +976,7 @@ class _ConversationListPageState extends State<ConversationListPage>
     final hasAvatar = avatarPath != null && avatarPath.trim().isNotEmpty;
 
     Widget iconWidget;
-    if (index == 2 && hasAvatar) {
+    if (index == 3 && hasAvatar) {
       iconWidget = Container(
         decoration: BoxDecoration(
           shape: BoxShape.circle,
@@ -1038,7 +1170,36 @@ class _ConversationListPageState extends State<ConversationListPage>
         // Cupertino Pull-to-Refresh
         CupertinoSliverRefreshControl(onRefresh: _refreshServerChats),
 
-        // Conversation Tiles List + Locked Chats Banner + Archived Row
+        // Notification / Call Readiness Warning Banner (when OS permissions/channels are disabled)
+        if (!widget.isDuressMode)
+          SliverToBoxAdapter(
+            child: NotificationReadinessBanner(isDark: isDark),
+          ),
+
+        // Animated Locked Chats Banner emerging from the search section
+        if (_isLockedChatsUnlocked)
+          SliverToBoxAdapter(
+            child: ClipRect(
+              child: SizeTransition(
+                sizeFactor: _lockedBannerSizeAnim,
+                alignment: Alignment.topCenter,
+                child: SlideTransition(
+                  position: _lockedBannerSlideAnim,
+                  child: FadeTransition(
+                    opacity: _lockedBannerFadeAnim,
+                    child: _buildLockedChatsBanner(
+                      context,
+                      isDark: isDark,
+                      lockedTotal: lockedTotal,
+                      lockedUnreadChatsCount: lockedUnreadChatsCount,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+
+        // Conversation Tiles List + Archived Row
         if (filtered.isEmpty && archivedTotal == 0 && !_isLockedChatsUnlocked)
           SliverFillRemaining(
             hasScrollBody: false,
@@ -1086,129 +1247,8 @@ class _ConversationListPageState extends State<ConversationListPage>
             sliver: SliverList(
               delegate: SliverChildBuilderDelegate(
                 (context, index) {
-                  final int lockedOffset = _isLockedChatsUnlocked ? 1 : 0;
-
-                  // Locked Chats Banner (revealed only after typing Lock Chat PIN in search)
-                  if (_isLockedChatsUnlocked && index == 0) {
-                    return Column(
-                      children: [
-                        InkWell(
-                          onTap: () async {
-                            final pin = _revealedLockPin ??
-                                ServerChatManager.instance.sessionLockPin;
-                            final page = _revealedLockedPage;
-                            _openingLockedChats = true;
-                            _hideLockedBanner(clearSessionPin: false);
-                            try {
-                              await LockedChatPinFlow.openLockedChats(
-                                context,
-                                isDuressMode: widget.isDuressMode,
-                                prefilledPin: pin,
-                                preloadedPage: page,
-                              );
-                            } finally {
-                              _openingLockedChats = false;
-                              _hideLockedBanner(clearSessionPin: true);
-                              unawaited(ServerChatManager.instance.syncChats());
-                            }
-                          },
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 16.0,
-                              vertical: 12.0,
-                            ),
-                            child: Row(
-                              children: [
-                                Container(
-                                  padding: const EdgeInsets.all(6),
-                                  decoration: const BoxDecoration(
-                                    color: AppTheme.primaryColor,
-                                    shape: BoxShape.circle,
-                                  ),
-                                  child: const Icon(
-                                    CupertinoIcons.lock_fill,
-                                    size: 16,
-                                    color: Colors.white,
-                                  ),
-                                ),
-                                const SizedBox(width: 14),
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment: CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        'Locked Chats',
-                                        style: TextStyle(
-                                          fontSize: 16,
-                                          fontWeight: FontWeight.bold,
-                                          color: AppTheme.primaryText(isDark),
-                                        ),
-                                      ),
-                                      const SizedBox(height: 2),
-                                      Text(
-                                        lockedTotal > 0
-                                            ? '$lockedTotal locked conversation${lockedTotal == 1 ? "" : "s"}'
-                                            : 'Tap to view locked chats',
-                                        style: TextStyle(
-                                          fontSize: 12.5,
-                                          color: AppTheme.secondaryText(isDark),
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                                if (lockedUnreadChatsCount > 0) ...[
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 7,
-                                      vertical: 2,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: AppTheme.primaryColor,
-                                      borderRadius: BorderRadius.circular(10),
-                                    ),
-                                    child: Text(
-                                      '$lockedUnreadChatsCount',
-                                      style: const TextStyle(
-                                        fontSize: 12,
-                                        fontWeight: FontWeight.bold,
-                                        color: Colors.white,
-                                      ),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 8),
-                                ] else if (lockedTotal > 0) ...[
-                                  Text(
-                                    '$lockedTotal',
-                                    style: TextStyle(
-                                      fontSize: 15,
-                                      fontWeight: FontWeight.w500,
-                                      color: AppTheme.secondaryText(isDark),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 8),
-                                ],
-                                Icon(
-                                  CupertinoIcons.chevron_right,
-                                  size: 16,
-                                  color: AppTheme.secondaryText(isDark),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                        Divider(
-                          height: 0.5,
-                          thickness: 0.5,
-                          color: AppTheme.listDivider(isDark),
-                          indent: 54,
-                        ),
-                      ],
-                    );
-                  }
-
                   // Archived Row
-                  if (index == lockedOffset) {
+                  if (index == 0) {
                     return Column(
                       children: [
                         InkWell(
@@ -1289,7 +1329,7 @@ class _ConversationListPageState extends State<ConversationListPage>
                     );
                   }
 
-                  final convIndex = index - 1 - lockedOffset;
+                  final convIndex = index - 1;
                   if (convIndex == filtered.length) {
                     return const Padding(
                       padding: EdgeInsets.symmetric(vertical: 20),
@@ -1347,11 +1387,137 @@ class _ConversationListPageState extends State<ConversationListPage>
                 );
                 },
                 childCount:
-                    1 + (_isLockedChatsUnlocked ? 1 : 0) + filtered.length + (_isLoadingMoreChats ? 1 : 0),
+                    1 + filtered.length + (_isLoadingMoreChats ? 1 : 0),
               ),
             ),
           ),
       ],
+    );
+  }
+
+  Widget _buildLockedChatsBanner(
+    BuildContext context, {
+    required bool isDark,
+    required int lockedTotal,
+    required int lockedUnreadChatsCount,
+  }) {
+    return Material(
+      color: AppTheme.primaryColor.withValues(alpha: isDark ? 0.12 : 0.06),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          InkWell(
+            onTap: () async {
+              final pin =
+                  _revealedLockPin ?? ServerChatManager.instance.sessionLockPin;
+              final page = _revealedLockedPage;
+              _openingLockedChats = true;
+              _hideLockedBanner(clearSessionPin: false);
+              try {
+                await LockedChatPinFlow.openLockedChats(
+                  context,
+                  isDuressMode: widget.isDuressMode,
+                  prefilledPin: pin,
+                  preloadedPage: page,
+                );
+              } finally {
+                _openingLockedChats = false;
+                _hideLockedBanner(clearSessionPin: true);
+                unawaited(ServerChatManager.instance.syncChats());
+              }
+            },
+            child: Padding(
+              padding: const EdgeInsets.symmetric(
+                horizontal: 16.0,
+                vertical: 12.0,
+              ),
+              child: Row(
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(7),
+                    decoration: const BoxDecoration(
+                      color: AppTheme.primaryColor,
+                      shape: BoxShape.circle,
+                    ),
+                    child: const Icon(
+                      CupertinoIcons.lock_fill,
+                      size: 16,
+                      color: Colors.white,
+                    ),
+                  ),
+                  const SizedBox(width: 14),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Locked Chats',
+                          style: TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.bold,
+                            color: AppTheme.primaryText(isDark),
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          lockedTotal > 0
+                              ? '$lockedTotal locked conversation${lockedTotal == 1 ? "" : "s"}'
+                              : 'Tap to view locked chats',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            color: AppTheme.secondaryText(isDark),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (lockedUnreadChatsCount > 0) ...[
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 7,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: AppTheme.primaryColor,
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Text(
+                        '$lockedUnreadChatsCount',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                  ] else if (lockedTotal > 0) ...[
+                    Text(
+                      '$lockedTotal',
+                      style: TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w500,
+                        color: AppTheme.secondaryText(isDark),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                  ],
+                  Icon(
+                    CupertinoIcons.chevron_right,
+                    size: 16,
+                    color: AppTheme.secondaryText(isDark),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          Divider(
+            height: 0.5,
+            thickness: 0.5,
+            color: AppTheme.listDivider(isDark),
+          ),
+        ],
+      ),
     );
   }
 
@@ -1384,43 +1550,36 @@ class _ConversationListPageState extends State<ConversationListPage>
                 return _buildChatsView(context, isDark, conversations);
               }
 
-              return Column(
+              return Stack(
                 children: [
-                  Expanded(
-                    child: Stack(
-                      children: [
-                        PageView(
-                          controller: _pageController,
-                          physics: const BouncingScrollPhysics(),
-                          onPageChanged: (index) {
-                            if (_selectedTabIndex != index) {
-                              _hideLockedBanner(
-                                clearSessionPin: true,
-                                updateUi: false,
-                              );
-                              setState(() {
-                                _selectedTabIndex = index;
-                              });
-                              if (index == 1) {
-                                _callHistoryKey.currentState?.loadCallHistory();
-                              }
-                            }
-                          },
-                          children: [
-                            _buildChatsView(context, isDark, conversations),
-                            CallHistoryView(
-                              key: _callHistoryKey,
-                              isDuressMode: widget.isDuressMode,
-                            ),
-                            const SecretSettingsPage(showBackButton: false),
-                          ],
-                        ),
-                        _buildFloatingGlassBottomBar(isDark, unreadTotal),
-                      ],
-                    ),
+                  PageView(
+                    controller: _pageController,
+                    physics: const BouncingScrollPhysics(),
+                    onPageChanged: (index) {
+                      if (_selectedTabIndex != index) {
+                        _hideLockedBanner(
+                          clearSessionPin: true,
+                          updateUi: false,
+                        );
+                        setState(() {
+                          _selectedTabIndex = index;
+                        });
+                        if (index == 1) {
+                          _callHistoryKey.currentState?.loadCallHistory();
+                        }
+                      }
+                    },
+                    children: [
+                      _buildChatsView(context, isDark, conversations),
+                      CallHistoryView(
+                        key: _callHistoryKey,
+                        isDuressMode: widget.isDuressMode,
+                      ),
+                      const InvitePage(),
+                      const SecretSettingsPage(showBackButton: false),
+                    ],
                   ),
-                  if (_selectedTabIndex == 0)
-                    VaultBannerAd(isDuressMode: widget.isDuressMode),
+                  _buildFloatingGlassBottomBar(isDark, unreadTotal),
                 ],
               );
             },

@@ -9,9 +9,11 @@ import 'package:securecalc/src/features/calculator/presentation/pages/calculator
 import 'package:securecalc/src/features/subscription/domain/services/subscription_service.dart';
 import 'package:securecalc/src/features/subscription/presentation/widgets/plan_status_card.dart';
 
+import '../../domain/services/call_service.dart';
 import '../../domain/services/server_chat_manager.dart';
 import '../../domain/services/socket_chat_service.dart';
 import '../widgets/locked_chat_pin_sheets.dart';
+import '../widgets/notification_readiness_widgets.dart';
 import 'blocked_users_page.dart';
 import 'settings/appearance_settings_page.dart';
 import 'settings/disguise_settings_page.dart';
@@ -80,6 +82,11 @@ class _SecretSettingsPageState extends State<SecretSettingsPage> {
                       _buildSetupBanner(isDark),
                       const SizedBox(height: 16),
                     ],
+
+                    // Call & Delivery Reliability Status Card
+                    NotificationReadinessSettingsCard(isDark: isDark),
+
+                    const SizedBox(height: 16),
 
                     // Grouped Settings Card
                     Container(
@@ -297,6 +304,9 @@ class _SecretSettingsPageState extends State<SecretSettingsPage> {
                           onTap: () async {
                             await ServerChatManager.instance.logout();
                             if (context.mounted) {
+                              SocketChatService.instance.isDuressModeActive = false;
+                              CallService.instance.isCalculatorVisibleNotifier.value = true;
+                              SocketChatService.instance.disconnectIfNotAllowed();
                               ScaffoldMessenger.of(context).showSnackBar(
                                 const SnackBar(
                                   content: Text(

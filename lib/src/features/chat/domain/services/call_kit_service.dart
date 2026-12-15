@@ -32,7 +32,39 @@ class CallKitService {
 
   final Set<String> _processedCallIds = {};
   bool _listenerInitialized = false;
-  void Function(String token)? onVoipTokenUpdated;
+  String? _pendingVoipToken;
+  void Function(String token)? _onVoipTokenUpdated;
+
+  void Function(String token)? get onVoipTokenUpdated => _onVoipTokenUpdated;
+  set onVoipTokenUpdated(void Function(String token)? listener) {
+    _onVoipTokenUpdated = listener;
+    final pending = _pendingVoipToken;
+    if (listener != null && pending != null && pending.isNotEmpty) {
+      _pendingVoipToken = null;
+      listener(pending);
+    }
+  }
+
+  String? get pendingVoipToken => _pendingVoipToken;
+
+  @visibleForTesting
+  void handleVoipTokenForTesting(String token) {
+    final trimmed = token.trim();
+    if (trimmed.isEmpty) return;
+    final cb = _onVoipTokenUpdated;
+    if (cb != null) {
+      _pendingVoipToken = null;
+      cb(trimmed);
+    } else {
+      _pendingVoipToken = trimmed;
+    }
+  }
+
+  @visibleForTesting
+  void resetVoipTokenForTesting() {
+    _pendingVoipToken = null;
+    _onVoipTokenUpdated = null;
+  }
 
   void _handleCallAccept(int callId, Map<String, dynamic> extra) {
     if (CallService.instance.callId == callId &&
@@ -53,8 +85,8 @@ class CallKitService {
 
     CallService.instance.allowOverlayOverCalculator = true;
 
-    // Connect socket immediately
-    SocketChatService.instance.connect();
+    // Connect socket immediately for incoming call signaling
+    SocketChatService.instance.connect(forceForCall: true);
 
     if (CallService.instance.callId == callId &&
         CallService.instance.state == CallState.incomingRinging) {
@@ -220,7 +252,13 @@ class CallKitService {
           final voipToken = (body['deviceTokenVoIP'] ?? body['token'])?.toString().trim();
           if (voipToken != null && voipToken.isNotEmpty) {
             debugPrint('[CallKit] VoIP token received via event (len=${voipToken.length})');
-            onVoipTokenUpdated?.call(voipToken);
+            final cb = _onVoipTokenUpdated;
+            if (cb != null) {
+              _pendingVoipToken = null;
+              cb(voipToken);
+            } else {
+              _pendingVoipToken = voipToken;
+            }
           }
           break;
 
@@ -531,6 +569,12 @@ class CallKitService {
             'callId': int.tryParse(callId?.toString() ?? ''),
           });
         } catch (_) {}
+      } else if (Platform.isAndroid) {
+        try {
+          await _securityChannel.invokeMethod('dismissNativeIncomingCall', {
+            'callId': int.tryParse(callId?.toString() ?? ''),
+          });
+        } catch (_) {}
       }
       debugPrint('[CallKit] Ended CallKit for callUuid: $callUuid');
     } catch (e) {
@@ -544,6 +588,10 @@ class CallKitService {
       if (Platform.isIOS) {
         try {
           await _securityChannel.invokeMethod('endFallbackCall', {'callId': null});
+        } catch (_) {}
+      } else if (Platform.isAndroid) {
+        try {
+          await _securityChannel.invokeMethod('dismissNativeIncomingCall', {'callId': null});
         } catch (_) {}
       }
       _processedCallIds.clear();

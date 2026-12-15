@@ -13,12 +13,17 @@ import '../../domain/models/server_models.dart';
 import '../../domain/services/local_chat_storage.dart';
 import '../../domain/services/server_api_service.dart';
 import '../../domain/services/server_chat_manager.dart';
+import '../../../subscription/domain/services/subscription_service.dart';
 import '../utils/group_avatar_picker.dart';
 
 class CreateGroupSheet extends StatefulWidget {
   const CreateGroupSheet({super.key});
 
   static Future<ChatConversation?> show(BuildContext context) {
+    if (!SubscriptionService.instance.isPro) {
+      AppToast.show("You don't have a Pro plan. Buy Pro to get full features");
+      return Future.value(null);
+    }
     final isDark = Theme.of(context).brightness == Brightness.dark;
     return showModalBottomSheet<ChatConversation>(
       context: context,

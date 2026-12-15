@@ -107,9 +107,15 @@ class _BlinkingMicState extends State<_BlinkingMic>
 // 2) LOCK PILL  (above the mic while holding)
 // ─────────────────────────────────────────────────────────────────────────────
 class VoiceLockPill extends StatelessWidget {
-  const VoiceLockPill({super.key, required this.progress, required this.isDark});
+  const VoiceLockPill({
+    super.key,
+    required this.progress,
+    required this.isDark,
+    this.isIos = false,
+  });
   final double progress; // 0..1
   final bool isDark;
+  final bool isIos;
 
   @override
   Widget build(BuildContext context) {
@@ -118,18 +124,24 @@ class VoiceLockPill extends StatelessWidget {
       width: 44,
       height: 122,
       decoration: BoxDecoration(
-        color: isDark
-            ? const Color(0xF22C2C2E)
-            : Colors.white.withValues(alpha: 0.96),
+        color: isIos
+            ? (isDark
+                ? const Color(0xE62C2C2E)
+                : Colors.white.withValues(alpha: 0.90))
+            : (isDark
+                ? const Color(0xF22C2C2E)
+                : Colors.white.withValues(alpha: 0.96)),
         borderRadius: BorderRadius.circular(22),
         border: Border.all(
-          color: isDark ? Colors.white12 : Colors.black12,
+          color: isDark
+              ? Colors.white.withValues(alpha: isIos ? 0.18 : 0.12)
+              : Colors.black.withValues(alpha: isIos ? 0.08 : 0.12),
           width: 0.8,
         ),
         boxShadow: [
           BoxShadow(
-            color: Colors.black.withValues(alpha: 0.25),
-            blurRadius: 10,
+            color: Colors.black.withValues(alpha: isDark ? 0.30 : 0.12),
+            blurRadius: 14,
             offset: const Offset(0, 4),
           ),
         ],
@@ -262,6 +274,155 @@ class VoiceLockedPanel extends StatelessWidget {
               ),
             ],
           ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Compact single-row iOS Apple Messages voice recorder rendered inside the
+/// separated Liquid Glass pill.
+class IosVoiceLockedPanel extends StatelessWidget {
+  const IosVoiceLockedPanel({
+    super.key,
+    required this.elapsed,
+    required this.levels,
+    required this.levelTick,
+    required this.isPaused,
+    required this.isDark,
+    this.onDelete,
+    required this.onPauseResume,
+    required this.onSend,
+  });
+
+  final Duration elapsed;
+  final List<double> levels;
+  final int levelTick;
+  final bool isPaused;
+  final bool isDark;
+  final VoidCallback? onDelete;
+  final VoidCallback onPauseResume;
+  final VoidCallback onSend;
+
+  @override
+  Widget build(BuildContext context) {
+    final timerColor = isDark
+        ? Colors.white.withValues(alpha: 0.72)
+        : Colors.black.withValues(alpha: 0.55);
+    final waveColor = isPaused
+        ? (isDark ? const Color(0xFF8E8E93) : const Color(0xFF98989F))
+        : kVoiceRed.withValues(alpha: 0.82);
+
+    return SizedBox(
+      height: 40,
+      child: Row(
+        children: [
+          if (onDelete != null) ...[
+            const SizedBox(width: 4),
+            GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: onDelete,
+              child: Container(
+                width: 32,
+                height: 32,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: isDark
+                      ? Colors.white.withValues(alpha: 0.08)
+                      : Colors.black.withValues(alpha: 0.05),
+                ),
+                child: Icon(
+                  CupertinoIcons.trash,
+                  size: 16,
+                  color: isDark ? Colors.white70 : Colors.black54,
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+          ] else
+            const SizedBox(width: 12),
+          Expanded(
+            child: SizedBox(
+              height: 22,
+              child: CustomPaint(
+                painter: _WavePainter(levels, waveColor, levelTick),
+                size: Size.infinite,
+              ),
+            ),
+          ),
+          const SizedBox(width: 10),
+          Text(
+            formatVoiceDuration(elapsed),
+            style: TextStyle(
+              color: timerColor,
+              fontSize: 13.5,
+              fontWeight: FontWeight.w500,
+              fontFeatures: _tabular,
+            ),
+          ),
+          const SizedBox(width: 8),
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: onPauseResume,
+            child: Container(
+              width: 32,
+              height: 32,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: kVoiceRed.withValues(alpha: isDark ? 0.22 : 0.14),
+              ),
+              child: Center(
+                child: isPaused
+                    ? const Icon(
+                        CupertinoIcons.mic_fill,
+                        size: 15,
+                        color: kVoiceRed,
+                      )
+                    : Container(
+                        width: 10,
+                        height: 10,
+                        decoration: BoxDecoration(
+                          color: kVoiceRed,
+                          borderRadius: BorderRadius.circular(2.5),
+                        ),
+                      ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 6),
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: onSend,
+            child: Container(
+              width: 34,
+              height: 34,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                gradient: const LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [Color(0xFF4AA3FF), Color(0xFF007AFF)],
+                ),
+                border: Border.all(
+                  color: Colors.white.withValues(alpha: 0.35),
+                  width: 0.6,
+                ),
+                boxShadow: [
+                  BoxShadow(
+                    color: const Color(0xFF007AFF).withValues(alpha: 0.30),
+                    blurRadius: 8,
+                    offset: const Offset(0, 2),
+                  ),
+                ],
+              ),
+              child: const Icon(
+                CupertinoIcons.arrow_up,
+                size: 17,
+                color: Colors.white,
+              ),
+            ),
+          ),
+          const SizedBox(width: 4),
         ],
       ),
     );

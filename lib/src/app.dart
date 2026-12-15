@@ -12,6 +12,7 @@ import 'features/auth/presentation/pages/device_bootstrap_page.dart';
 import 'features/calculator/presentation/pages/calculator_page.dart';
 import 'features/chat/domain/services/call_kit_service.dart';
 import 'features/chat/domain/services/call_service.dart';
+import 'features/chat/domain/services/notification_readiness_service.dart';
 import 'features/chat/domain/services/outgoing_message_queue_service.dart';
 import 'features/chat/domain/services/push_service.dart';
 import 'features/chat/domain/services/server_api_service.dart';
@@ -36,11 +37,16 @@ class SynqChatApp extends StatefulWidget {
 
 class _SynqChatAppState extends State<SynqChatApp> with WidgetsBindingObserver {
   static const _securityChannel = MethodChannel('com.shis.securecalc/security');
+  Timer? _lockedDeliveryPollTimer;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    CallService.instance.isCalculatorVisibleNotifier.addListener(
+      _syncLockedDeliveryPollState,
+    );
+    _syncLockedDeliveryPollState();
     _securityChannel.setMethodCallHandler((call) async {
       if (call.method == 'onScreenshot') {
         _handleScreenshotTaken();
@@ -79,6 +85,8 @@ class _SynqChatAppState extends State<SynqChatApp> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       unawaited(PushService.instance.clearBadge());
+      unawaited(NotificationReadinessService.instance.refresh(force: true));
+      unawaited(PushService.instance.ensureVoipTokenRegisteredOnResume());
       if (CallService.instance.state == CallState.active ||
           CallService.instance.state == CallState.connecting) {
         unawaited(CallService.instance.retryVideoTrackIfNeeded());
@@ -87,11 +95,33 @@ class _SynqChatAppState extends State<SynqChatApp> with WidgetsBindingObserver {
         }
       }
       if (ServerApiService.instance.authToken != null) {
-        SocketChatService.instance.connect();
-        OutgoingMessageQueueService.instance.onConnectivityChanged(
-          isLikelyOnline: true,
-        );
-        unawaited(ServerChatManager.instance.syncChats());
+        if (SocketChatService.instance.canConnectSocket()) {
+          _stopLockedDeliveryPollTimer();
+          SocketChatService.instance.connect();
+          OutgoingMessageQueueService.instance.onConnectivityChanged(
+            isLikelyOnline: true,
+          );
+          unawaited(ServerChatManager.instance.syncChats());
+        } else {
+          SocketChatService.instance.disconnectIfNotAllowed();
+          unawaited(
+            ServerChatManager.instance.syncDeliveryReceiptsRestOnly(
+              minInterval: const Duration(seconds: 3),
+            ),
+          );
+          _syncLockedDeliveryPollState();
+        }
+      } else {
+        _stopLockedDeliveryPollTimer();
+      }
+      return;
+    }
+
+    _stopLockedDeliveryPollTimer();
+
+    if (state == AppLifecycleState.detached) {
+      if (CallService.instance.state == CallState.idle) {
+        SocketChatService.instance.disconnect();
       }
       return;
     }
@@ -105,6 +135,7 @@ class _SynqChatAppState extends State<SynqChatApp> with WidgetsBindingObserver {
           AppPreferences.isPresentingExternalOverlay) {
         return;
       }
+      SocketChatService.instance.disconnect();
       _lockToCalculator();
       return;
     }
@@ -115,6 +146,7 @@ class _SynqChatAppState extends State<SynqChatApp> with WidgetsBindingObserver {
         return;
       }
       if (!AppPreferences.isChangingSettings) {
+        SocketChatService.instance.disconnect();
         _lockToCalculator();
       }
     }
@@ -122,6 +154,11 @@ class _SynqChatAppState extends State<SynqChatApp> with WidgetsBindingObserver {
 
   void _lockToCalculator() {
     hideKeyboardNow();
+    SocketChatService.instance.isDuressModeActive = false;
+    CallService.instance.isCalculatorVisibleNotifier.value = true;
+    if (CallService.instance.state == CallState.idle) {
+      SocketChatService.instance.disconnect();
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       CallService.instance.isCalculatorVisibleNotifier.value = true;
       final nav = navigatorKey.currentState;
@@ -142,8 +179,55 @@ class _SynqChatAppState extends State<SynqChatApp> with WidgetsBindingObserver {
     });
   }
 
+  void _syncLockedDeliveryPollState() {
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    final isForeground =
+        lifecycle == null || lifecycle == AppLifecycleState.resumed;
+    final token = ServerApiService.instance.authToken;
+    final shouldPoll = isForeground &&
+        token != null &&
+        token.isNotEmpty &&
+        CallService.instance.isCalculatorVisibleNotifier.value &&
+        !SocketChatService.instance.canConnectSocket();
+
+    if (!shouldPoll) {
+      _stopLockedDeliveryPollTimer();
+      return;
+    }
+
+    if (_lockedDeliveryPollTimer != null) return;
+    _lockedDeliveryPollTimer = Timer.periodic(
+      const Duration(seconds: 8),
+      (_) {
+        final currentLifecycle = WidgetsBinding.instance.lifecycleState;
+        final stillForeground = currentLifecycle == null ||
+            currentLifecycle == AppLifecycleState.resumed;
+        if (!stillForeground ||
+            ServerApiService.instance.authToken == null ||
+            SocketChatService.instance.canConnectSocket()) {
+          _stopLockedDeliveryPollTimer();
+          return;
+        }
+        unawaited(
+          ServerChatManager.instance.syncDeliveryReceiptsRestOnly(
+            minInterval: const Duration(seconds: 6),
+          ),
+        );
+      },
+    );
+  }
+
+  void _stopLockedDeliveryPollTimer() {
+    _lockedDeliveryPollTimer?.cancel();
+    _lockedDeliveryPollTimer = null;
+  }
+
   @override
   void dispose() {
+    _stopLockedDeliveryPollTimer();
+    CallService.instance.isCalculatorVisibleNotifier.removeListener(
+      _syncLockedDeliveryPollState,
+    );
     if (CallService.instance.state != CallState.idle) {
       CallService.instance.hangUp();
     }

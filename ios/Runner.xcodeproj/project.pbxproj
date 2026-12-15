@@ -33,6 +33,8 @@
 		AA9900112233445566770022 /* LiquidGlassChatHeader.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA9900112233445566770023 /* LiquidGlassChatHeader.swift */; };
 		AA9900112233445566770024 /* LiquidGlassPopupMenu.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA9900112233445566770025 /* LiquidGlassPopupMenu.swift */; };
 		AA9900112233445566770026 /* LiquidGlassCallHistoryHeader.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA9900112233445566770027 /* LiquidGlassCallHistoryHeader.swift */; };
+		AA9900112233445566770028 /* LiquidGlassPeekMenu.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA9900112233445566770029 /* LiquidGlassPeekMenu.swift */; };
+		AA9900112233445566770030 /* LiquidGlassComposerShell.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA9900112233445566770031 /* LiquidGlassComposerShell.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -116,6 +118,8 @@
 		AA9900112233445566770023 /* LiquidGlassChatHeader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiquidGlassChatHeader.swift; sourceTree = "<group>"; };
 		AA9900112233445566770025 /* LiquidGlassPopupMenu.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiquidGlassPopupMenu.swift; sourceTree = "<group>"; };
 		AA9900112233445566770027 /* LiquidGlassCallHistoryHeader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiquidGlassCallHistoryHeader.swift; sourceTree = "<group>"; };
+		AA9900112233445566770029 /* LiquidGlassPeekMenu.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiquidGlassPeekMenu.swift; sourceTree = "<group>"; };
+		AA9900112233445566770031 /* LiquidGlassComposerShell.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiquidGlassComposerShell.swift; sourceTree = "<group>"; };
 		D44631736CC360A62813FBDA /* Pods_RunnerTests.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = Pods_RunnerTests.framework; sourceTree = BUILT_PRODUCTS_DIR; };
 		D5EAACF1A699FF998A125AF4 /* Pods-Runner.profile.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-Runner.profile.xcconfig"; path = "Target Support Files/Pods-Runner/Pods-Runner.profile.xcconfig"; sourceTree = "<group>"; };
 		F6AAE9982BACFA7456157272 /* Pods_Runner.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = Pods_Runner.framework; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -219,6 +223,8 @@
 				AA9900112233445566770023 /* LiquidGlassChatHeader.swift */,
 				AA9900112233445566770025 /* LiquidGlassPopupMenu.swift */,
 				AA9900112233445566770027 /* LiquidGlassCallHistoryHeader.swift */,
+				AA9900112233445566770029 /* LiquidGlassPeekMenu.swift */,
+				AA9900112233445566770031 /* LiquidGlassComposerShell.swift */,
 				74858FAD1ED2DC5600515810 /* Runner-Bridging-Header.h */,
 				78F123452C89000100000020 /* sound_1.wav */,
 				78F123452C89000100000021 /* sound_2.wav */,
@@ -537,6 +543,8 @@
 				AA9900112233445566770022 /* LiquidGlassChatHeader.swift in Sources */,
 				AA9900112233445566770024 /* LiquidGlassPopupMenu.swift in Sources */,
 				AA9900112233445566770026 /* LiquidGlassCallHistoryHeader.swift in Sources */,
+				AA9900112233445566770028 /* LiquidGlassPeekMenu.swift in Sources */,
+				AA9900112233445566770030 /* LiquidGlassComposerShell.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -644,7 +652,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_ENTITLEMENTS = Runner/Runner.entitlements;
-				CURRENT_PROJECT_VERSION = 31;
+				CURRENT_PROJECT_VERSION = 36;
 				DEVELOPMENT_TEAM = MRG558B6WM;
 				ENABLE_BITCODE = NO;
 				INFOPLIST_FILE = Runner/Info.plist;
@@ -841,7 +849,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_ENTITLEMENTS = Runner/Runner.entitlements;
-				CURRENT_PROJECT_VERSION = 31;
+				CURRENT_PROJECT_VERSION = 36;
 				DEVELOPMENT_TEAM = MRG558B6WM;
 				ENABLE_BITCODE = NO;
 				INFOPLIST_FILE = Runner/Info.plist;
@@ -871,7 +879,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_ENTITLEMENTS = Runner/Runner.entitlements;
-				CURRENT_PROJECT_VERSION = 31;
+				CURRENT_PROJECT_VERSION = 36;
 				DEVELOPMENT_TEAM = MRG558B6WM;
 				ENABLE_BITCODE = NO;
 				INFOPLIST_FILE = Runner/Info.plist;

@@ -37,11 +37,14 @@ struct LiquidGlassMenuItem {
   let title: String
   let subtitle: String?
   let sfSymbol: String
+  let iconColorArgb: Int?
+  let iconBadge: Bool
   let badge: String?
   let isSelected: Bool
   let isCheckable: Bool
   let isDestructive: Bool
   let isEnabled: Bool
+  let isMuted: Bool
   let showChevron: Bool
   let dividerBefore: Bool
 
@@ -53,12 +56,19 @@ struct LiquidGlassMenuItem {
     let sub = (dict["subtitle"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
     self.subtitle = (sub?.isEmpty == false) ? sub : nil
     self.sfSymbol = (dict["sfSymbol"] as? String) ?? "circle"
+    if let num = dict["iconColor"] as? NSNumber {
+      self.iconColorArgb = num.intValue
+    } else {
+      self.iconColorArgb = nil
+    }
+    self.iconBadge = (dict["iconBadge"] as? Bool) ?? false
     let b = (dict["badge"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
     self.badge = (b?.isEmpty == false) ? b : nil
     self.isSelected = (dict["isSelected"] as? Bool) ?? false
     self.isCheckable = (dict["isCheckable"] as? Bool) ?? false
     self.isDestructive = (dict["isDestructive"] as? Bool) ?? false
     self.isEnabled = (dict["isEnabled"] as? Bool) ?? true
+    self.isMuted = (dict["isMuted"] as? Bool) ?? false
     self.showChevron = (dict["showChevron"] as? Bool) ?? false
     self.dividerBefore = (dict["dividerBefore"] as? Bool) ?? false
   }
@@ -68,11 +78,14 @@ struct LiquidGlassMenuItem {
     title: String,
     subtitle: String? = nil,
     sfSymbol: String,
+    iconColorArgb: Int? = nil,
+    iconBadge: Bool = false,
     badge: String? = nil,
     isSelected: Bool = false,
     isCheckable: Bool = false,
     isDestructive: Bool = false,
     isEnabled: Bool = true,
+    isMuted: Bool = false,
     showChevron: Bool = false,
     dividerBefore: Bool = false
   ) {
@@ -80,11 +93,14 @@ struct LiquidGlassMenuItem {
     self.title = title
     self.subtitle = subtitle
     self.sfSymbol = sfSymbol
+    self.iconColorArgb = iconColorArgb
+    self.iconBadge = iconBadge
     self.badge = badge
     self.isSelected = isSelected
     self.isCheckable = isCheckable
     self.isDestructive = isDestructive
     self.isEnabled = isEnabled
+    self.isMuted = isMuted
     self.showChevron = showChevron
     self.dividerBefore = dividerBefore
   }
@@ -186,6 +202,10 @@ final class LiquidGlassPopupMenuPresenter {
 
     let isDark = (args["isDark"] as? Bool) ?? (window.traitCollection.userInterfaceStyle == .dark)
     let preferredWidth = CGFloat((args["preferredWidth"] as? Double) ?? 232.0)
+    let customCornerRadius = (args["cornerRadius"] as? Double).map { CGFloat($0) }
+    let customRowHeight = (args["rowHeight"] as? Double).map { CGFloat($0) }
+    let customBackdropAlpha = (args["backdropAlpha"] as? Double).map { CGFloat($0) }
+    let customGlassTintAlpha = (args["glassTintAlpha"] as? Double).map { CGFloat($0) }
     let alignRaw = (args["alignment"] as? String) ?? "auto"
     let alignment = LiquidGlassPopupMenuAlignment(rawValue: alignRaw) ?? .auto
     let header = LiquidGlassMenuHeader(dict: args["header"] as? [String: Any])
@@ -205,6 +225,10 @@ final class LiquidGlassPopupMenuPresenter {
       isDark: isDark,
       preferredWidth: preferredWidth,
       alignment: alignment,
+      cornerRadius: customCornerRadius,
+      rowHeight: customRowHeight,
+      backdropAlpha: customBackdropAlpha,
+      glassTintAlpha: customGlassTintAlpha,
       completion: completion
     )
   }
@@ -217,6 +241,10 @@ final class LiquidGlassPopupMenuPresenter {
     isDark: Bool,
     preferredWidth: CGFloat = 232,
     alignment: LiquidGlassPopupMenuAlignment = .auto,
+    cornerRadius: CGFloat? = nil,
+    rowHeight: CGFloat? = nil,
+    backdropAlpha: CGFloat? = nil,
+    glassTintAlpha: CGFloat? = nil,
     completion: @escaping (String?) -> Void
   ) {
     currentOverlay?.dismissImmediate()
@@ -239,7 +267,11 @@ final class LiquidGlassPopupMenuPresenter {
       items: items,
       isDark: isDark,
       preferredWidth: preferredWidth,
-      alignment: alignment
+      alignment: alignment,
+      customCornerRadius: cornerRadius,
+      customRowHeight: rowHeight,
+      customBackdropAlpha: backdropAlpha,
+      customGlassTintAlpha: glassTintAlpha
     )
 
     overlay.onSelect = { actionId in
@@ -270,6 +302,10 @@ private final class LiquidGlassPopupOverlayView: UIView {
   private let isDark: Bool
   private let preferredWidth: CGFloat
   private let alignment: LiquidGlassPopupMenuAlignment
+  private let customCornerRadius: CGFloat?
+  private let customRowHeight: CGFloat?
+  private let customBackdropAlpha: CGFloat?
+  private let customGlassTintAlpha: CGFloat?
 
   private var targetFrame: CGRect = .zero
   private var anchorPointNormalized = CGPoint(x: 0.5, y: 0.0)
@@ -293,7 +329,11 @@ private final class LiquidGlassPopupOverlayView: UIView {
     items: [LiquidGlassMenuItem],
     isDark: Bool,
     preferredWidth: CGFloat,
-    alignment: LiquidGlassPopupMenuAlignment
+    alignment: LiquidGlassPopupMenuAlignment,
+    customCornerRadius: CGFloat? = nil,
+    customRowHeight: CGFloat? = nil,
+    customBackdropAlpha: CGFloat? = nil,
+    customGlassTintAlpha: CGFloat? = nil
   ) {
     self.anchorRect = anchorRect
     self.header = header
@@ -301,6 +341,10 @@ private final class LiquidGlassPopupOverlayView: UIView {
     self.isDark = isDark
     self.preferredWidth = preferredWidth
     self.alignment = alignment
+    self.customCornerRadius = customCornerRadius
+    self.customRowHeight = customRowHeight
+    self.customBackdropAlpha = customBackdropAlpha
+    self.customGlassTintAlpha = customGlassTintAlpha
     super.init(frame: frame)
 
     overrideUserInterfaceStyle = isDark ? .dark : .light
@@ -321,7 +365,8 @@ private final class LiquidGlassPopupOverlayView: UIView {
 
     dimView.frame = bounds
     dimView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-    dimView.backgroundColor = UIColor.black.withAlphaComponent(isDark ? 0.22 : 0.08)
+    let resolvedBackdropAlpha = customBackdropAlpha ?? (isDark ? 0.22 : 0.08)
+    dimView.backgroundColor = UIColor.black.withAlphaComponent(resolvedBackdropAlpha)
     dimView.alpha = 0
     let backdropTap = UITapGestureRecognizer(target: self, action: #selector(handleBackdropTap))
     dimView.addGestureRecognizer(backdropTap)
@@ -337,7 +382,7 @@ private final class LiquidGlassPopupOverlayView: UIView {
 
     let verticalPad: CGFloat = 8
     let headerHeight: CGFloat = header != nil ? 62 : 0
-    let rowHeight: CGFloat = 46
+    let rowHeight: CGFloat = customRowHeight ?? 46
     let dividerHeight: CGFloat = 9
 
     var contentHeight: CGFloat = verticalPad
@@ -382,13 +427,13 @@ private final class LiquidGlassPopupOverlayView: UIView {
       targetY = min(overlap, bounds.height - bottomSafe - cardHeight)
       targetY = max(topSafe, targetY)
     } else {
-      targetY = max(topSafe, anchorRect.minY - cardHeight - 6)
+      targetY = max(topSafe, anchorRect.minY - cardHeight - 10)
     }
 
     targetFrame = CGRect(x: targetX, y: targetY, width: cardWidth, height: cardHeight)
 
     let normX = max(0.08, min(0.92, (anchorRect.midX - targetFrame.minX) / targetFrame.width))
-    let normY: CGFloat = openBelow ? 0.08 : 0.92
+    let normY: CGFloat = openBelow ? 0.08 : 0.94
     anchorPointNormalized = CGPoint(x: normX, y: normY)
 
     cardContainer.frame = targetFrame
@@ -408,13 +453,14 @@ private final class LiquidGlassPopupOverlayView: UIView {
     tintOverlayView.isUserInteractionEnabled = false
     cardGlassView.contentView.addSubview(tintOverlayView)
 
-    let cornerRadius: CGFloat = 26
+    let cornerRadius: CGFloat = customCornerRadius ?? 26
+    let resolvedTintAlpha = customGlassTintAlpha ?? (isDark ? 0.72 : 0.78)
     if #available(iOS 26.0, *) {
       let glass = UIGlassEffect(style: .regular)
       glass.isInteractive = false
       glass.tintColor = isDark
-        ? UIColor(red: 0.14, green: 0.14, blue: 0.16, alpha: 0.72)
-        : UIColor(red: 0.98, green: 0.98, blue: 1.0, alpha: 0.78)
+        ? UIColor(red: 0.14, green: 0.14, blue: 0.16, alpha: resolvedTintAlpha)
+        : UIColor(red: 0.98, green: 0.98, blue: 1.0, alpha: resolvedTintAlpha)
       cardGlassView.effect = glass
       cardGlassView.cornerConfiguration = .corners(radius: .fixed(cornerRadius))
       tintOverlayView.backgroundColor = .clear
@@ -422,9 +468,10 @@ private final class LiquidGlassPopupOverlayView: UIView {
       cardGlassView.effect = UIBlurEffect(
         style: isDark ? .systemChromeMaterialDark : .systemChromeMaterialLight
       )
+      let fallbackTintAlpha = customGlassTintAlpha ?? (isDark ? 0.48 : 0.55)
       tintOverlayView.backgroundColor = isDark
-        ? UIColor(red: 0.14, green: 0.14, blue: 0.16, alpha: 0.48)
-        : UIColor.white.withAlphaComponent(0.55)
+        ? UIColor(red: 0.14, green: 0.14, blue: 0.16, alpha: fallbackTintAlpha)
+        : UIColor.white.withAlphaComponent(fallbackTintAlpha)
       cardGlassView.layer.cornerCurve = .continuous
       cardGlassView.layer.cornerRadius = cornerRadius
       fallbackBorderLayer.fillColor = UIColor.clear.cgColor
@@ -666,6 +713,7 @@ private final class PopupMenuRowButton: UIControl {
 
   private let highlightView = UIView()
   private let checkView = UIImageView()
+  private let iconBadgeView = UIView()
   private let iconView = UIImageView()
   private let titleLabel = UILabel()
   private let subtitleLabel = UILabel()
@@ -680,8 +728,8 @@ private final class PopupMenuRowButton: UIControl {
     super.init(frame: .zero)
 
     isEnabled = item.isEnabled
-    alpha = item.isEnabled ? 1.0 : 0.42
-    layer.cornerRadius = 16
+    alpha = (item.isEnabled && !item.isMuted) ? 1.0 : 0.42
+    layer.cornerRadius = 18
     layer.cornerCurve = .continuous
     clipsToBounds = true
 
@@ -709,17 +757,40 @@ private final class PopupMenuRowButton: UIControl {
       addSubview(checkView)
     }
 
-    iconView.image = UIImage(
-      systemName: item.sfSymbol,
-      withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: .regular)
-    )
-    iconView.tintColor = fgColor
-    iconView.contentMode = .scaleAspectFit
-    iconView.isUserInteractionEnabled = false
-    addSubview(iconView)
+    let customIconColor = item.iconColorArgb.map(Self.colorFromArgb)
+    if let badgeColor = customIconColor, item.iconBadge {
+      iconBadgeView.backgroundColor = badgeColor.withAlphaComponent(isDark ? 0.24 : 0.14)
+      iconBadgeView.layer.cornerRadius = 17
+      iconBadgeView.layer.borderColor = badgeColor.withAlphaComponent(isDark ? 0.34 : 0.22).cgColor
+      iconBadgeView.layer.borderWidth = 0.6
+      iconBadgeView.isUserInteractionEnabled = false
+      addSubview(iconBadgeView)
+
+      iconView.image = UIImage(
+        systemName: item.sfSymbol,
+        withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)
+      )
+      iconView.tintColor = badgeColor
+      iconView.contentMode = .scaleAspectFit
+      iconView.isUserInteractionEnabled = false
+      iconBadgeView.addSubview(iconView)
+    } else {
+      iconBadgeView.isHidden = true
+      iconView.image = UIImage(
+        systemName: item.sfSymbol,
+        withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: .regular)
+      )
+      iconView.tintColor = customIconColor ?? fgColor
+      iconView.contentMode = .scaleAspectFit
+      iconView.isUserInteractionEnabled = false
+      addSubview(iconView)
+    }
 
     titleLabel.text = item.title
-    titleLabel.font = .systemFont(ofSize: 16, weight: item.isSelected ? .semibold : .regular)
+    titleLabel.font = .systemFont(
+      ofSize: item.iconBadge ? 17 : 16,
+      weight: item.isSelected ? .semibold : (item.iconBadge ? .medium : .regular)
+    )
     titleLabel.textColor = fgColor
     titleLabel.lineBreakMode = .byTruncatingTail
     titleLabel.isUserInteractionEnabled = false
@@ -782,8 +853,25 @@ private final class PopupMenuRowButton: UIControl {
       x += 22
     }
 
-    iconView.frame = CGRect(x: x, y: (bounds.height - 20) / 2, width: 22, height: 20)
-    x += 32
+    if item.iconColorArgb != nil && item.iconBadge {
+      let badgeSize: CGFloat = 34
+      iconBadgeView.frame = CGRect(
+        x: x,
+        y: (bounds.height - badgeSize) / 2,
+        width: badgeSize,
+        height: badgeSize
+      )
+      iconView.frame = CGRect(
+        x: (badgeSize - 19) / 2,
+        y: (badgeSize - 19) / 2,
+        width: 19,
+        height: 19
+      )
+      x += badgeSize + 14
+    } else {
+      iconView.frame = CGRect(x: x, y: (bounds.height - 20) / 2, width: 22, height: 20)
+      x += 32
+    }
 
     var rightEdge: CGFloat = bounds.width - 12
     if item.showChevron {
@@ -822,14 +910,24 @@ private final class PopupMenuRowButton: UIControl {
   override var isHighlighted: Bool {
     didSet {
       UIView.animate(withDuration: isHighlighted ? 0.08 : 0.2) {
-        self.highlightView.alpha = self.isHighlighted ? 1 : 0
+        self.highlightView.alpha = (self.isHighlighted && !self.item.isMuted) ? 1 : 0
       }
     }
   }
 
   @objc private func handleTap() {
-    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    if !item.isMuted {
+      UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
     onTap?(item.id)
+  }
+
+  private static func colorFromArgb(_ argb: Int) -> UIColor {
+    let a = CGFloat((argb >> 24) & 0xFF) / 255.0
+    let r = CGFloat((argb >> 16) & 0xFF) / 255.0
+    let g = CGFloat((argb >> 8) & 0xFF) / 255.0
+    let b = CGFloat(argb & 0xFF) / 255.0
+    return UIColor(red: r, green: g, blue: b, alpha: a)
   }
 }
 

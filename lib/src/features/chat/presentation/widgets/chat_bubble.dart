@@ -1470,12 +1470,54 @@ class _ChatBubbleState extends State<ChatBubble>
         size: 130,
       );
     } else if (isGif) {
-      mainBody = StandaloneGifWidget(
+      final gifWidget = StandaloneGifWidget(
         mediaUrl: mediaUrl,
         message: cleanMsg,
         secretKey: 'chat_key_${widget.chatId}',
         isDark: isDark,
       );
+      final statusLower = (widget.status ?? '').toLowerCase().trim();
+      final showGifUploadProgress = widget.isMe &&
+          widget.id != null &&
+          widget.id!.startsWith('local_upload_') &&
+          statusLower != 'failed';
+      if (showGifUploadProgress) {
+        mainBody = Stack(
+          alignment: Alignment.center,
+          children: [
+            gifWidget,
+            Positioned.fill(
+              child: ValueListenableBuilder<UploadProgress>(
+                valueListenable: AttachmentUploadService.instance
+                    .getProgressNotifier(widget.id!),
+                builder: (_, p, _) {
+                  if (p.isCompleted || p.isFailed) {
+                    return const SizedBox.shrink();
+                  }
+                  return Container(
+                    decoration: BoxDecoration(
+                      color: Colors.black.withValues(alpha: 0.35),
+                      borderRadius: BorderRadius.circular(18),
+                    ),
+                    alignment: Alignment.center,
+                    child: SizedBox(
+                      width: 28,
+                      height: 28,
+                      child: CircularProgressIndicator(
+                        value: p.progress > 0 ? p.progress : null,
+                        strokeWidth: 2.5,
+                        color: Colors.white,
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ],
+        );
+      } else {
+        mainBody = gifWidget;
+      }
     } else {
       mainBody = JumboAnimatedEmoji(
         emoji: cleanMsg,
@@ -4157,9 +4199,9 @@ class _GridTileItemState extends State<_GridTileItem>
       Positioned.fill(
         child: ValueListenableBuilder<UploadProgress>(
           valueListenable: AttachmentUploadService.instance.getProgressNotifier(m.id),
-          builder: (_, p, __) {
+          builder: (_, p, _) {
             if (p.isCompleted) return const SizedBox.shrink();
-            if (p.isFailed) {
+            if (p.isFailed || m.status.toLowerCase() == 'failed') {
               final svc = AttachmentUploadService.instance;
               return Container(
                 color: Colors.black54,
@@ -4804,6 +4846,8 @@ class _StandaloneGifWidgetState extends State<StandaloneGifWidget>
     with AutomaticKeepAliveClientMixin<StandaloneGifWidget> {
   String? _resolvedPath;
   bool _isDownloading = false;
+  String? _downloadingUrl;
+  int _resolveGen = 0;
 
   @override
   bool get wantKeepAlive => false;
@@ -4811,50 +4855,62 @@ class _StandaloneGifWidgetState extends State<StandaloneGifWidget>
   @override
   void initState() {
     super.initState();
-    final targetUrl =
-    (widget.mediaUrl != null && widget.mediaUrl!.trim().isNotEmpty)
-        ? widget.mediaUrl!.trim()
-        : widget.message.trim();
-    if (targetUrl.isNotEmpty) {
-      final syncCached =
-      AttachmentCacheService.instance.resolveLocalPathSync(targetUrl);
-      if (syncCached != null &&
-          File(syncCached).existsSync() &&
-          File(syncCached).lengthSync() > 16) {
-        _resolvedPath = syncCached;
-      } else if (!targetUrl.startsWith('http://') &&
-          !targetUrl.startsWith('https://')) {
-        final f = File(targetUrl);
-        if (f.existsSync() && f.lengthSync() > 16) {
-          _resolvedPath = f.path;
-        }
-      }
-    }
+    _primeResolvedPathSync();
     _resolveAndInit();
   }
 
   @override
   void didUpdateWidget(covariant StandaloneGifWidget oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.mediaUrl != widget.mediaUrl || oldWidget.message != widget.message) {
+    if (oldWidget.mediaUrl != widget.mediaUrl ||
+        oldWidget.message != widget.message) {
+      _primeResolvedPathSync();
       _resolveAndInit();
     }
   }
 
-  Future<void> _resolveAndInit() async {
-    final targetUrl = (widget.mediaUrl != null && widget.mediaUrl!.trim().isNotEmpty)
-        ? widget.mediaUrl!.trim()
-        : widget.message.trim();
+  String _targetUrl() =>
+      (widget.mediaUrl != null && widget.mediaUrl!.trim().isNotEmpty)
+          ? widget.mediaUrl!.trim()
+          : widget.message.trim();
 
+  void _primeResolvedPathSync() {
+    final targetUrl = _targetUrl();
+    if (targetUrl.isEmpty) return;
+
+    final syncCached =
+        AttachmentCacheService.instance.resolveLocalPathSync(targetUrl);
+    if (syncCached != null &&
+        File(syncCached).existsSync() &&
+        File(syncCached).lengthSync() > 16) {
+      _resolvedPath = syncCached;
+      _isDownloading = false;
+      return;
+    }
+
+    if (!targetUrl.startsWith('http://') && !targetUrl.startsWith('https://')) {
+      final f = File(targetUrl);
+      if (f.existsSync() && f.lengthSync() > 16) {
+        _resolvedPath = f.path;
+        _isDownloading = false;
+      }
+    }
+  }
+
+  Future<void> _resolveAndInit() async {
+    final gen = ++_resolveGen;
+    final targetUrl = _targetUrl();
     if (targetUrl.isEmpty) return;
 
     // 1. Check if targetUrl is already a valid local file path
-    if (!targetUrl.startsWith('http://') && !targetUrl.startsWith('https://')) {
+    if (!targetUrl.startsWith('http://') &&
+        !targetUrl.startsWith('https://')) {
       final file = File(targetUrl);
       if (file.existsSync() && file.lengthSync() > 16) {
-        if (mounted) {
+        if (mounted && gen == _resolveGen) {
           setState(() {
             _resolvedPath = file.path;
+            _isDownloading = false;
           });
         }
         return;
@@ -4862,24 +4918,30 @@ class _StandaloneGifWidgetState extends State<StandaloneGifWidget>
     }
 
     // 2. Resolve via AttachmentCacheService
-    final cached = await AttachmentCacheService.instance.resolveLocalPath(targetUrl);
-    if (cached != null && File(cached).existsSync() && File(cached).lengthSync() > 16) {
-      if (mounted) {
-        setState(() {
-          _resolvedPath = cached;
-        });
-      }
+    final cached =
+        await AttachmentCacheService.instance.resolveLocalPath(targetUrl);
+    if (!mounted || gen != _resolveGen) return;
+    if (cached != null &&
+        File(cached).existsSync() &&
+        File(cached).lengthSync() > 16) {
+      setState(() {
+        _resolvedPath = cached;
+        _isDownloading = false;
+      });
       return;
     }
 
-    // 3. Download and decrypt from network if needed
-    if (mounted) {
-      unawaited(_downloadAndDecrypt(targetUrl));
+    // 3. Download and decrypt from encrypted server path if not a direct http URL
+    if (!targetUrl.startsWith('http://') &&
+        !targetUrl.startsWith('https://')) {
+      unawaited(_downloadAndDecrypt(targetUrl, gen: gen));
     }
   }
 
-  Future<void> _downloadAndDecrypt(String url) async {
-    if (_isDownloading) return;
+  Future<void> _downloadAndDecrypt(String url, {int? gen}) async {
+    final activeGen = gen ?? ++_resolveGen;
+    if (_isDownloading && _downloadingUrl == url) return;
+    _downloadingUrl = url;
     if (mounted) {
       setState(() {
         _isDownloading = true;
@@ -4891,7 +4953,8 @@ class _StandaloneGifWidgetState extends State<StandaloneGifWidget>
     File? tmp;
     try {
       String downloadUrl = url;
-      if (!downloadUrl.startsWith('http://') && !downloadUrl.startsWith('https://')) {
+      if (!downloadUrl.startsWith('http://') &&
+          !downloadUrl.startsWith('https://')) {
         String cleanPath = url;
         if (url.contains('uploads/')) {
           cleanPath = 'uploads/${url.split('uploads/').last}';
@@ -4899,13 +4962,15 @@ class _StandaloneGifWidgetState extends State<StandaloneGifWidget>
           cleanPath = 'files/${url.split('files/').last}';
         }
         final normalized = cleanPath.replaceFirst(RegExp(r'^/+'), '');
-        final apiBase = ServerApiService.baseUrl.replaceFirst(RegExp(r'/+$'), '');
+        final apiBase =
+            ServerApiService.baseUrl.replaceFirst(RegExp(r'/+$'), '');
         final filePath = normalized.startsWith('api/files/')
             ? normalized.substring('api/files/'.length)
             : normalized.startsWith('files/')
-            ? normalized.substring('files/'.length)
-            : normalized;
-        final encodedPath = filePath.split('/').map(Uri.encodeComponent).join('/');
+                ? normalized.substring('files/'.length)
+                : normalized;
+        final encodedPath =
+            filePath.split('/').map(Uri.encodeComponent).join('/');
         downloadUrl = '$apiBase/files/$encodedPath';
       }
 
@@ -4916,11 +4981,13 @@ class _StandaloneGifWidgetState extends State<StandaloneGifWidget>
       final request = http.Request('GET', Uri.parse(downloadUrl));
       if (headers.isNotEmpty) request.headers.addAll(headers);
 
-      final streamedRes = await client.send(request).timeout(const Duration(seconds: 15));
+      final streamedRes =
+          await client.send(request).timeout(const Duration(seconds: 15));
       if (streamedRes.statusCode >= 200 && streamedRes.statusCode < 300) {
         final tmpDir = await getTemporaryDirectory();
         tmp = File(
-            '${tmpDir.path}${Platform.pathSeparator}gif_${DateTime.now().microsecondsSinceEpoch}.tmp');
+          '${tmpDir.path}${Platform.pathSeparator}gif_${DateTime.now().microsecondsSinceEpoch}.tmp',
+        );
         final sink = tmp.openWrite();
         await for (final chunk in streamedRes.stream) {
           sink.add(chunk);
@@ -4928,11 +4995,13 @@ class _StandaloneGifWidgetState extends State<StandaloneGifWidget>
         await sink.close();
 
         final docsDir = await getApplicationDocumentsDirectory();
-        final attachmentDir =
-            Directory('${docsDir.path}${Platform.pathSeparator}chat_attachments');
+        final attachmentDir = Directory(
+          '${docsDir.path}${Platform.pathSeparator}chat_attachments',
+        );
         await attachmentDir.create(recursive: true);
 
-        final safeKey = url.split('/').last.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
+        final safeKey =
+            url.split('/').last.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
         final targetPath =
             '${attachmentDir.path}${Platform.pathSeparator}${DateTime.now().millisecondsSinceEpoch}_$safeKey';
 
@@ -4945,7 +5014,7 @@ class _StandaloneGifWidgetState extends State<StandaloneGifWidget>
 
         if (ok) {
           AttachmentCacheService.instance.updateCache(url, targetPath);
-          if (mounted) {
+          if (mounted && activeGen == _resolveGen) {
             setState(() {
               _resolvedPath = targetPath;
               _isDownloading = false;
@@ -4962,7 +5031,10 @@ class _StandaloneGifWidgetState extends State<StandaloneGifWidget>
     } finally {
       client.close();
       _DownloadGate.release();
-      if (mounted) {
+      if (_downloadingUrl == url) {
+        _downloadingUrl = null;
+      }
+      if (mounted && activeGen == _resolveGen) {
         setState(() {
           _isDownloading = false;
         });
@@ -4984,7 +5056,9 @@ class _StandaloneGifWidgetState extends State<StandaloneGifWidget>
         ),
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(18),
-          color: widget.isDark ? const Color(0xFF1C1C1E) : const Color(0xFFE5E5EA),
+          color: widget.isDark
+              ? const Color(0xFF1C1C1E)
+              : const Color(0xFFE5E5EA),
           boxShadow: [
             BoxShadow(
               color: Colors.black.withValues(alpha: widget.isDark ? 0.35 : 0.12),
@@ -5009,7 +5083,9 @@ class _StandaloneGifWidgetState extends State<StandaloneGifWidget>
         height: 160,
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(18),
-          color: widget.isDark ? const Color(0xFF2C2C2E) : const Color(0xFFE5E5EA),
+          color: widget.isDark
+              ? const Color(0xFF2C2C2E)
+              : const Color(0xFFE5E5EA),
         ),
         child: const Center(
           child: Column(
@@ -5039,9 +5115,7 @@ class _StandaloneGifWidgetState extends State<StandaloneGifWidget>
     }
 
     // Case 3: Direct HTTP link attempt
-    final targetUrl = (widget.mediaUrl != null && widget.mediaUrl!.trim().isNotEmpty)
-        ? widget.mediaUrl!.trim()
-        : widget.message.trim();
+    final targetUrl = _targetUrl();
 
     if (targetUrl.startsWith('http://') || targetUrl.startsWith('https://')) {
       return Container(
@@ -5051,12 +5125,31 @@ class _StandaloneGifWidgetState extends State<StandaloneGifWidget>
         ),
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(18),
-          color: widget.isDark ? const Color(0xFF1C1C1E) : const Color(0xFFE5E5EA),
+          color: widget.isDark
+              ? const Color(0xFF1C1C1E)
+              : const Color(0xFFE5E5EA),
         ),
         clipBehavior: Clip.antiAlias,
         child: Image.network(
           targetUrl,
           fit: BoxFit.cover,
+          loadingBuilder: (context, child, progress) {
+            if (progress == null) return child;
+            return SizedBox(
+              width: 220,
+              height: 160,
+              child: Center(
+                child: CircularProgressIndicator(
+                  value: progress.expectedTotalBytes != null
+                      ? progress.cumulativeBytesLoaded /
+                          progress.expectedTotalBytes!
+                      : null,
+                  strokeWidth: 2.5,
+                  color: const Color(0xFF007AFF),
+                ),
+              ),
+            );
+          },
           errorBuilder: (_, __, ___) => _buildDownloadCard(targetUrl),
         ),
       );

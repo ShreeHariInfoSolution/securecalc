@@ -1,14 +1,18 @@
 package com.shis.securecalc
 
+import android.app.NotificationManager
 import android.content.Context
+import android.content.Intent
 import android.media.AudioManager
 import android.media.MediaDrm
+import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.view.WindowManager
+import androidx.core.app.NotificationManagerCompat
 import com.cloudwebrtc.webrtc.audio.AudioSwitchManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -39,6 +43,8 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         extractAcceptedCallFromIntent(intent)?.let { pendingAcceptedCall = it }
+        syncNativeTokenIfMissing()
+        SecureCallConnectionService.ensurePhoneAccountRegistered(this)
         val securityCh = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
         securityMethodChannel = securityCh
         securityCh.setMethodCallHandler { call, result ->
@@ -187,6 +193,28 @@ class MainActivity : FlutterActivity() {
                     pendingAcceptedCall = null
                     result.success(pending)
                 }
+                "getNotificationStatus" -> {
+                    result.success(buildNotificationStatusMap())
+                }
+                "openNotificationSettings" -> {
+                    val channelId = call.argument<String>("channelId")
+                    openNotificationSettingsScreen(channelId)
+                    result.success(true)
+                }
+                "openFullScreenIntentSettings" -> {
+                    openFullScreenIntentSettingsScreen()
+                    result.success(true)
+                }
+                "openOverlaySettings" -> {
+                    openOverlaySettingsScreen()
+                    result.success(true)
+                }
+                "dismissNativeIncomingCall" -> {
+                    val rawCallId = call.argument<Any>("callId")?.toString()?.toIntOrNull()
+                    IncomingCallActivity.dismissIfActive(this, rawCallId)
+                    SecureCallConnectionService.endConnection(rawCallId)
+                    result.success(true)
+                }
                 else -> {
                     result.notImplemented()
                 }
@@ -194,6 +222,125 @@ class MainActivity : FlutterActivity() {
         }
 
         setupAndroidAudioChannel(flutterEngine)
+    }
+
+    private fun syncNativeTokenIfMissing() {
+        try {
+            val prefs = getSharedPreferences("securecalc_push_native", Context.MODE_PRIVATE)
+            if (prefs.getString("auth_token", null).isNullOrEmpty()) {
+                val stored = try { readSecureString("token") } catch (_: Exception) { null }
+                if (!stored.isNullOrEmpty()) {
+                    prefs.edit().putString("auth_token", stored).apply()
+                }
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun buildNotificationStatusMap(): Map<String, Any> {
+        val notificationsEnabled = try {
+            NotificationManagerCompat.from(this).areNotificationsEnabled()
+        } catch (_: Exception) {
+            true
+        }
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        var callChannelEnabled = notificationsEnabled
+        var callChannelImportance = -1
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm != null) {
+            val callChannel = nm.getNotificationChannel("incoming_calls")
+                ?: nm.getNotificationChannel("callkit_incoming_channel_id")
+            if (callChannel != null) {
+                callChannelImportance = callChannel.importance
+                callChannelEnabled = notificationsEnabled &&
+                    callChannel.importance != NotificationManager.IMPORTANCE_NONE
+            }
+        }
+        val canUseFullScreenIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && nm != null) {
+            try {
+                nm.canUseFullScreenIntent()
+            } catch (_: Exception) {
+                true
+            }
+        } else {
+            true
+        }
+        val canDrawOverlays = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                Settings.canDrawOverlays(this)
+            } catch (_: Exception) {
+                false
+            }
+        } else {
+            true
+        }
+        return mapOf(
+            "notificationsEnabled" to notificationsEnabled,
+            "callChannelEnabled" to callChannelEnabled,
+            "callChannelImportance" to callChannelImportance,
+            "canUseFullScreenIntent" to canUseFullScreenIntent,
+            "canDrawOverlays" to canDrawOverlays,
+            "sdkInt" to Build.VERSION.SDK_INT
+        )
+    }
+
+    private fun openNotificationSettingsScreen(channelId: String?) {
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            val intent = if (!channelId.isNullOrEmpty() &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                nm?.getNotificationChannel(channelId) != null
+            ) {
+                Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).apply {
+                    putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                    putExtra(Settings.EXTRA_CHANNEL_ID, channelId)
+                }
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                    putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                }
+            } else {
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                    data = Uri.parse("package:$packageName")
+                }
+            }
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+        } catch (_: Exception) {
+            try {
+                val fallback = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                    data = Uri.parse("package:$packageName")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(fallback)
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun openFullScreenIntentSettingsScreen() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            try {
+                val intent = Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT).apply {
+                    data = Uri.parse("package:$packageName")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(intent)
+                return
+            } catch (_: Exception) {}
+        }
+        openNotificationSettingsScreen(null)
+    }
+
+    private fun openOverlaySettingsScreen() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION).apply {
+                    data = Uri.parse("package:$packageName")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(intent)
+                return
+            } catch (_: Exception) {}
+        }
+        openNotificationSettingsScreen(null)
     }
 
     override fun onNewIntent(intent: android.content.Intent) {

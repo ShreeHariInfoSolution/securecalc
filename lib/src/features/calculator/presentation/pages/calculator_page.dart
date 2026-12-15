@@ -9,6 +9,7 @@ import '../../domain/calculator_logic.dart';
 import '../widgets/calculator_button.dart';
 import '../widgets/calculator_display.dart';
 import '../../../chat/domain/services/call_service.dart';
+import '../../../chat/domain/services/socket_chat_service.dart';
 import '../../../chat/presentation/pages/vault_home_page.dart';
 
 class _FastTap extends StatelessWidget {
@@ -63,7 +64,9 @@ class _CalculatorPageState extends State<CalculatorPage>
     WidgetsBinding.instance.addObserver(this);
     hideKeyboardNow();
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       CallService.instance.isCalculatorVisibleNotifier.value = true;
+      SocketChatService.instance.disconnectIfNotAllowed();
       hideKeyboardNow();
     });
   }
@@ -90,9 +93,6 @@ class _CalculatorPageState extends State<CalculatorPage>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      CallService.instance.isCalculatorVisibleNotifier.value = false;
-    });
     _tick.dispose();
     super.dispose();
   }
@@ -159,6 +159,9 @@ class _CalculatorPageState extends State<CalculatorPage>
       '[PIN_DEBUG][CalculatorPage._triggerSecretVaultTransition] '
       'navigating (isDuress=$isDuress, hasConsented=$hasConsented)',
     );
+
+    SocketChatService.instance.isDuressModeActive = isDuress;
+    CallService.instance.isCalculatorVisibleNotifier.value = false;
 
     Navigator.of(context).pushReplacement(
       PageRouteBuilder(

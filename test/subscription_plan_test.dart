@@ -1,17 +1,41 @@
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:securecalc/src/core/widgets/apple_liquid_glass_popup_menu.dart';
 import 'package:securecalc/src/features/chat/domain/models/server_models.dart';
 import 'package:securecalc/src/features/chat/domain/services/call_service.dart';
 import 'package:securecalc/src/features/subscription/domain/models/subscription_plan.dart';
+import 'package:securecalc/src/features/subscription/domain/services/ad_manager_service.dart';
 import 'package:securecalc/src/features/subscription/domain/services/subscription_service.dart';
 import 'package:securecalc/src/features/subscription/presentation/widgets/call_limit_dialog.dart';
 import 'package:securecalc/src/features/subscription/presentation/widgets/call_quota_countdown_pill.dart';
 import 'package:securecalc/src/features/subscription/presentation/widgets/plan_status_card.dart';
 
 void main() {
+  const adsChannel = MethodChannel('plugins.flutter.io/google_mobile_ads');
+
+  setUpAll(() {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(adsChannel, (MethodCall call) async {
+      return null;
+    });
+  });
+
+  tearDownAll(() {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(adsChannel, null);
+  });
+
   setUp(() {
     SubscriptionService.instance.resetForTesting();
     CallService.instance.callRemainingSecondsNotifier.value = null;
+    CallService.instance.isCalculatorVisibleNotifier.value = false;
+    AdManagerService.instance.setVaultActive(
+      isUnlocked: false,
+      isDuressMode: false,
+    );
   });
 
   group('SubscriptionPlan parsing', () {
@@ -227,6 +251,169 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('Free Call Limit Reached'), findsNothing);
+    });
+  });
+
+  group('Non-Pro restrictions, 15-min quota, and ad gating', () {
+    test('recordCallUsageLocally deducts seconds and preserves quota on partial JSON', () {
+      SubscriptionService.instance.applyFromJson(<String, dynamic>{
+        'subscription': 0,
+        'is_pro': false,
+        'ads_enabled': true,
+        'call_quota': <String, dynamic>{
+          'used_seconds': 0,
+          'limit_seconds': 900,
+          'remaining_seconds': 900,
+        },
+      });
+
+      SubscriptionService.instance.recordCallUsageLocally(120);
+      expect(SubscriptionService.instance.remainingCallSeconds, 780);
+      expect(SubscriptionService.instance.current.callQuota.usedSeconds, 120);
+
+      // Partial status update omitting call_quota must retain local remaining seconds
+      SubscriptionService.instance.applyFromJson(<String, dynamic>{
+        'subscription': 0,
+        'is_pro': false,
+        'ads_enabled': true,
+      });
+      expect(SubscriptionService.instance.remainingCallSeconds, 780);
+    });
+
+    test('CallService ensureQuotaCountdownStarted starts 15-min timer for Free users', () {
+      SubscriptionService.instance.applyFromJson(<String, dynamic>{
+        'subscription': 0,
+        'is_pro': false,
+        'ads_enabled': true,
+        'call_quota': <String, dynamic>{
+          'used_seconds': 0,
+          'limit_seconds': 900,
+          'remaining_seconds': 900,
+        },
+      });
+
+      CallService.instance.ensureQuotaCountdownStarted();
+      expect(CallService.instance.callRemainingSecondsNotifier.value, 900);
+
+      // Upgrading to Pro clears countdown immediately
+      SubscriptionService.instance.applySocketUpdate(<String, dynamic>{
+        'subscription': 1,
+        'is_pro': true,
+        'ads_enabled': false,
+      });
+      CallService.instance.ensureQuotaCountdownStarted();
+      expect(CallService.instance.callRemainingSecondsNotifier.value, isNull);
+    });
+
+    test('AdManagerService activates periodic timer and banner gate only for Free Vault', () async {
+      SubscriptionService.instance.applyFromJson(<String, dynamic>{
+        'subscription': 0,
+        'is_pro': false,
+        'ads_enabled': true,
+      });
+
+      AdManagerService.instance.setVaultActive(
+        isUnlocked: true,
+        isDuressMode: false,
+      );
+      expect(AdManagerService.instance.adsAllowedNotifier.value, isTrue);
+      expect(AdManagerService.instance.hasPeriodicTimerActive, isTrue);
+
+      // Calculator hides ads and stops periodic timer
+      CallService.instance.isCalculatorVisibleNotifier.value = true;
+      expect(AdManagerService.instance.adsAllowedNotifier.value, isFalse);
+      expect(AdManagerService.instance.hasPeriodicTimerActive, isFalse);
+      expect(
+        await AdManagerService.instance.showRewardedBeforeCall(),
+        PreCallAdResult.proceed,
+      );
+
+      // Re-entering Vault in Duress mode keeps ads disabled
+      CallService.instance.isCalculatorVisibleNotifier.value = false;
+      AdManagerService.instance.setVaultActive(
+        isUnlocked: true,
+        isDuressMode: true,
+      );
+      expect(AdManagerService.instance.adsAllowedNotifier.value, isFalse);
+      expect(AdManagerService.instance.hasPeriodicTimerActive, isFalse);
+      expect(
+        await AdManagerService.instance.showRewardedBeforeCall(),
+        PreCallAdResult.proceed,
+      );
+
+      // Pro users never get ads or timers
+      SubscriptionService.instance.applySocketUpdate(<String, dynamic>{
+        'subscription': 1,
+        'is_pro': true,
+        'ads_enabled': false,
+      });
+      AdManagerService.instance.setVaultActive(
+        isUnlocked: true,
+        isDuressMode: false,
+      );
+      expect(AdManagerService.instance.adsAllowedNotifier.value, isFalse);
+      expect(AdManagerService.instance.hasPeriodicTimerActive, isFalse);
+      expect(await AdManagerService.instance.showInterstitialBeforeCall(), isFalse);
+      expect(
+        await AdManagerService.instance.showRewardedBeforeCall(),
+        PreCallAdResult.proceed,
+      );
+    });
+
+    testWidgets('Muted AppleGlassMenuItem looks light (0.42 opacity) and returns id on tap', (
+      tester,
+    ) async {
+      String? picked;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Builder(
+            builder: (context) => Scaffold(
+              body: Center(
+                child: ElevatedButton(
+                  onPressed: () async {
+                    picked = await AppleLiquidGlassPopupMenu.show(
+                      context: context,
+                      items: const [
+                        AppleGlassMenuItem(
+                          id: 'new_chat',
+                          title: 'New Chat',
+                          sfSymbol: 'person.badge.plus',
+                          icon: CupertinoIcons.person_badge_plus,
+                        ),
+                        AppleGlassMenuItem(
+                          id: 'new_group',
+                          title: 'New Group',
+                          sfSymbol: 'person.2.fill',
+                          icon: CupertinoIcons.person_2_fill,
+                          isMuted: true,
+                        ),
+                      ],
+                    );
+                  },
+                  child: const Text('Menu'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('Menu'));
+      await tester.pumpAndSettle();
+
+      final newGroupText = find.text('New Group');
+      expect(newGroupText, findsOneWidget);
+
+      final opacityWidget = tester.widget<Opacity>(
+        find.ancestor(of: newGroupText, matching: find.byType(Opacity)).first,
+      );
+      expect(opacityWidget.opacity, closeTo(0.42, 0.01));
+
+      await tester.tap(newGroupText);
+      await tester.pumpAndSettle();
+
+      expect(picked, 'new_group');
     });
   });
 }
