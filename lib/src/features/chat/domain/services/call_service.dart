@@ -12,6 +12,7 @@ import 'dart:io';
 
 import 'package:securecalc/src/app.dart';
 import 'package:securecalc/src/core/utils/app_toast.dart';
+import 'package:securecalc/src/core/widgets/app_bottom_sheet.dart';
 import 'call_kit_service.dart';
 import 'local_chat_storage.dart';
 import 'notification_readiness_service.dart';
@@ -124,6 +125,7 @@ class CallService extends ChangeNotifier {
   final ValueNotifier<bool> isCalculatorVisibleNotifier = ValueNotifier<bool>(true);
   bool allowOverlayOverCalculator = false;
   bool inAppIncomingCallFallbackActive = false;
+  bool isRequestingPermissions = false;
   bool _needsCameraRetryOnResume = false;
   Timer? _incomingVibrationTimer;
 
@@ -142,6 +144,9 @@ class CallService extends ChangeNotifier {
   String? get currentVideoDeviceId => _currentVideoDeviceId;
 
   CallNetworkQuality networkQuality = CallNetworkQuality.unknown;
+  bool isReconnecting = false;
+  bool isSocketConnected = true;
+  int reconnectAttempt = 0;
 
   final ValueNotifier<int?> callRemainingSecondsNotifier = ValueNotifier<int?>(null);
   final ValueNotifier<int?> callQuotaWarningNotifier = ValueNotifier<int?>(null);
@@ -155,16 +160,77 @@ class CallService extends ChangeNotifier {
 
   // ---------- internals ----------
   io.Socket? _socket;
+  io.Socket? _listeningSocket;
+  Function(dynamic)? _socketConnectListener;
+  Function(dynamic)? _socketDisconnectListener;
   bool _inited = false;
 
   RTCPeerConnection? _pc;
   RTCDataChannel? _dc;
   MediaStream? _localStream;
+  bool get hasLocalVideoFrame =>
+      hasFirstLocalFrame ||
+      localRenderer.renderVideo ||
+      localRenderer.videoWidth > 0;
+  bool get hasRemoteVideoFrame =>
+      hasFirstRemoteFrame ||
+      remoteRenderer.renderVideo ||
+      remoteRenderer.videoWidth > 0;
+
   Future<void>? _prepared;
   final List<RTCIceCandidate> _iceBuffer = [];
+  final List<Map<String, dynamic>> _pendingOutboundIce = [];
   bool _remoteDescSet = false;
   Timer? _tick;
   Timer? _quotaTick;
+  Timer? _iceRestartGraceTimer;
+  Timer? _iceRestartRetryTimer;
+  Timer? _reconnectTimeoutTimer;
+  Timer? _verifyTransportConnectedTimer;
+  Timer? _postSocketReconnectTimer;
+  bool _needsIceRestartOnSocketReconnect = false;
+  bool _needsOfferResyncOnSocketReconnect = false;
+  bool _socketHadDroppedDuringCall = false;
+  bool _videoRecoveryPendingAfterReconnect = false;
+  bool _isRestartingIce = false;
+  bool _makingOffer = false;
+  bool _lastLocalOfferEmitted = false;
+  DateTime? _lastLocalOfferAt;
+  DateTime? _disconnectedSince;
+  DateTime? _lastCameraRefreshAt;
+  int _lastOutboundVideoFrames = -1;
+  int _stalledOutboundVideoChecks = 0;
+  int _lastInboundVideoPackets = -1;
+  int _lastInboundAudioPackets = -1;
+  int _stalledInboundVideoChecks = 0;
+  bool _isRefreshingLocalCamera = false;
+  RTCPeerConnectionState? _latestPeerConnectionState;
+  RTCIceConnectionState? _latestIceConnectionState;
+  CallNetworkQuality _lastAppliedSenderQuality = CallNetworkQuality.unknown;
+  List<dynamic> _lastIceServers = const [
+    {'urls': 'stun:stun.l.google.com:19302'},
+  ];
+
+  @visibleForTesting
+  Duration iceDisconnectGraceDelay = const Duration(milliseconds: 2500);
+  @visibleForTesting
+  Duration iceRestartRetryInterval = const Duration(seconds: 5);
+  @visibleForTesting
+  Duration reconnectTimeoutDuration = const Duration(seconds: 35);
+  @visibleForTesting
+  Duration transportConnectedVerifyDelay = const Duration(milliseconds: 450);
+  @visibleForTesting
+  Duration postSocketReconnectVerifyDelay = const Duration(milliseconds: 1200);
+  @visibleForTesting
+  Future<List<dynamic>> Function()? iceServersLoaderOverride;
+  @visibleForTesting
+  Future<Map<String, dynamic>> Function(String event, Map<String, dynamic> payload)?
+      emitOverrideForTesting;
+  @visibleForTesting
+  VoidCallback? reconnectSocketOverrideForTesting;
+  @visibleForTesting
+  Future<MediaStream> Function()? cameraStreamLoaderOverrideForTesting;
+
   final Stopwatch _callQuotaStopwatch = Stopwatch();
   final Stopwatch _connectedStopwatch = Stopwatch();
   int? _callQuotaSeedSeconds;
@@ -307,10 +373,24 @@ class CallService extends ChangeNotifier {
         hasFirstLocalFrame = true;
         notifyListeners();
       };
+      localRenderer.onResize = () {
+        if (!hasFirstLocalFrame && localRenderer.videoWidth > 0) {
+          hasFirstLocalFrame = true;
+          notifyListeners();
+        }
+      };
+      localRenderer.addListener(_onLocalRendererValueChanged);
       remoteRenderer.onFirstFrameRendered = () {
         hasFirstRemoteFrame = true;
         notifyListeners();
       };
+      remoteRenderer.onResize = () {
+        if (!hasFirstRemoteFrame && remoteRenderer.videoWidth > 0) {
+          hasFirstRemoteFrame = true;
+          notifyListeners();
+        }
+      };
+      remoteRenderer.addListener(_onRemoteRendererValueChanged);
     } catch (e) {
       debugPrint('[CALL] Error initializing video renderers: $e');
     }
@@ -353,7 +433,16 @@ class CallService extends ChangeNotifier {
   Map<String, dynamic>? pendingUpgradeRequest;
 
   void attachSocket(io.Socket socket) {
+    if (_listeningSocket != null) {
+      if (_socketConnectListener != null) {
+        _listeningSocket!.off('connect', _socketConnectListener);
+      }
+      if (_socketDisconnectListener != null) {
+        _listeningSocket!.off('disconnect', _socketDisconnectListener);
+      }
+    }
     _socket = socket;
+    _listeningSocket = socket;
     _socket!.off('incoming_call');
     _socket!.off('call_ringing');
     _socket!.off('call_accepted');
@@ -377,11 +466,104 @@ class CallService extends ChangeNotifier {
     _socket!.on('call_upgrade_rejected', (d) => _guard(() => _onUpgradeRejected(_map(d))));
     _socket!.on('call_upgraded', (d) => _guard(() => _onUpgraded(_map(d))));
     _socket!.on('call_type_switched', (d) => _guard(() => _onCallTypeSwitched(_map(d))));
-    _socket!.on('disconnect', (_) {
-      if (state != CallState.idle && state != CallState.ended) {
-        _setState(CallState.connecting); // Attempting socket reconnect
+
+    _socketConnectListener = (_) => _guard(handleSocketConnected);
+    _socketDisconnectListener = (_) => handleSocketDisconnected();
+    _socket!.on('connect', _socketConnectListener!);
+    _socket!.on('disconnect', _socketDisconnectListener!);
+
+    if (socket.connected) {
+      handleSocketConnected();
+    } else {
+      isSocketConnected = false;
+    }
+  }
+
+  void _onLocalRendererValueChanged() {
+    if (!hasFirstLocalFrame &&
+        (localRenderer.value.renderVideo || localRenderer.value.width > 0)) {
+      hasFirstLocalFrame = true;
+      notifyListeners();
+    }
+  }
+
+  void _onRemoteRendererValueChanged() {
+    if (!hasFirstRemoteFrame &&
+        (remoteRenderer.value.renderVideo || remoteRenderer.value.width > 0)) {
+      hasFirstRemoteFrame = true;
+      notifyListeners();
+    }
+  }
+
+  void handleSocketDisconnected() {
+    isSocketConnected = false;
+    if (state == CallState.idle || state == CallState.ended) {
+      return;
+    }
+    _socketHadDroppedDuringCall = true;
+    debugPrint(
+      '[CALL] Socket disconnected during call (state=$state, activeSince=$activeSince, peerState=$_latestPeerConnectionState, iceState=$_latestIceConnectionState)',
+    );
+    final pc = _pc;
+    final id = callId;
+    if (state == CallState.active && !_isMediaHealthy() && pc != null && id != null && !isOnHold) {
+      _onTransportDisconnected(pc, id, immediateRestart: false);
+    } else {
+      notifyListeners();
+    }
+  }
+
+  void handleSocketConnected() {
+    final wasDisconnected = !isSocketConnected || _socketHadDroppedDuringCall;
+    isSocketConnected = true;
+    _socketHadDroppedDuringCall = false;
+    if (state == CallState.idle || state == CallState.ended) {
+      return;
+    }
+    debugPrint(
+      '[CALL] Socket connected (wasDisconnected=$wasDisconnected, state=$state, needsIceRestart=$_needsIceRestartOnSocketReconnect, needsOfferResync=$_needsOfferResyncOnSocketReconnect)',
+    );
+
+    if (state == CallState.active || state == CallState.connecting) {
+      _sendMediaState();
+      _sendFacing();
+    }
+
+    final id = callId;
+    final pc = _pc;
+    if (id == null || pc == null) {
+      notifyListeners();
+      return;
+    }
+
+    if (!isOnHold) {
+      if (_needsOfferResyncOnSocketReconnect && isCaller) {
+        _needsOfferResyncOnSocketReconnect = false;
+        _pendingOutboundIce.clear();
+        unawaited(
+          _createOfferAndSignal(
+            pc,
+            id,
+            iceRestart: activeSince != null || _remoteDescSet || _needsIceRestartOnSocketReconnect,
+            ackTimeout: const Duration(seconds: 6),
+          ),
+        );
+      } else if (_needsIceRestartOnSocketReconnect ||
+          isReconnecting ||
+          _isPeerTransportUnhealthy()) {
+        _needsIceRestartOnSocketReconnect = false;
+        _pendingOutboundIce.clear();
+        unawaited(_triggerIceRestart(pc, id));
+      } else {
+        if (_pendingOutboundIce.isNotEmpty) {
+          _flushOutboundIce(id);
+        }
+        if (wasDisconnected && (state == CallState.active || _remoteDescSet)) {
+          _schedulePostSocketReconnectVerify(pc, id);
+        }
       }
-    });
+    }
+    notifyListeners();
   }
 
   void _clearVideoRenderers() {
@@ -435,8 +617,114 @@ class CallService extends ChangeNotifier {
   void resetForTesting() {
     allowOverlayOverCalculator = false;
     inAppIncomingCallFallbackActive = false;
+    isRequestingPermissions = false;
     isCalculatorVisibleNotifier.value = true;
+    iceDisconnectGraceDelay = const Duration(milliseconds: 2500);
+    iceRestartRetryInterval = const Duration(seconds: 5);
+    reconnectTimeoutDuration = const Duration(seconds: 35);
+    transportConnectedVerifyDelay = const Duration(milliseconds: 450);
+    postSocketReconnectVerifyDelay = const Duration(milliseconds: 1200);
+    iceServersLoaderOverride = null;
+    emitOverrideForTesting = null;
+    reconnectSocketOverrideForTesting = null;
+    cameraStreamLoaderOverrideForTesting = null;
+    isSocketConnected = true;
     _cleanup(notifyEnd: null);
+  }
+
+  @visibleForTesting
+  String optimizeSdpForTesting(String sdp) => _optimizeSdpQuality(sdp);
+
+  @visibleForTesting
+  void setActiveVideoCallForTesting({
+    required int callId,
+    MediaStream? localStream,
+    bool camOn = true,
+    bool hasFirstLocalFrame = true,
+  }) {
+    this.callId = callId;
+    callType = CallType.video;
+    _localStream = localStream;
+    this.camOn = camOn;
+    this.hasFirstLocalFrame = hasFirstLocalFrame;
+    activeSince ??= DateTime.now();
+    _setState(CallState.active);
+  }
+
+  @visibleForTesting
+  Future<void> handleSignalForTesting(Map<String, dynamic> d) => _onSignal(d);
+
+  @visibleForTesting
+  Future<void> checkNetworkQualityForTesting() async {
+    _statsCheckCounter = 1;
+    await _checkNetworkQuality();
+  }
+
+  @visibleForTesting
+  void attachPeerConnectionForTesting(
+    RTCPeerConnection pc, {
+    required int callId,
+    CallType type = CallType.video,
+    MediaStream? localStream,
+    bool isCaller = true,
+    bool active = true,
+    bool remoteDescSet = true,
+  }) {
+    this.callId = callId;
+    callType = type;
+    _pc = pc;
+    _localStream = localStream;
+    this.isCaller = isCaller;
+    _remoteDescSet = remoteDescSet;
+    camOn = type == CallType.video;
+    remoteVideoOn = type == CallType.video;
+    hasFirstLocalFrame = camOn;
+    hasFirstRemoteFrame = active && type == CallType.video;
+    _latestPeerConnectionState = active
+        ? RTCPeerConnectionState.RTCPeerConnectionStateConnected
+        : RTCPeerConnectionState.RTCPeerConnectionStateConnecting;
+    _latestIceConnectionState = active
+        ? RTCIceConnectionState.RTCIceConnectionStateConnected
+        : RTCIceConnectionState.RTCIceConnectionStateChecking;
+    _bindPeerConnectionCallbacks(pc, callId);
+    if (active) {
+      activeSince ??= DateTime.now();
+      _setState(CallState.active);
+    } else {
+      _setState(CallState.connecting);
+    }
+  }
+
+  Future<void> handleAppResumed() async {
+    if (state == CallState.idle || state == CallState.ended) return;
+    await retryVideoTrackIfNeeded();
+    if (!isOnHold) {
+      if (callType == CallType.video && camOn) {
+        for (final t in _localStream?.getVideoTracks() ?? <MediaStreamTrack>[]) {
+          t.enabled = true;
+        }
+        _attachLocalRendererIfNeeded();
+      }
+      unawaited(reapplyRoute());
+    }
+    if (emitOverrideForTesting == null) {
+      SocketChatService.instance.connect(forceForCall: true);
+    }
+    final pc = _pc;
+    final id = callId;
+    if (pc != null && id != null && !isOnHold) {
+      RTCIceConnectionState? iceState = _latestIceConnectionState;
+      RTCPeerConnectionState? connState = _latestPeerConnectionState;
+      try {
+        iceState = await pc.getIceConnectionState() ?? iceState;
+        connState = await pc.getConnectionState() ?? connState;
+      } catch (_) {}
+      _latestIceConnectionState = iceState;
+      _latestPeerConnectionState = connState;
+      if (_isPeerTransportUnhealthy() || isReconnecting) {
+        _onTransportDisconnected(pc, id, immediateRestart: true);
+      }
+    }
   }
 
   Future<void> retryVideoTrackIfNeeded() async {
@@ -450,6 +738,7 @@ class CallService extends ChangeNotifier {
       for (final t in _localStream?.getVideoTracks() ?? <MediaStreamTrack>[]) {
         t.enabled = true;
       }
+      _attachLocalRendererIfNeeded();
       _sendMediaState();
       notifyListeners();
     }
@@ -696,16 +985,50 @@ class CallService extends ChangeNotifier {
     notifyListeners();
   }
 
+  void _attachLocalRendererIfNeeded() {
+    final stream = _localStream;
+    if (stream == null || localRenderer.textureId == null) return;
+    if (localRenderer.srcObject != stream) {
+      hasFirstLocalFrame = false;
+      localRenderer.srcObject = stream;
+    }
+  }
+
+  Future<void> _enableMissingVideoTrack() async {
+    final hasCam = await _ensureVideoTrack();
+    if (!hasCam) return;
+    camOn = true;
+    for (final t in _localStream?.getVideoTracks() ?? <MediaStreamTrack>[]) {
+      t.enabled = true;
+    }
+    _attachLocalRendererIfNeeded();
+    _sendMediaState();
+    notifyListeners();
+  }
+
   void toggleCamera() {
     if (isOnHold) return;
     if (callType != CallType.video) {
       unawaited(switchCallType(CallType.video));
       return;
     }
+    final tracks = _localStream?.getVideoTracks() ?? <MediaStreamTrack>[];
+    if (!camOn &&
+        tracks.isEmpty &&
+        _localStream != null &&
+        (state == CallState.active || state == CallState.connecting)) {
+      unawaited(_enableMissingVideoTrack());
+      return;
+    }
     camOn = !camOn;
-    if (!camOn) hasFirstLocalFrame = false;
-    for (final t in _localStream?.getVideoTracks() ?? <MediaStreamTrack>[]) {
+    // Keep hasFirstLocalFrame intact when toggling track.enabled: flutter_webrtc
+    // only fires onFirstFrameRendered once per VideoTrack attachment, so clearing
+    // it while keeping srcObject attached leaves the local preview stuck on "Camera Off".
+    for (final t in tracks) {
       t.enabled = camOn;
+    }
+    if (camOn) {
+      _attachLocalRendererIfNeeded();
     }
     _sendMediaState();
     notifyListeners();
@@ -726,7 +1049,6 @@ class CallService extends ChangeNotifier {
       }
       if (callType == CallType.video) {
         camOn = false;
-        hasFirstLocalFrame = false;
         for (final t in _localStream?.getVideoTracks() ?? <MediaStreamTrack>[]) {
           t.enabled = false;
         }
@@ -797,6 +1119,9 @@ class CallService extends ChangeNotifier {
         for (final t in _localStream?.getVideoTracks() ?? <MediaStreamTrack>[]) {
           t.enabled = camOn;
         }
+        if (camOn) {
+          _attachLocalRendererIfNeeded();
+        }
       }
 
       if (defaultTargetPlatform == TargetPlatform.iOS) {
@@ -823,6 +1148,20 @@ class CallService extends ChangeNotifier {
           'type': 'call_hold',
           'data': {'hold': false},
         }).catchError((_) => <String, dynamic>{}));
+      }
+      final pc = _pc;
+      if (id != null && pc != null) {
+        RTCIceConnectionState? iceState = _latestIceConnectionState;
+        RTCPeerConnectionState? connState = _latestPeerConnectionState;
+        try {
+          iceState = await pc.getIceConnectionState() ?? iceState;
+          connState = await pc.getConnectionState() ?? connState;
+        } catch (_) {}
+        _latestIceConnectionState = iceState;
+        _latestPeerConnectionState = connState;
+        if (_isPeerTransportUnhealthy() || _needsIceRestartOnSocketReconnect) {
+          _onTransportDisconnected(pc, id, immediateRestart: true);
+        }
       }
     } catch (e) {
       debugPrint('[CALL] _resumeFromHold error: $e');
@@ -853,9 +1192,9 @@ class CallService extends ChangeNotifier {
           'audio': false,
           'video': {
             'facingMode': 'user',
-            'width': {'ideal': 1920, 'min': 480},
-            'height': {'ideal': 1080, 'min': 480},
-            'frameRate': {'ideal': 30, 'max': 30, 'min': 15},
+            'width': {'ideal': 1280, 'max': 1280, 'min': 480},
+            'height': {'ideal': 720, 'max': 720, 'min': 360},
+            'frameRate': {'ideal': 24, 'max': 24, 'min': 15},
           },
         });
         if (videoStream.getVideoTracks().isNotEmpty) {
@@ -863,7 +1202,10 @@ class CallService extends ChangeNotifier {
           isFrontCamera = true;
           cameraZoomScale = 1.0;
           _localStream?.addTrack(newTrack);
-          localRenderer.srcObject = _localStream;
+          hasFirstLocalFrame = false;
+          if (localRenderer.textureId != null) {
+            localRenderer.srcObject = _localStream;
+          }
           if (_pc != null) {
             await _pc!.addTrack(newTrack, _localStream!);
             final offer = await _pc!.createOffer();
@@ -874,6 +1216,8 @@ class CallService extends ChangeNotifier {
             await _optimizeSenderParameters(_pc!);
           }
         }
+      } else {
+        _attachLocalRendererIfNeeded();
       }
       return true;
     } catch (e) {
@@ -1121,6 +1465,8 @@ class CallService extends ChangeNotifier {
         localRenderer.srcObject = null;
         remoteRenderer.srcObject = null;
       } catch (_) {}
+      hasFirstLocalFrame = false;
+      hasFirstRemoteFrame = false;
       if (defaultTargetPlatform == TargetPlatform.iOS) {
         await _native('setCallType', {'isVideo': false});
       } else if (!hasConnectedHeadphones) {
@@ -1842,17 +2188,27 @@ class CallService extends ChangeNotifier {
     bool inVideoSection = false;
     bool inAudioSection = false;
 
-    // Extract H264 payload types to prioritize hardware acceleration
     final h264Payloads = <String>[];
+    final videoCodecPayloads = <String>{};
+    final opusPayloads = <String>{};
+
+    final rtpmapRegex = RegExp(r'^a=rtpmap:(\d+)\s+([^/\s]+)/');
     for (final line in lines) {
-      if (line.startsWith('a=rtpmap:') && line.contains('H264/90000')) {
-        final match = RegExp(r'a=rtpmap:(\d+)\s+H264/90000').firstMatch(line);
-        if (match != null) {
-          h264Payloads.add(match.group(1)!);
-        }
+      final m = rtpmapRegex.firstMatch(line);
+      if (m == null) continue;
+      final pt = m.group(1)!;
+      final codec = m.group(2)!.toUpperCase();
+      if (codec == 'H264') {
+        h264Payloads.add(pt);
+        videoCodecPayloads.add(pt);
+      } else if (codec == 'VP8' || codec == 'VP9' || codec == 'AV1') {
+        videoCodecPayloads.add(pt);
+      } else if (codec == 'OPUS') {
+        opusPayloads.add(pt);
       }
     }
 
+    final fmtpPtRegex = RegExp(r'^a=fmtp:(\d+)\s+');
     for (final line in lines) {
       if (line.startsWith('m=video')) {
         inVideoSection = true;
@@ -1890,8 +2246,16 @@ class CallService extends ChangeNotifier {
         inAudioSection = false;
       }
 
+      if ((inVideoSection || inAudioSection) &&
+          (line.startsWith('b=AS:') || line.startsWith('b=TIAS:'))) {
+        continue;
+      }
+
       if (inAudioSection && line.startsWith('a=fmtp:')) {
-        if (!line.contains('maxaveragebitrate=')) {
+        final pt = fmtpPtRegex.firstMatch(line)?.group(1);
+        if (pt != null &&
+            opusPayloads.contains(pt) &&
+            !line.contains('maxaveragebitrate=')) {
           newLines.add(
             '$line;stereo=1;sprop-stereo=1;useinbandfec=1;usedtx=1;cbr=0;maxaveragebitrate=128000;maxplaybackrate=48000;sprop-maxcapturerate=48000',
           );
@@ -1902,9 +2266,13 @@ class CallService extends ChangeNotifier {
       }
 
       if (inVideoSection && line.startsWith('a=fmtp:')) {
-        if (!line.contains('x-google-min-bitrate')) {
+        final pt = fmtpPtRegex.firstMatch(line)?.group(1);
+        if (pt != null &&
+            videoCodecPayloads.contains(pt) &&
+            !line.contains('apt=') &&
+            !line.contains('x-google-min-bitrate')) {
           newLines.add(
-            '$line;x-google-min-bitrate=150;x-google-start-bitrate=1200;x-google-max-bitrate=4500',
+            '$line;x-google-min-bitrate=150;x-google-start-bitrate=800;x-google-max-bitrate=2500',
           );
         } else {
           newLines.add(line);
@@ -1917,53 +2285,194 @@ class CallService extends ChangeNotifier {
     return newLines.join('\r\n');
   }
 
-  Future<void> _setLocalDescriptionAndSignal(
+  Future<bool> _createOfferAndSignal(
+    RTCPeerConnection pc,
+    int id, {
+    bool iceRestart = false,
+    Duration ackTimeout = const Duration(seconds: 10),
+  }) async {
+    if (callId != id || _pc != pc) return false;
+    if (_makingOffer) return false;
+    _makingOffer = true;
+    try {
+      if (iceRestart) {
+        try {
+          await pc.restartIce();
+        } catch (e) {
+          debugPrint('[CALL] restartIce warning: $e');
+        }
+      }
+      final sigState = pc.signalingState ?? await pc.getSignalingState();
+      if (sigState == RTCSignalingState.RTCSignalingStateHaveRemoteOffer ||
+          sigState == RTCSignalingState.RTCSignalingStateHaveLocalPrAnswer) {
+        return false;
+      }
+      final offer = await pc.createOffer();
+      if (callId != id || _pc != pc) return false;
+      return await _setLocalDescriptionAndSignal(
+        pc,
+        offer,
+        id,
+        ackTimeout: ackTimeout,
+      );
+    } catch (e) {
+      debugPrint('[CALL] _createOfferAndSignal error: $e');
+      if (!iceRestart && activeSince == null && !_remoteDescSet && isCaller) {
+        _needsOfferResyncOnSocketReconnect = true;
+      } else {
+        _needsIceRestartOnSocketReconnect = true;
+      }
+      return false;
+    } finally {
+      _makingOffer = false;
+    }
+  }
+
+  Future<bool> _setLocalDescriptionAndSignal(
     RTCPeerConnection pc,
     RTCSessionDescription desc,
-    int id,
-  ) async {
+    int id, {
+    Duration ackTimeout = const Duration(seconds: 10),
+  }) async {
+    if (callId != id || _pc != pc) return false;
     final optimizedSdp = _optimizeSdpQuality(desc.sdp ?? '');
     final optimizedDesc = RTCSessionDescription(optimizedSdp, desc.type);
     await pc.setLocalDescription(optimizedDesc);
 
-    await _optimizeSenderParameters(pc);
+    await _optimizeSenderParameters(pc, quality: networkQuality);
 
-    await _emit('webrtc_signal', {
-      'call_id': id,
-      'type': desc.type,
-      'data': {'sdp': optimizedDesc.sdp, 'type': optimizedDesc.type},
-    });
-  }
+    if (desc.type == 'offer') {
+      _lastLocalOfferAt = DateTime.now();
+      _lastLocalOfferEmitted = false;
+    }
 
-  Future<void> _optimizeSenderParameters(RTCPeerConnection pc) async {
-    try {
-      final senders = await pc.getSenders();
-      for (final sender in senders) {
-        if (sender.track?.kind == 'video') {
-          final params = sender.parameters;
-          params.degradationPreference = RTCDegradationPreference.BALANCED;
-          if (params.encodings != null && params.encodings!.isNotEmpty) {
-            for (final encoding in params.encodings!) {
-              encoding.maxBitrate = 4500000; // 4.5 Mbps HD cap
-              encoding.minBitrate = 150000;  // 150 Kbps floor when network is slow
-              encoding.maxFramerate = 30;    // 30 fps produces sharper clarity on mobile
-              encoding.scaleResolutionDownBy = 1.0;
-              encoding.networkPriority = RTCPriorityType.high;
-            }
-          }
-          await sender.setParameters(params);
-        } else if (sender.track?.kind == 'audio') {
-          final params = sender.parameters;
-          if (params.encodings != null && params.encodings!.isNotEmpty) {
-            for (final encoding in params.encodings!) {
-              encoding.maxBitrate = 128000; // 128 Kbps HD audio
-              encoding.minBitrate = 24000;  // 24 Kbps floor for slow networks
-              encoding.networkPriority = RTCPriorityType.high;
-            }
-          }
-          await sender.setParameters(params);
+    if (!_canEmitImmediately()) {
+      if (desc.type == 'offer') {
+        if (activeSince == null && !_remoteDescSet && isCaller) {
+          _needsOfferResyncOnSocketReconnect = true;
+        } else {
+          _needsIceRestartOnSocketReconnect = true;
         }
       }
+      return false;
+    }
+
+    try {
+      await _emit(
+        'webrtc_signal',
+        {
+          'call_id': id,
+          'type': desc.type,
+          'data': {'sdp': optimizedDesc.sdp, 'type': optimizedDesc.type},
+        },
+        ackTimeout: ackTimeout,
+      );
+      if (desc.type == 'offer') {
+        _lastLocalOfferEmitted = true;
+        _lastLocalOfferAt = DateTime.now();
+        _needsOfferResyncOnSocketReconnect = false;
+      }
+      return true;
+    } on CallException catch (ce) {
+      if (_isTerminalCallError(ce)) {
+        _handleRemoteCallGone(id, message: ce.message);
+        return false;
+      }
+      debugPrint('[CALL] Signal ${desc.type} emit failed (${ce.status}): ${ce.message}');
+      if (desc.type == 'offer') {
+        _lastLocalOfferEmitted = false;
+        if (activeSince == null && !_remoteDescSet && isCaller) {
+          _needsOfferResyncOnSocketReconnect = true;
+        } else {
+          _needsIceRestartOnSocketReconnect = true;
+        }
+      }
+      if (ce.status == 408) {
+        if (reconnectSocketOverrideForTesting != null) {
+          reconnectSocketOverrideForTesting!.call();
+        } else if (emitOverrideForTesting == null) {
+          SocketChatService.instance.reconnectForCall();
+        }
+      }
+      return false;
+    } catch (e) {
+      debugPrint('[CALL] Signal ${desc.type} emit error: $e');
+      if (desc.type == 'offer') {
+        _lastLocalOfferEmitted = false;
+        _needsIceRestartOnSocketReconnect = true;
+      }
+      return false;
+    }
+  }
+
+  Future<void> _optimizeSenderParameters(
+    RTCPeerConnection pc, {
+    CallNetworkQuality quality = CallNetworkQuality.good,
+  }) async {
+    try {
+      final senders = await pc.getSenders();
+      final effectiveQuality =
+          quality == CallNetworkQuality.unknown ? CallNetworkQuality.good : quality;
+      final videoMaxBitrate = switch (effectiveQuality) {
+        CallNetworkQuality.poor => 450000,
+        CallNetworkQuality.medium => 900000,
+        CallNetworkQuality.good || CallNetworkQuality.unknown => 1800000,
+      };
+      final videoMinBitrate = switch (effectiveQuality) {
+        CallNetworkQuality.poor => 100000,
+        CallNetworkQuality.medium => 120000,
+        CallNetworkQuality.good || CallNetworkQuality.unknown => 150000,
+      };
+      final videoMaxFps = switch (effectiveQuality) {
+        CallNetworkQuality.poor => 15,
+        CallNetworkQuality.medium => 20,
+        CallNetworkQuality.good || CallNetworkQuality.unknown => 24,
+      };
+      final degradationPref = effectiveQuality == CallNetworkQuality.poor
+          ? RTCDegradationPreference.BALANCED
+          : RTCDegradationPreference.MAINTAIN_FRAMERATE;
+      final audioMaxBitrate =
+          effectiveQuality == CallNetworkQuality.poor ? 48000 : 128000;
+      final audioMinBitrate =
+          effectiveQuality == CallNetworkQuality.poor ? 16000 : 24000;
+
+      for (final sender in senders) {
+        if (sender.track?.kind == 'video') {
+          try {
+            final params = sender.parameters;
+            params.degradationPreference = degradationPref;
+            if (params.encodings != null && params.encodings!.isNotEmpty) {
+              for (final encoding in params.encodings!) {
+                encoding.active = true;
+                encoding.maxBitrate = videoMaxBitrate;
+                encoding.minBitrate = videoMinBitrate;
+                encoding.maxFramerate = videoMaxFps;
+                encoding.scaleResolutionDownBy = 1.0;
+                encoding.networkPriority = RTCPriorityType.high;
+              }
+            }
+            await sender.setParameters(params);
+          } catch (e) {
+            debugPrint('[CALL] video sender setParameters warning: $e');
+          }
+        } else if (sender.track?.kind == 'audio') {
+          try {
+            final params = sender.parameters;
+            if (params.encodings != null && params.encodings!.isNotEmpty) {
+              for (final encoding in params.encodings!) {
+                encoding.active = true;
+                encoding.maxBitrate = audioMaxBitrate;
+                encoding.minBitrate = audioMinBitrate;
+                encoding.networkPriority = RTCPriorityType.high;
+              }
+            }
+            await sender.setParameters(params);
+          } catch (e) {
+            debugPrint('[CALL] audio sender setParameters warning: $e');
+          }
+        }
+      }
+      _lastAppliedSenderQuality = effectiveQuality;
     } catch (e) {
       debugPrint('[CALL] _optimizeSenderParameters error: $e');
     }
@@ -1973,21 +2482,67 @@ class CallService extends ChangeNotifier {
 
   Future<void> _checkNetworkQuality() async {
     final pc = _pc;
-    if (pc == null || state != CallState.active) return;
+    final id = callId;
+    if (pc == null || id == null || (state != CallState.active && state != CallState.connecting)) {
+      return;
+    }
     if (++_statsCheckCounter % 2 != 0) return;
 
     try {
+      if (!hasFirstRemoteFrame &&
+          (remoteRenderer.renderVideo || remoteRenderer.videoWidth > 0)) {
+        hasFirstRemoteFrame = true;
+        notifyListeners();
+      }
+      if (!hasFirstLocalFrame &&
+          (localRenderer.renderVideo || localRenderer.videoWidth > 0)) {
+        hasFirstLocalFrame = true;
+        notifyListeners();
+      }
+
+      if ((state == CallState.connecting || isReconnecting) && !isOnHold) {
+        final liveConnState = await pc.getConnectionState();
+        final liveIceState = await pc.getIceConnectionState();
+        if (callId != id || _pc != pc) return;
+        if (liveConnState != null) _latestPeerConnectionState = liveConnState;
+        if (liveIceState != null) _latestIceConnectionState = liveIceState;
+
+        final iceHealthy =
+            liveIceState == RTCIceConnectionState.RTCIceConnectionStateConnected ||
+                liveIceState == RTCIceConnectionState.RTCIceConnectionStateCompleted;
+        final connConnected =
+            liveConnState == RTCPeerConnectionState.RTCPeerConnectionStateConnected;
+        final connDead =
+            liveConnState == RTCPeerConnectionState.RTCPeerConnectionStateFailed ||
+                liveConnState == RTCPeerConnectionState.RTCPeerConnectionStateClosed;
+        if (connConnected || (iceHealthy && !connDead && _remoteDescSet)) {
+          _onTransportConnected(pc, id);
+          return;
+        }
+        if (isReconnecting &&
+            _disconnectedSince != null &&
+            DateTime.now().difference(_disconnectedSince!) >= reconnectTimeoutDuration) {
+          _handlePermanentDisconnect(id);
+          return;
+        }
+      }
+
+      if (state != CallState.active) return;
+
       final reports = await pc.getStats();
       double? rtt;
       double? lossRatio;
+      int? outboundVideoFrames;
+      int? inboundVideoPackets;
+      int? inboundAudioPackets;
 
       for (final report in reports) {
+        final values = report.values;
         if (report.type == 'candidate-pair') {
-          final values = report.values;
-          final state = values['state'];
+          final pairState = values['state'];
           final nominated = values['nominated'];
-          if (state == 'succeeded' ||
-              state == 'in-progress' ||
+          if (pairState == 'succeeded' ||
+              pairState == 'in-progress' ||
               nominated == true ||
               nominated == 'true') {
             final crtt =
@@ -2001,12 +2556,28 @@ class CallService extends ChangeNotifier {
           }
         } else if (report.type == 'inbound-rtp' ||
             report.type == 'remote-inbound-rtp') {
-          final values = report.values;
+          final kind = (values['kind'] ?? values['mediaType'])?.toString();
           final lost = int.tryParse(values['packetsLost']?.toString() ?? '');
           final received =
               int.tryParse(values['packetsReceived']?.toString() ?? '');
           if (lost != null && received != null && (received + lost) > 30) {
             lossRatio = lost / (received + lost);
+          }
+          if (report.type == 'inbound-rtp' && received != null) {
+            if (kind == 'video') {
+              inboundVideoPackets = (inboundVideoPackets ?? 0) + received;
+            } else if (kind == 'audio') {
+              inboundAudioPackets = (inboundAudioPackets ?? 0) + received;
+            }
+          }
+        } else if (report.type == 'outbound-rtp') {
+          final kind = (values['kind'] ?? values['mediaType'])?.toString();
+          if (kind == 'video') {
+            final frames = int.tryParse(values['framesSent']?.toString() ?? '') ??
+                int.tryParse(values['packetsSent']?.toString() ?? '');
+            if (frames != null) {
+              outboundVideoFrames = (outboundVideoFrames ?? 0) + frames;
+            }
           }
         }
       }
@@ -2025,15 +2596,190 @@ class CallService extends ChangeNotifier {
 
       if (networkQuality != newQuality) {
         networkQuality = newQuality;
+        if (!isReconnecting && !isOnHold) {
+          unawaited(_optimizeSenderParameters(pc, quality: newQuality));
+        }
         notifyListeners();
+      } else if (_lastAppliedSenderQuality != newQuality && !isReconnecting && !isOnHold) {
+        unawaited(_optimizeSenderParameters(pc, quality: newQuality));
+      }
+
+      if (callType == CallType.video && !isReconnecting && !isOnHold) {
+        _checkAndRecoverStalledVideo(
+          pc,
+          id,
+          outboundVideoFrames: outboundVideoFrames,
+          inboundVideoPackets: inboundVideoPackets,
+          inboundAudioPackets: inboundAudioPackets,
+        );
       }
     } catch (_) {}
+  }
+
+  void _checkAndRecoverStalledVideo(
+    RTCPeerConnection pc,
+    int id, {
+    int? outboundVideoFrames,
+    int? inboundVideoPackets,
+    int? inboundAudioPackets,
+  }) {
+    if (camOn) {
+      final videoTracks = _localStream?.getVideoTracks() ?? <MediaStreamTrack>[];
+      final localTrackMuted =
+          videoTracks.isNotEmpty && videoTracks.first.muted == true;
+      final stalledFrames = outboundVideoFrames != null &&
+          outboundVideoFrames <= _lastOutboundVideoFrames;
+      if (localTrackMuted || stalledFrames) {
+        _stalledOutboundVideoChecks++;
+      } else {
+        _stalledOutboundVideoChecks = 0;
+      }
+      if (outboundVideoFrames != null) {
+        _lastOutboundVideoFrames = outboundVideoFrames;
+      }
+      if ((localTrackMuted && _stalledOutboundVideoChecks >= 2) ||
+          _stalledOutboundVideoChecks >= 3) {
+        _stalledOutboundVideoChecks = 0;
+        unawaited(_recoverLocalVideoTrack(pc, id));
+      }
+    } else {
+      _stalledOutboundVideoChecks = 0;
+    }
+
+    if (_videoRecoveryPendingAfterReconnect &&
+        remoteVideoOn &&
+        !isRemoteOnHold &&
+        inboundAudioPackets != null &&
+        inboundAudioPackets > _lastInboundAudioPackets &&
+        inboundVideoPackets != null &&
+        inboundVideoPackets <= _lastInboundVideoPackets) {
+      _stalledInboundVideoChecks++;
+      if (_stalledInboundVideoChecks >= 2) {
+        _videoRecoveryPendingAfterReconnect = false;
+        _stalledInboundVideoChecks = 0;
+        unawaited(_recoverRemoteVideoStream(pc, id));
+      }
+    } else {
+      _stalledInboundVideoChecks = 0;
+    }
+    if (inboundAudioPackets != null) {
+      _lastInboundAudioPackets = inboundAudioPackets;
+    }
+    if (inboundVideoPackets != null) {
+      _lastInboundVideoPackets = inboundVideoPackets;
+    }
+  }
+
+  Future<void> _recoverLocalVideoTrack(RTCPeerConnection pc, int id) async {
+    if (_isRefreshingLocalCamera || callId != id || _pc != pc || !camOn || isOnHold) {
+      return;
+    }
+    final now = DateTime.now();
+    if (_lastCameraRefreshAt != null &&
+        now.difference(_lastCameraRefreshAt!).inSeconds < 12) {
+      return;
+    }
+    _isRefreshingLocalCamera = true;
+    _lastCameraRefreshAt = now;
+    try {
+      debugPrint('[CALL] Local video stalled/muted after reconnect; refreshing camera track...');
+      final newStream = cameraStreamLoaderOverrideForTesting != null
+          ? await cameraStreamLoaderOverrideForTesting!()
+          : await navigator.mediaDevices.getUserMedia({
+              'audio': false,
+              'video': {
+                'facingMode': isFrontCamera ? 'user' : 'environment',
+                'width': {'ideal': 1280, 'max': 1280, 'min': 480},
+                'height': {'ideal': 720, 'max': 720, 'min': 360},
+                'frameRate': {'ideal': 24, 'max': 24, 'min': 15},
+              },
+            });
+      if (callId != id || _pc != pc) {
+        _stopStream(newStream);
+        return;
+      }
+      final newTracks = newStream.getVideoTracks();
+      if (newTracks.isEmpty) {
+        _stopStream(newStream);
+        return;
+      }
+      final newTrack = newTracks.first;
+      newTrack.enabled = camOn;
+
+      final oldTracks =
+          List<MediaStreamTrack>.from(_localStream?.getVideoTracks() ?? const []);
+      for (final old in oldTracks) {
+        try {
+          await _localStream?.removeTrack(old);
+          await old.stop();
+        } catch (_) {}
+      }
+      await _localStream?.addTrack(newTrack);
+
+      final senders = await pc.getSenders();
+      RTCRtpSender? videoSender;
+      for (final sender in senders) {
+        if (sender.track?.kind == 'video' || sender.senderId.contains('v')) {
+          videoSender = sender;
+          break;
+        }
+      }
+      if (videoSender != null) {
+        await videoSender.replaceTrack(newTrack);
+      } else if (_localStream != null) {
+        await pc.addTrack(newTrack, _localStream!);
+      }
+
+      if (localRenderer.textureId != null && _localStream != null) {
+        try {
+          await localRenderer.setSrcObject(stream: _localStream, trackId: newTrack.id);
+        } catch (_) {
+          localRenderer.srcObject = _localStream;
+        }
+      }
+      await _optimizeSenderParameters(pc, quality: networkQuality);
+      notifyListeners();
+    } catch (e) {
+      debugPrint('[CALL] _recoverLocalVideoTrack warning: $e');
+    } finally {
+      _isRefreshingLocalCamera = false;
+    }
+  }
+
+  Future<void> _recoverRemoteVideoStream(RTCPeerConnection pc, int id) async {
+    if (callId != id || _pc != pc || state != CallState.active || isOnHold) {
+      return;
+    }
+    debugPrint('[CALL] Remote video stalled while audio flows; refreshing renderer & requesting keyframe...');
+    try {
+      final stream = remoteRenderer.srcObject;
+      if (remoteRenderer.textureId != null && stream != null) {
+        final vTracks = stream.getVideoTracks();
+        if (vTracks.isNotEmpty) {
+          try {
+            await remoteRenderer.setSrcObject(stream: stream, trackId: vTracks.first.id);
+          } catch (_) {
+            remoteRenderer.srcObject = stream;
+          }
+        }
+      }
+    } catch (_) {}
+    if (!_makingOffer && _canEmitImmediately()) {
+      await _createOfferAndSignal(
+        pc,
+        id,
+        iceRestart: false,
+        ackTimeout: const Duration(seconds: 6),
+      );
+    }
   }
 
   Future<void> _onAccepted(Map<String, dynamic> d) async {
     if (_asInt(d['call_id']) != callId) return;
     _applyCallQuotaFromPayload(d);
-    _setState(CallState.connecting);
+    if (state != CallState.active) {
+      _setState(CallState.connecting);
+    }
     if (!isCaller) return;
 
     final id = callId!;
@@ -2041,8 +2787,7 @@ class CallService extends ChangeNotifier {
     final pc = _pc;
     if (pc == null || callId != id) return;
 
-    final offer = await pc.createOffer();
-    await _setLocalDescriptionAndSignal(pc, offer, id);
+    await _createOfferAndSignal(pc, id, iceRestart: false);
   }
 
   void _applyCallQuotaFromPayload(Map<String, dynamic> d) {
@@ -2237,18 +2982,51 @@ class CallService extends ChangeNotifier {
 
     switch (type) {
       case 'offer':
+        final sigState = pc.signalingState ?? await pc.getSignalingState();
+        final offerCollision = _makingOffer ||
+            (sigState != null && sigState != RTCSignalingState.RTCSignalingStateStable);
+        if (offerCollision) {
+          final glareWindowSeconds = activeSince != null ? 2 : 5;
+          final recentConfirmedLocalOffer = _lastLocalOfferEmitted &&
+              _lastLocalOfferAt != null &&
+              DateTime.now().difference(_lastLocalOfferAt!).inSeconds < glareWindowSeconds;
+          if (isCaller && recentConfirmedLocalOffer) {
+            debugPrint('[CALL] Glare detected on caller with active local offer; ignoring colliding offer');
+            return;
+          }
+          debugPrint('[CALL] Glare detected (isCaller=$isCaller, sigState=$sigState); rolling back local offer');
+          try {
+            await pc.setLocalDescription(RTCSessionDescription('', 'rollback'));
+          } catch (e) {
+            debugPrint('[CALL] Rollback warning: $e');
+          }
+        }
+        _needsOfferResyncOnSocketReconnect = false;
+        _pendingOutboundIce.clear();
         await pc.setRemoteDescription(RTCSessionDescription(data['sdp'], data['type']));
         _remoteDescSet = true;
         await _flushIce();
         final answer = await pc.createAnswer();
-        await _setLocalDescriptionAndSignal(pc, answer, id);
+        await _setLocalDescriptionAndSignal(
+          pc,
+          answer,
+          id,
+          ackTimeout: isReconnecting ? const Duration(seconds: 6) : const Duration(seconds: 10),
+        );
         break;
 
       case 'answer':
+        final currentSigState = pc.signalingState ?? await pc.getSignalingState();
+        if (currentSigState != null &&
+            currentSigState != RTCSignalingState.RTCSignalingStateHaveLocalOffer &&
+            currentSigState != RTCSignalingState.RTCSignalingStateHaveRemotePrAnswer) {
+          debugPrint('[CALL] Ignoring answer in signalingState=$currentSigState');
+          break;
+        }
         await pc.setRemoteDescription(RTCSessionDescription(data['sdp'], data['type']));
         _remoteDescSet = true;
         await _flushIce();
-        await _optimizeSenderParameters(pc);
+        await _optimizeSenderParameters(pc, quality: networkQuality);
         break;
 
       case 'ice':
@@ -2264,7 +3042,11 @@ class CallService extends ChangeNotifier {
             sdpMLineIndex,
           );
           if (_remoteDescSet) {
-            await pc.addCandidate(c);
+            try {
+              await pc.addCandidate(c);
+            } catch (e) {
+              debugPrint('[CALL] Error adding candidate: $e');
+            }
           } else {
             _iceBuffer.add(c);
           }
@@ -2430,7 +3212,10 @@ class CallService extends ChangeNotifier {
     await _configureIosAudio(type);
     await initializeDefaultAudioRoute(type, callId: id);
 
-    final ice = await ServerApiService.instance.getIceServers();
+    final ice = iceServersLoaderOverride != null
+        ? await iceServersLoaderOverride!()
+        : await ServerApiService.instance.getIceServers();
+    _lastIceServers = List<dynamic>.from(ice);
     if (callId != id) return;
 
     MediaStream stream;
@@ -2446,9 +3231,9 @@ class CallService extends ChangeNotifier {
         'video': type == CallType.video
             ? {
                 'facingMode': isFrontCamera ? 'user' : 'environment',
-                'width': {'ideal': 1920, 'min': 640},
-                'height': {'ideal': 1080, 'min': 480},
-                'frameRate': {'ideal': 30, 'max': 30, 'min': 15},
+                'width': {'ideal': 1280, 'max': 1280, 'min': 480},
+                'height': {'ideal': 720, 'max': 720, 'min': 360},
+                'frameRate': {'ideal': 24, 'max': 24, 'min': 15},
               }
             : false,
       });
@@ -2464,9 +3249,9 @@ class CallService extends ChangeNotifier {
           'video': type == CallType.video
               ? {
                   'facingMode': isFrontCamera ? 'user' : 'environment',
-                  'width': {'ideal': 1280, 'min': 480},
-                  'height': {'ideal': 720, 'min': 360},
-                  'frameRate': {'ideal': 30, 'max': 30, 'min': 15},
+                  'width': {'ideal': 854, 'max': 854, 'min': 360},
+                  'height': {'ideal': 480, 'max': 480, 'min': 270},
+                  'frameRate': {'ideal': 24, 'max': 24, 'min': 15},
                 }
               : false,
         });
@@ -2531,9 +3316,28 @@ class CallService extends ChangeNotifier {
       _setupDataChannel(ch);
     }
 
+    _bindPeerConnectionCallbacks(pc, id);
+    _startPeriodicStatsAndWatchdog();
+
+    for (final t in stream.getTracks()) {
+      await pc.addTrack(t, stream);
+    }
+
+    await _processPendingSignals();
+  }
+
+  void _startPeriodicStatsAndWatchdog() {
+    _tick?.cancel();
+    _tick = Timer.periodic(const Duration(seconds: 1), (_) {
+      notifyListeners();
+      unawaited(_checkNetworkQuality());
+    });
+  }
+
+  void _bindPeerConnectionCallbacks(RTCPeerConnection pc, int id) {
     pc.onIceCandidate = (c) {
-      if (c.candidate == null || callId != id) return;
-      _emit('webrtc_signal', {
+      if (c.candidate == null || callId != id || _pc != pc) return;
+      final payload = {
         'call_id': id,
         'type': 'ice',
         'data': {
@@ -2541,52 +3345,486 @@ class CallService extends ChangeNotifier {
           'sdpMid': c.sdpMid,
           'sdpMLineIndex': c.sdpMLineIndex,
         },
-      }).catchError((_) => <String, dynamic>{});
+      };
+      if (!_canEmitImmediately()) {
+        if (_pendingOutboundIce.length < 24) {
+          _pendingOutboundIce.add(payload);
+        }
+        return;
+      }
+      _emit('webrtc_signal', payload).catchError((_) => <String, dynamic>{});
     };
 
     pc.onTrack = (e) {
+      if (callId != id || _pc != pc) return;
       if (e.streams.isNotEmpty) {
-        remoteRenderer.srcObject = e.streams.first;
+        final incomingStream = e.streams.first;
+        try {
+          if (remoteRenderer.textureId != null) {
+            final streamChanged = remoteRenderer.srcObject?.id != incomingStream.id;
+            if (streamChanged) {
+              hasFirstRemoteFrame = false;
+            }
+            if (e.track.kind == 'video') {
+              unawaited(
+                remoteRenderer
+                    .setSrcObject(stream: incomingStream, trackId: e.track.id)
+                    .catchError((_) {
+                  remoteRenderer.srcObject = incomingStream;
+                }),
+              );
+            } else if (streamChanged) {
+              remoteRenderer.srcObject = incomingStream;
+            }
+          }
+        } catch (err) {
+          debugPrint('[CALL] remoteRenderer attach warning: $err');
+        }
         notifyListeners();
       }
     };
 
-    pc.onConnectionState = (s) {
-      if (callId != id) return;
-      if (s == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
-        if (state != CallState.active) {
-          activeSince = DateTime.now();
-          _connectedStopwatch
-            ..reset()
-            ..start();
-          _tick?.cancel();
-          _tick = Timer.periodic(const Duration(seconds: 1), (_) {
-            notifyListeners();
-            _checkNetworkQuality();
-          });
-          _setState(CallState.active);
-          if (defaultTargetPlatform == TargetPlatform.iOS) {
-            unawaited(_native('ensureAudioEnabled'));
-            unawaited(_native('reapplyRoute'));
-          }
-          _sendMediaState();
-          _sendFacing();
-          unawaited(_optimizeSenderParameters(pc));
+    pc.onIceConnectionState = (s) {
+      if (callId != id || _pc != pc) return;
+      _latestIceConnectionState = s;
+      debugPrint('[CALL] ICE connection state -> $s (callId=$id, peerState=$_latestPeerConnectionState)');
+      if (s == RTCIceConnectionState.RTCIceConnectionStateConnected ||
+          s == RTCIceConnectionState.RTCIceConnectionStateCompleted) {
+        _iceRestartGraceTimer?.cancel();
+        _iceRestartGraceTimer = null;
+        _iceRestartRetryTimer?.cancel();
+        _iceRestartRetryTimer = null;
+        if (_latestPeerConnectionState == null ||
+            _latestPeerConnectionState == RTCPeerConnectionState.RTCPeerConnectionStateConnected ||
+            (s == RTCIceConnectionState.RTCIceConnectionStateCompleted &&
+                _latestPeerConnectionState != RTCPeerConnectionState.RTCPeerConnectionStateFailed &&
+                _latestPeerConnectionState != RTCPeerConnectionState.RTCPeerConnectionStateClosed &&
+                _latestPeerConnectionState != RTCPeerConnectionState.RTCPeerConnectionStateDisconnected)) {
+          _onTransportConnected(pc, id);
+        } else if (_latestPeerConnectionState != RTCPeerConnectionState.RTCPeerConnectionStateClosed &&
+            _latestPeerConnectionState != RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
+          _scheduleVerifyTransportConnected(pc, id);
         }
-      } else if (s == RTCPeerConnectionState.RTCPeerConnectionStateDisconnected) {
-        if (state == CallState.active) {
-          _setState(CallState.connecting);
+      } else if (s == RTCIceConnectionState.RTCIceConnectionStateDisconnected) {
+        _verifyTransportConnectedTimer?.cancel();
+        _verifyTransportConnectedTimer = null;
+        if ((state == CallState.active || (state == CallState.connecting && _remoteDescSet)) && !isOnHold) {
+          _onTransportDisconnected(pc, id, immediateRestart: false);
         }
-      } else if (s == RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
-        hangUp();
+      } else if (s == RTCIceConnectionState.RTCIceConnectionStateFailed) {
+        _verifyTransportConnectedTimer?.cancel();
+        _verifyTransportConnectedTimer = null;
+        if ((state == CallState.active || (state == CallState.connecting && _remoteDescSet)) && !isOnHold) {
+          _onTransportDisconnected(pc, id, immediateRestart: true);
+        }
       }
     };
 
-    for (final t in stream.getTracks()) {
-      await pc.addTrack(t, stream);
+    pc.onConnectionState = (s) {
+      if (callId != id || _pc != pc) return;
+      _latestPeerConnectionState = s;
+      debugPrint('[CALL] PeerConnection state -> $s (callId=$id, iceState=$_latestIceConnectionState)');
+      if (s == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
+        _onTransportConnected(pc, id);
+      } else if (s == RTCPeerConnectionState.RTCPeerConnectionStateDisconnected) {
+        _verifyTransportConnectedTimer?.cancel();
+        _verifyTransportConnectedTimer = null;
+        if ((state == CallState.active || (state == CallState.connecting && _remoteDescSet)) && !isOnHold) {
+          _onTransportDisconnected(pc, id, immediateRestart: false);
+        }
+      } else if (s == RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
+        _verifyTransportConnectedTimer?.cancel();
+        _verifyTransportConnectedTimer = null;
+        if (state == CallState.active || state == CallState.connecting) {
+          if (!isOnHold) {
+            _onTransportDisconnected(pc, id, immediateRestart: true);
+          }
+        }
+      }
+    };
+  }
+
+  void _scheduleVerifyTransportConnected(RTCPeerConnection pc, int id) {
+    _verifyTransportConnectedTimer?.cancel();
+    _verifyTransportConnectedTimer = Timer(transportConnectedVerifyDelay, () async {
+      _verifyTransportConnectedTimer = null;
+      if (callId != id || _pc != pc || state == CallState.idle || state == CallState.ended || isOnHold) {
+        return;
+      }
+      RTCIceConnectionState? liveIce = _latestIceConnectionState;
+      RTCPeerConnectionState? liveConn = _latestPeerConnectionState;
+      try {
+        liveIce = await pc.getIceConnectionState() ?? liveIce;
+        liveConn = await pc.getConnectionState() ?? liveConn;
+      } catch (_) {}
+      if (callId != id || _pc != pc) return;
+      if (liveConn != null) _latestPeerConnectionState = liveConn;
+      if (liveIce != null) _latestIceConnectionState = liveIce;
+
+      final iceConnected =
+          liveIce == RTCIceConnectionState.RTCIceConnectionStateConnected ||
+              liveIce == RTCIceConnectionState.RTCIceConnectionStateCompleted;
+      final peerDead =
+          liveConn == RTCPeerConnectionState.RTCPeerConnectionStateFailed ||
+              liveConn == RTCPeerConnectionState.RTCPeerConnectionStateClosed;
+      if (liveConn == RTCPeerConnectionState.RTCPeerConnectionStateConnected ||
+          (iceConnected && !peerDead && (_remoteDescSet || state == CallState.active))) {
+        _onTransportConnected(pc, id);
+      }
+    });
+  }
+
+  void _schedulePostSocketReconnectVerify(RTCPeerConnection pc, int id) {
+    _postSocketReconnectTimer?.cancel();
+    int? baselineInboundBytes;
+    unawaited(() async {
+      try {
+        final reports = await pc.getStats();
+        int total = 0;
+        for (final r in reports) {
+          if (r.type == 'inbound-rtp' || r.type == 'outbound-rtp') {
+            final b = int.tryParse(r.values['bytesReceived']?.toString() ??
+                    r.values['bytesSent']?.toString() ??
+                    '') ??
+                0;
+            total += b;
+          }
+        }
+        baselineInboundBytes = total;
+      } catch (_) {}
+    }());
+
+    _postSocketReconnectTimer = Timer(postSocketReconnectVerifyDelay, () async {
+      _postSocketReconnectTimer = null;
+      if (callId != id || _pc != pc || state == CallState.idle || state == CallState.ended || isOnHold) {
+        return;
+      }
+      RTCIceConnectionState? liveIce = _latestIceConnectionState;
+      RTCPeerConnectionState? liveConn = _latestPeerConnectionState;
+      int? currentBytes;
+      try {
+        liveIce = await pc.getIceConnectionState() ?? liveIce;
+        liveConn = await pc.getConnectionState() ?? liveConn;
+        final reports = await pc.getStats();
+        int total = 0;
+        for (final r in reports) {
+          if (r.type == 'inbound-rtp' || r.type == 'outbound-rtp') {
+            final b = int.tryParse(r.values['bytesReceived']?.toString() ??
+                    r.values['bytesSent']?.toString() ??
+                    '') ??
+                0;
+            total += b;
+          }
+        }
+        currentBytes = total;
+      } catch (_) {}
+      if (callId != id || _pc != pc) return;
+      if (liveIce != null) _latestIceConnectionState = liveIce;
+      if (liveConn != null) _latestPeerConnectionState = liveConn;
+
+      final mediaUnhealthy = _isPeerTransportUnhealthy() ||
+          liveIce == RTCIceConnectionState.RTCIceConnectionStateChecking;
+      final stalledTraffic = baselineInboundBytes != null &&
+          currentBytes != null &&
+          baselineInboundBytes! > 0 &&
+          currentBytes <= baselineInboundBytes!;
+      if (mediaUnhealthy || (state == CallState.active && stalledTraffic && !isRemoteOnHold)) {
+        _onTransportDisconnected(pc, id, immediateRestart: true);
+      }
+    });
+  }
+
+  bool _isMediaHealthy() {
+    final pState = _latestPeerConnectionState;
+    final iState = _latestIceConnectionState;
+    if (pState == RTCPeerConnectionState.RTCPeerConnectionStateDisconnected ||
+        pState == RTCPeerConnectionState.RTCPeerConnectionStateFailed ||
+        pState == RTCPeerConnectionState.RTCPeerConnectionStateClosed) {
+      return false;
+    }
+    if (iState == RTCIceConnectionState.RTCIceConnectionStateDisconnected ||
+        iState == RTCIceConnectionState.RTCIceConnectionStateFailed ||
+        iState == RTCIceConnectionState.RTCIceConnectionStateClosed) {
+      return false;
+    }
+    return pState == RTCPeerConnectionState.RTCPeerConnectionStateConnected ||
+        iState == RTCIceConnectionState.RTCIceConnectionStateConnected ||
+        iState == RTCIceConnectionState.RTCIceConnectionStateCompleted;
+  }
+
+  bool _isPeerTransportUnhealthy() {
+    final pState = _latestPeerConnectionState;
+    final iState = _latestIceConnectionState;
+    return pState == RTCPeerConnectionState.RTCPeerConnectionStateDisconnected ||
+        pState == RTCPeerConnectionState.RTCPeerConnectionStateFailed ||
+        iState == RTCIceConnectionState.RTCIceConnectionStateDisconnected ||
+        iState == RTCIceConnectionState.RTCIceConnectionStateFailed;
+  }
+
+  void _onTransportConnected(RTCPeerConnection pc, int id) {
+    if (callId != id || _pc != pc) return;
+    _iceRestartGraceTimer?.cancel();
+    _iceRestartGraceTimer = null;
+    _iceRestartRetryTimer?.cancel();
+    _iceRestartRetryTimer = null;
+    _reconnectTimeoutTimer?.cancel();
+    _reconnectTimeoutTimer = null;
+    _verifyTransportConnectedTimer?.cancel();
+    _verifyTransportConnectedTimer = null;
+    _postSocketReconnectTimer?.cancel();
+    _postSocketReconnectTimer = null;
+
+    final wasReconnecting = isReconnecting;
+    isReconnecting = false;
+    reconnectAttempt = 0;
+    _disconnectedSince = null;
+    _needsIceRestartOnSocketReconnect = false;
+    _isRestartingIce = false;
+    _stalledOutboundVideoChecks = 0;
+    _stalledInboundVideoChecks = 0;
+
+    if (wasReconnecting && callType == CallType.video) {
+      _videoRecoveryPendingAfterReconnect = true;
+      if (networkQuality == CallNetworkQuality.poor) {
+        networkQuality = CallNetworkQuality.good;
+      }
     }
 
-    await _processPendingSignals();
+    if (!isOnHold) {
+      for (final t in _localStream?.getAudioTracks() ?? <MediaStreamTrack>[]) {
+        t.enabled = micOn;
+      }
+      if (callType == CallType.video) {
+        for (final t in _localStream?.getVideoTracks() ?? <MediaStreamTrack>[]) {
+          t.enabled = camOn;
+        }
+        if (camOn) {
+          _attachLocalRendererIfNeeded();
+        }
+      }
+    }
+
+    if (state != CallState.active) {
+      activeSince ??= DateTime.now();
+      if (!_connectedStopwatch.isRunning) {
+        _connectedStopwatch.start();
+      }
+      _startPeriodicStatsAndWatchdog();
+      _setState(CallState.active);
+      if (defaultTargetPlatform == TargetPlatform.iOS) {
+        unawaited(_native('ensureAudioEnabled'));
+        unawaited(_native('reapplyRoute'));
+      }
+    } else if (wasReconnecting) {
+      if (_tick == null) {
+        _startPeriodicStatsAndWatchdog();
+      }
+      if (defaultTargetPlatform == TargetPlatform.iOS && !isOnHold) {
+        unawaited(_native('ensureAudioEnabled'));
+        unawaited(_native('reapplyRoute'));
+      } else if (!isOnHold) {
+        _enforceActiveAudioRoute();
+      }
+    }
+
+    _sendMediaState();
+    _sendFacing();
+    unawaited(_optimizeSenderParameters(pc, quality: networkQuality));
+    notifyListeners();
+  }
+
+  void _onTransportDisconnected(
+    RTCPeerConnection pc,
+    int id, {
+    required bool immediateRestart,
+  }) {
+    if (callId != id || _pc != pc || state == CallState.idle || state == CallState.ended || isOnHold) {
+      return;
+    }
+
+    _disconnectedSince ??= DateTime.now();
+    if (activeSince != null && !isReconnecting) {
+      isReconnecting = true;
+      notifyListeners();
+    }
+
+    _reconnectTimeoutTimer ??= Timer(reconnectTimeoutDuration, () {
+      _reconnectTimeoutTimer = null;
+      if (callId == id &&
+          _pc == pc &&
+          state != CallState.idle &&
+          state != CallState.ended &&
+          (_isPeerTransportUnhealthy() || isReconnecting || !isSocketConnected)) {
+        debugPrint('[CALL] Reconnection timed out after ${reconnectTimeoutDuration.inSeconds}s. Ending call.');
+        _handlePermanentDisconnect(id);
+      }
+    });
+
+    if (immediateRestart) {
+      _iceRestartGraceTimer?.cancel();
+      _iceRestartGraceTimer = null;
+      unawaited(_triggerIceRestart(pc, id));
+    } else if (_iceRestartGraceTimer == null && !_isRestartingIce) {
+      _iceRestartGraceTimer = Timer(iceDisconnectGraceDelay, () {
+        _iceRestartGraceTimer = null;
+        if (callId == id &&
+            _pc == pc &&
+            (state == CallState.active || state == CallState.connecting) &&
+            !isOnHold &&
+            (_isPeerTransportUnhealthy() || isReconnecting)) {
+          unawaited(_triggerIceRestart(pc, id));
+        }
+      });
+    }
+  }
+
+  Future<void> _triggerIceRestart(RTCPeerConnection pc, int id) async {
+    if (callId != id || _pc != pc || state == CallState.idle || state == CallState.ended || isOnHold) {
+      return;
+    }
+    if (_isRestartingIce || _makingOffer) {
+      _scheduleIceRestartRetry(pc, id);
+      return;
+    }
+
+    _isRestartingIce = true;
+    reconnectAttempt++;
+    if (activeSince != null && !isReconnecting) {
+      isReconnecting = true;
+    }
+    notifyListeners();
+
+    try {
+      if (!_canEmitImmediately()) {
+        _needsIceRestartOnSocketReconnect = true;
+        if (emitOverrideForTesting == null) {
+          SocketChatService.instance.connect(forceForCall: true);
+        }
+        _scheduleIceRestartRetry(pc, id);
+        return;
+      }
+
+      List<dynamic> freshIce = _lastIceServers;
+      try {
+        freshIce = iceServersLoaderOverride != null
+            ? await iceServersLoaderOverride!()
+            : await ServerApiService.instance.getIceServers(
+                timeout: const Duration(seconds: 4),
+              );
+        _lastIceServers = List<dynamic>.from(freshIce);
+      } catch (_) {}
+
+      if (callId != id || _pc != pc || state == CallState.idle || state == CallState.ended) {
+        return;
+      }
+
+      try {
+        await pc.setConfiguration({
+          'iceServers': freshIce,
+          'sdpSemantics': 'unified-plan',
+        });
+      } catch (e) {
+        debugPrint('[CALL] setConfiguration during ICE restart warning: $e');
+      }
+
+      _pendingOutboundIce.clear();
+      final sent = await _createOfferAndSignal(
+        pc,
+        id,
+        iceRestart: true,
+        ackTimeout: const Duration(seconds: 6),
+      );
+      if (!sent && callId == id && _pc == pc) {
+        _needsIceRestartOnSocketReconnect = true;
+      }
+      if (callId == id &&
+          _pc == pc &&
+          state != CallState.idle &&
+          state != CallState.ended &&
+          (_isPeerTransportUnhealthy() || (isReconnecting && !_isMediaHealthy()))) {
+        _scheduleIceRestartRetry(pc, id);
+      }
+    } finally {
+      _isRestartingIce = false;
+    }
+  }
+
+  void _scheduleIceRestartRetry(RTCPeerConnection pc, int id) {
+    _iceRestartRetryTimer?.cancel();
+    if (callId != id || _pc != pc || state == CallState.idle || state == CallState.ended) {
+      return;
+    }
+    _iceRestartRetryTimer = Timer(iceRestartRetryInterval, () {
+      _iceRestartRetryTimer = null;
+      if (callId != id ||
+          _pc != pc ||
+          state == CallState.idle ||
+          state == CallState.ended ||
+          isOnHold) {
+        return;
+      }
+      if (_needsIceRestartOnSocketReconnect ||
+          _isPeerTransportUnhealthy() ||
+          (isReconnecting && !_isMediaHealthy())) {
+        unawaited(_triggerIceRestart(pc, id));
+      }
+    });
+  }
+
+  void _handlePermanentDisconnect(int id) {
+    if (callId != id || state == CallState.idle || state == CallState.ended) {
+      return;
+    }
+    _handleRemoteCallGone(id, message: 'Connection lost', reason: 'connection_lost');
+  }
+
+  void _handleRemoteCallGone(
+    int id, {
+    String message = 'Call ended',
+    String reason = 'ended',
+  }) {
+    if (callId != id || state == CallState.idle || state == CallState.ended) {
+      return;
+    }
+    final chId = chatHeadId ?? 0;
+    endReasonMessage = message;
+    _setState(CallState.ended);
+    if (_canEmitImmediately()) {
+      unawaited(
+        _emit('call_end', {'call_id': id, 'reason': reason})
+            .catchError((_) => <String, dynamic>{}),
+      );
+    }
+    _cleanup(
+      notifyEnd: CallEndInfo(id, chId, 'ended', null, reason: reason),
+    );
+  }
+
+  bool _isTerminalCallError(CallException ce) {
+    if (ce.status == 404 || ce.status == 410) return true;
+    final msg = ce.message.toLowerCase();
+    return msg.contains('ended') ||
+        msg.contains('not found') ||
+        msg.contains('not active') ||
+        msg.contains('inactive');
+  }
+
+  bool _canEmitImmediately() {
+    if (emitOverrideForTesting != null) return isSocketConnected;
+    final socket = _socket ?? SocketChatService.instance.rawSocket;
+    return socket != null && socket.connected;
+  }
+
+  void _flushOutboundIce(int id) {
+    if (callId != id || _pendingOutboundIce.isEmpty || !_canEmitImmediately()) {
+      return;
+    }
+    final toFlush = List<Map<String, dynamic>>.from(_pendingOutboundIce);
+    _pendingOutboundIce.clear();
+    for (final payload in toFlush) {
+      if (_asInt(payload['call_id']) != id) continue;
+      unawaited(_emit('webrtc_signal', payload).catchError((_) => <String, dynamic>{}));
+    }
   }
 
   Future<void> _flushIce() async {
@@ -2605,6 +3843,8 @@ class CallService extends ChangeNotifier {
   void _sendMediaState() {
     final id = callId;
     if (id == null) return;
+    _sendFacing();
+    if (!_canEmitImmediately()) return;
     _emit('call_media_state', {
       'call_id': id,
       'audio': micOn,
@@ -2612,7 +3852,6 @@ class CallService extends ChangeNotifier {
       'front': isFrontCamera,
       'hold': isOnHold,
     }).catchError((_) => <String, dynamic>{});
-    _sendFacing();
   }
 
   void _playRingtone({required bool isOutgoing}) async {
@@ -2715,6 +3954,16 @@ class CallService extends ChangeNotifier {
     _stopRingtone();
     _tick?.cancel();
     _tick = null;
+    _iceRestartGraceTimer?.cancel();
+    _iceRestartGraceTimer = null;
+    _iceRestartRetryTimer?.cancel();
+    _iceRestartRetryTimer = null;
+    _reconnectTimeoutTimer?.cancel();
+    _reconnectTimeoutTimer = null;
+    _verifyTransportConnectedTimer?.cancel();
+    _verifyTransportConnectedTimer = null;
+    _postSocketReconnectTimer?.cancel();
+    _postSocketReconnectTimer = null;
     _clearCallCountdown();
     _inviteRemainingSeconds = null;
     _localQuotaTriggered = false;
@@ -2730,6 +3979,7 @@ class CallService extends ChangeNotifier {
     pc?.onIceCandidate = null;
     pc?.onTrack = null;
     pc?.onConnectionState = null;
+    pc?.onIceConnectionState = null;
     pc?.close();
 
     final s = _localStream;
@@ -2741,8 +3991,30 @@ class CallService extends ChangeNotifier {
     hasFirstRemoteFrame = false;
     _prepared = null;
     _iceBuffer.clear();
+    _pendingOutboundIce.clear();
     _pendingSignals.clear();
     _remoteDescSet = false;
+    isReconnecting = false;
+    reconnectAttempt = 0;
+    _needsIceRestartOnSocketReconnect = false;
+    _needsOfferResyncOnSocketReconnect = false;
+    _socketHadDroppedDuringCall = false;
+    _videoRecoveryPendingAfterReconnect = false;
+    _isRestartingIce = false;
+    _makingOffer = false;
+    _lastLocalOfferEmitted = false;
+    _lastLocalOfferAt = null;
+    _disconnectedSince = null;
+    _lastCameraRefreshAt = null;
+    _lastOutboundVideoFrames = -1;
+    _stalledOutboundVideoChecks = 0;
+    _lastInboundVideoPackets = -1;
+    _lastInboundAudioPackets = -1;
+    _stalledInboundVideoChecks = 0;
+    _isRefreshingLocalCamera = false;
+    _latestPeerConnectionState = null;
+    _latestIceConnectionState = null;
+    _lastAppliedSenderQuality = CallNetworkQuality.unknown;
 
     final oldCallId = callId;
     final hadCall = oldCallId != null;
@@ -2816,6 +4088,7 @@ class CallService extends ChangeNotifier {
   }
 
   Future<bool> _ensurePermissions(CallType type) async {
+    isRequestingPermissions = true;
     try {
       final perms = [Permission.microphone, if (type == CallType.video) Permission.camera];
       bool allGranted = true;
@@ -2851,6 +4124,8 @@ class CallService extends ChangeNotifier {
     } catch (e) {
       debugPrint('[CALL] Permission check error: $e');
       return true;
+    } finally {
+      isRequestingPermissions = false;
     }
   }
 
@@ -2859,32 +4134,29 @@ class CallService extends ChangeNotifier {
     if (navContext == null) return;
     final isVideo = type == CallType.video;
 
-    showCupertinoDialog<void>(
-      context: navContext,
-      builder: (ctx) => CupertinoAlertDialog(
-        title: Text('${isVideo ? "Camera & Microphone" : "Microphone"} Permission Required'),
-        content: Text(
-          'This app requires ${isVideo ? "Camera and Microphone" : "Microphone"} permission to place or receive calls. Please grant permission in App Settings.',
-        ),
-        actions: [
-          CupertinoDialogAction(
-            child: const Text('Cancel'),
-            onPressed: () => Navigator.pop(ctx),
-          ),
-          CupertinoDialogAction(
-            isDefaultAction: true,
-            child: const Text('Open Settings'),
-            onPressed: () {
-              Navigator.pop(ctx);
-              openAppSettings();
-            },
-          ),
-        ],
+    unawaited(
+      AppBottomSheet.showPermission(
+        navContext,
+        title:
+            '${isVideo ? "Camera & Microphone" : "Microphone"} Permission Required',
+        message:
+            'This app requires ${isVideo ? "Camera and Microphone" : "Microphone"} permission to place or receive calls. Please grant permission in App Settings.',
+        icon: isVideo ? CupertinoIcons.videocam_fill : CupertinoIcons.mic_fill,
+        openSettingsLabel: 'Open Settings',
+        onOpenSettings: openAppSettings,
       ),
     );
   }
 
-  Future<Map<String, dynamic>> _emit(String event, Map<String, dynamic> payload) async {
+  Future<Map<String, dynamic>> _emit(
+    String event,
+    Map<String, dynamic> payload, {
+    Duration ackTimeout = const Duration(seconds: 10),
+  }) async {
+    if (emitOverrideForTesting != null) {
+      return emitOverrideForTesting!(event, payload);
+    }
+
     io.Socket? socket = _socket ?? SocketChatService.instance.rawSocket;
 
     if (socket == null || !socket.connected) {
@@ -2930,7 +4202,7 @@ class CallService extends ChangeNotifier {
       }
     });
     return c.future.timeout(
-      const Duration(seconds: 10),
+      ackTimeout,
       onTimeout: () => throw CallException(408, 'No response from server'),
     );
   }

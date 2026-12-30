@@ -139,8 +139,7 @@ class ChatReplyBanner extends StatelessWidget {
     final msgType = replyingMessage.type.toLowerCase();
     final mediaUrl = replyingMessage.mediaUrl?.trim();
     final bool hasMediaUrl = mediaUrl != null && mediaUrl.isNotEmpty;
-    final bool isTextMessage =
-        msgType == 'text' || msgType.contains('text') || !hasMediaUrl;
+    final bool isTextMessage = msgType == 'text' || !hasMediaUrl;
     final bool hasMedia = hasMediaUrl && !isTextMessage;
 
     final displayContent = replyingMessage.previewText;

@@ -11,12 +11,16 @@ class IosLiquidGlassPeekMenuItem {
   final String title;
   final String sfSymbol;
   final bool isDestructive;
+  final Color? iconColor;
+  final bool dividerBefore;
 
   const IosLiquidGlassPeekMenuItem({
     required this.id,
     required this.title,
     required this.sfSymbol,
     this.isDestructive = false,
+    this.iconColor,
+    this.dividerBefore = false,
   });
 
   Map<String, dynamic> toMap() {
@@ -25,6 +29,8 @@ class IosLiquidGlassPeekMenuItem {
       'title': title,
       'sfSymbol': sfSymbol,
       'isDestructive': isDestructive,
+      if (iconColor != null) 'iconColor': iconColor!.toARGB32(),
+      if (dividerBefore) 'dividerBefore': true,
     };
   }
 
@@ -35,11 +41,14 @@ class IosLiquidGlassPeekMenuItem {
             other.id == id &&
             other.title == title &&
             other.sfSymbol == sfSymbol &&
-            other.isDestructive == isDestructive);
+            other.isDestructive == isDestructive &&
+            other.iconColor == iconColor &&
+            other.dividerBefore == dividerBefore);
   }
 
   @override
-  int get hashCode => Object.hash(id, title, sfSymbol, isDestructive);
+  int get hashCode =>
+      Object.hash(id, title, sfSymbol, isDestructive, iconColor, dividerBefore);
 }
 
 /// Native iOS Liquid Glass peek context menu backed by `UIGlassEffect` (iOS 26+)
@@ -51,6 +60,8 @@ class IosLiquidGlassPeekMenu extends StatefulWidget {
   final double height;
   final double rowHeight;
   final double verticalPad;
+  final double anchorX;
+  final double cornerRadius;
   final bool isDark;
   final bool needsScroll;
   final double dragFade;
@@ -64,6 +75,8 @@ class IosLiquidGlassPeekMenu extends StatefulWidget {
     required this.height,
     this.rowHeight = 42.0,
     this.verticalPad = 6.0,
+    this.anchorX = 0.25,
+    this.cornerRadius = 26.0,
     required this.isDark,
     this.needsScroll = false,
     this.dragFade = 1.0,
@@ -88,6 +101,8 @@ class _IosLiquidGlassPeekMenuState extends State<IosLiquidGlassPeekMenu> {
       'needsScroll': widget.needsScroll,
       'rowHeight': widget.rowHeight,
       'verticalPad': widget.verticalPad,
+      'anchorX': widget.anchorX,
+      'cornerRadius': widget.cornerRadius,
       'items': widget.items.map((e) => e.toMap()).toList(),
     };
   }
@@ -123,6 +138,8 @@ class _IosLiquidGlassPeekMenuState extends State<IosLiquidGlassPeekMenu> {
         oldWidget.needsScroll != widget.needsScroll ||
         oldWidget.rowHeight != widget.rowHeight ||
         oldWidget.verticalPad != widget.verticalPad ||
+        oldWidget.anchorX != widget.anchorX ||
+        oldWidget.cornerRadius != widget.cornerRadius ||
         !listEquals(oldWidget.items, widget.items)) {
       unawaited(_channel?.invokeMethod('updateState', _buildStateParams()));
     }
@@ -131,7 +148,7 @@ class _IosLiquidGlassPeekMenuState extends State<IosLiquidGlassPeekMenu> {
         (widget.dragFade == 0.0 && _lastSentFade != 0.0)) {
       _lastSentFade = widget.dragFade;
       unawaited(
-        _channel?.invokeMethod('setDragFade', {'fade': widget.dragFade}),
+        channel?.invokeMethod('setDragFade', {'fade': widget.dragFade}),
       );
     }
     if (widget.isClosing && !_sentClose) {
@@ -146,6 +163,8 @@ class _IosLiquidGlassPeekMenuState extends State<IosLiquidGlassPeekMenu> {
     _channel = null;
     super.dispose();
   }
+
+  MethodChannel? get channel => _channel;
 
   @override
   Widget build(BuildContext context) {

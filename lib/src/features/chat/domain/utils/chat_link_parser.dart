@@ -95,6 +95,18 @@ class ChatLinkParser {
       );
     }
 
+    // Fast-path: plain messages without a dot cannot contain a domain or URL.
+    if (!trimmed.contains('.')) {
+      return ParsedMessageContent(
+        originalMessage: rawMessage,
+        extractedUrls: const [],
+        normalizedUrls: const [],
+        remainingText: rawMessage,
+        hasLinks: false,
+        isOnlyLinks: false,
+      );
+    }
+
     final extractedUrls = <String>[];
     final normalizedUrls = <String>[];
     final matches = _urlRegex.allMatches(rawMessage);

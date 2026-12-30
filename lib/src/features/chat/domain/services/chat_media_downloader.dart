@@ -48,7 +48,12 @@ bool _isImg(Uint8List b) {
       (b[0] == 0xFF && b[1] == 0xD8) ||
       (b[0] == 0x47 && b[1] == 0x49) ||
       (b[0] == 0x42 && b[1] == 0x4D) ||
-      (b.length >= 12 && b[0] == 0x52 && b[8] == 0x57);
+      (b.length >= 12 && b[0] == 0x52 && b[8] == 0x57) ||
+      (b.length >= 12 &&
+          b[4] == 0x66 &&
+          b[5] == 0x74 &&
+          b[6] == 0x79 &&
+          b[7] == 0x70); // HEIC/HEIF/AVIF
 }
 
 bool _isVid(Uint8List b) {
@@ -61,6 +66,7 @@ bool _isVid(Uint8List b) {
 
 // Background isolate. args = [tmpPath, outPath, secretKey, kind]
 bool _decryptValidate(List<String> a) {
+  File? staged;
   try {
     final raw = File(a[0]).readAsBytesSync();
     var out = E2eCryptoService.instance.decryptFileBytes(raw, a[2]);
@@ -76,12 +82,19 @@ bool _decryptValidate(List<String> a) {
         return false; // wrong key / corrupt
       }
     }
-    File(a[1]).writeAsBytesSync(out, flush: true);
+    final target = File(a[1]);
+    staged = File('${a[1]}.${DateTime.now().microsecondsSinceEpoch}.part');
+    staged.writeAsBytesSync(out, flush: true);
+    staged.renameSync(target.path);
+    staged = null;
     try {
       File(a[0]).deleteSync();
     } catch (_) {}
     return true;
   } catch (_) {
+    try {
+      staged?.deleteSync();
+    } catch (_) {}
     return false;
   }
 }
@@ -92,6 +105,21 @@ class ChatMediaDownloader {
 
   final Map<String, Future<String>> _inFlight = {};
 
+  static bool isGif({String? type, String? name, String? url}) {
+    final t = (type ?? '').toLowerCase().trim();
+    if (t == 'gif' || t == 'image/gif' || t == 'animation') return true;
+    if (t.contains('gif')) return true;
+    final cleanName = (name ?? '').toLowerCase().split('?').first.split('#').first;
+    if (cleanName.endsWith('.gif')) return true;
+    final lowerUrl = (url ?? '').toLowerCase().trim();
+    if (lowerUrl.isEmpty) return false;
+    final cleanUrlPath = lowerUrl.split('?').first.split('#').first;
+    return cleanUrlPath.endsWith('.gif') ||
+        lowerUrl.contains('.gif') ||
+        lowerUrl.contains('giphy.com') ||
+        lowerUrl.contains('tenor.com');
+  }
+
   static MediaKind kindOf({String? type, String? name, String? url}) {
     final t = (type ?? '').toLowerCase();
     final ext = (name?.isNotEmpty == true ? name! : url ?? '')
@@ -101,6 +129,7 @@ class ChatMediaDownloader {
         .last
         .toLowerCase();
     if (t.startsWith('image') ||
+        t == 'photo' ||
         ['jpg', 'jpeg', 'png', 'gif', 'webp', 'heic', 'heif', 'bmp']
             .contains(ext)) {
       return MediaKind.image;
@@ -112,7 +141,13 @@ class ChatMediaDownloader {
     return MediaKind.other;
   }
 
-  /// Returns the path of a decrypted local copy. Deduplicated per file.
+  String _dedupKey(String chatId, String mediaUrl) {
+    final clean = mediaUrl.split('?').first.split('#').first.trim();
+    final remote = _remoteUrl(clean);
+    return '$chatId|$remote';
+  }
+
+  /// Returns the path of a decrypted local copy. Deduplicated per canonical file.
   Future<String> fetch({
     required String mediaUrl,
     required String chatId,
@@ -120,7 +155,7 @@ class ChatMediaDownloader {
     required MediaKind kind,
     void Function(int got, int total)? onProgress,
   }) {
-    final key = '$chatId|$mediaUrl';
+    final key = _dedupKey(chatId, mediaUrl);
     return _inFlight[key] ??=
         _run(mediaUrl, chatId, fileName, kind, onProgress)
             .whenComplete(() => _inFlight.remove(key));
@@ -188,6 +223,10 @@ class ChatMediaDownloader {
           Directory('${docs.path}${Platform.pathSeparator}chat_attachments');
       await dir.create(recursive: true);
       final mediaKey = mediaUrl
+          .split('?')
+          .first
+          .split('#')
+          .first
           .split('/')
           .last
           .split('\\')

@@ -101,6 +101,9 @@ class SubscriptionService {
       fallbackAdConfig: current.adConfig,
       fallbackSource: current.subscriptionSource,
       fallbackFreeQuota: current.isPro ? null : current.callQuota,
+      fallbackActiveSubscription: current.isPro
+          ? current.activeSubscription
+          : null,
     );
     _emit(next);
     unawaited(_persist(next));
@@ -114,6 +117,9 @@ class SubscriptionService {
       fallbackAdConfig: current.adConfig,
       fallbackSource: current.subscriptionSource,
       fallbackFreeQuota: current.isPro ? null : current.callQuota,
+      fallbackActiveSubscription: current.isPro
+          ? current.activeSubscription
+          : null,
     );
     _emit(next);
     unawaited(_persist(next));

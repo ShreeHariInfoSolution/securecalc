@@ -13,9 +13,11 @@ import 'package:share_plus/share_plus.dart';
 import 'package:securecalc/src/core/config/app_preferences.dart';
 import 'package:securecalc/src/core/theme/app_theme.dart';
 import 'package:securecalc/src/core/utils/app_toast.dart';
+import 'package:securecalc/src/core/widgets/app_bottom_sheet.dart';
 import 'package:securecalc/src/core/widgets/shake_panic_wrapper.dart';
 import 'package:securecalc/src/features/subscription/domain/services/ad_manager_service.dart';
 import 'package:securecalc/src/features/subscription/domain/services/subscription_service.dart';
+import 'package:securecalc/src/features/subscription/presentation/pages/pro_paywall_sheet.dart';
 import 'package:securecalc/src/features/subscription/presentation/widgets/call_limit_dialog.dart';
 
 import '../../domain/entities/chat_conversation.dart';
@@ -40,11 +42,14 @@ import '../widgets/chat_composer.dart';
 import '../widgets/chat_media_viewer.dart';
 import '../widgets/chat_detail_header.dart';
 import '../widgets/chat_message_list.dart';
+import '../widgets/emoji_picker_sheet.dart';
 import '../widgets/message_actions_overlay.dart';
 import '../widgets/gif_picker_panel.dart';
 import '../widgets/sticker_picker_panel.dart';
 import '../widgets/forward_chat_selection_dialog.dart';
 import 'message_info_page.dart';
+import '../widgets/chat_theme/chat_theme_models.dart';
+import '../../../../core/config/shared_chat_theme.dart';
 import '../widgets/chat_wallpaper_widget.dart';
 import 'chat_info_page.dart';
 import 'chat_media_gallery_page.dart';
@@ -94,9 +99,47 @@ class _ChatDetailPageState extends State<ChatDetailPage>
   final ValueNotifier<double> _composerHeight = ValueNotifier<double>(58.0);
   String? _scrollTargetId;
   final GlobalKey _scrollTargetKey = GlobalKey();
+  final GlobalKey _searchBannerKey = GlobalKey();
+  final ChatScrollViewportTracker _scrollViewportTracker =
+      ChatScrollViewportTracker();
+  /// WhatsApp-style sticky date: updated by ChatMessageList to the date of the
+  /// top-most visible message as the user scrolls through history.
+  final ValueNotifier<DateTime?> _pinnedDate = ValueNotifier<DateTime?>(null);
+  /// Auto-hides the sticky date chip after a pause in scrolling (WhatsApp-style).
+  Timer? _pinnedDateHideTimer;
+  final ValueNotifier<bool> _pinnedDateVisible = ValueNotifier<bool>(false);
+
+  void _onStickyDateScrollStart() {
+    _pinnedDateHideTimer?.cancel();
+    if (_pinnedDate.value != null && !_pinnedDateVisible.value) {
+      _pinnedDateVisible.value = true;
+    }
+  }
+
+  void _onStickyDateScrollEnd() {
+    if (_pinnedDate.value == null) return;
+    if (!_pinnedDateVisible.value) {
+      _pinnedDateVisible.value = true;
+    }
+    _pinnedDateHideTimer?.cancel();
+    _pinnedDateHideTimer = Timer(const Duration(milliseconds: 3600), () {
+      if (mounted && _pinnedDateVisible.value) {
+        _pinnedDateVisible.value = false;
+      }
+    });
+  }
+  /// Reply-target cache: quoted messages that were not in the loaded window are
+  /// fetched lazily so replies to old images show their thumbnail firmly.
+  final Map<int, ChatMessage> _resolvedReplyTargets = {};
+  final Set<int> _attemptedReplyTargets = {};
+  int _scrollRequestGeneration = 0;
   String? _pendingScrollTargetId;
+  bool _isJumpingToMessage = false;
+  List<ChatMessage>? _lastAttachedMessages;
   Timer? _searchDebounceTimer;
   Timer? _metricsDebounceTimer;
+  Timer? _pendingScrollClearTimer;
+  Timer? _scrollSettleTimer;
   final Map<int, String> _groupMemberNames = {};
   final Set<String> _decryptingEditedMessageIds = <String>{};
   DateTime? _lastAttachmentTimestamp;
@@ -110,7 +153,7 @@ class _ChatDetailPageState extends State<ChatDetailPage>
   int _textSeq = 0;
   final Map<String, String> _failedErrorsByLocalId = <String, String>{};
   DateTime? _lastQueueErrorToastAt;
-  bool _showJumpToLatest = false;
+  final ValueNotifier<bool> _showJumpToLatest = ValueNotifier<bool>(false);
   int _newMessagesWhileAway = 0;
   final ValueNotifier<bool> _isPeerTyping = ValueNotifier(false);
   final ValueNotifier<bool> _isPeerOnline = ValueNotifier(false);
@@ -132,6 +175,7 @@ class _ChatDetailPageState extends State<ChatDetailPage>
   bool _didInitialJumpToMessage = false;
 
   String? _hiddenMsgId;
+  bool _isActionsOverlayVisible = false;
   late int _disappearType;
   late final int _initialUnreadCount;
   late bool _isBlocked;
@@ -148,33 +192,7 @@ class _ChatDetailPageState extends State<ChatDetailPage>
         if (!msg.timestamp.isAfter(baseTimestamp)) {
           final newTs = baseTimestamp.add(Duration(milliseconds: bumpMs));
           bumpMs += 10;
-          _messages[i] = ChatMessage(
-            id: msg.id,
-            senderId: msg.senderId,
-            content: msg.content,
-            timestamp: newTs,
-            type: msg.type,
-            mediaUrl: msg.mediaUrl,
-            fileName: msg.fileName,
-            isRead: msg.isRead,
-            isDelivered: msg.isDelivered,
-            status: msg.status,
-            deliveredAt: msg.deliveredAt,
-            isEdited: msg.isEdited,
-            isDeleted: msg.isDeleted,
-            isSaved: msg.isSaved,
-            isForwarded: msg.isForwarded,
-            disappearType: msg.disappearType,
-            expiresAt: msg.expiresAt,
-            updatedAt: msg.updatedAt,
-            reaction: msg.reaction,
-            replyToId: msg.replyToId,
-            msgType: msg.msgType,
-            callId: msg.callId,
-            callType: msg.callType,
-            callStatus: msg.callStatus,
-            callDuration: msg.callDuration,
-          );
+          _messages[i] = msg.copyWith(timestamp: newTs);
         }
       }
     }
@@ -208,6 +226,7 @@ class _ChatDetailPageState extends State<ChatDetailPage>
       ..hasMore = (() => _hasMorePages)
       ..onLoadOlder = _loadOlderMessages;
     unawaited(_warmAttachmentCache());
+    unawaited(EmojiPickerSheet.ensureLoaded());
     if (widget.conversation.isGroup) unawaited(_loadGroupMemberNames());
     unawaited(_resolvePeerProfileIfNeeded());
     _loadInitialMessages();
@@ -400,7 +419,8 @@ class _ChatDetailPageState extends State<ChatDetailPage>
             merged.status != m.status ||
             merged.allDelivered != m.allDelivered ||
             merged.deliveredAt != m.deliveredAt ||
-            merged.readAt != m.readAt) {
+            merged.readAt != m.readAt ||
+            merged.reaction != m.reaction) {
           changed = true;
         }
         if (seenIds.add(merged.id)) {
@@ -426,7 +446,10 @@ class _ChatDetailPageState extends State<ChatDetailPage>
 
 
   Future<void> _warmAttachmentCache() async {
-    await AttachmentCacheService.instance.warmUp();
+    await Future.wait([
+      AttachmentCacheService.instance.warmUp(),
+      MediaMetaStore.instance.warmUp(),
+    ]);
     // Rebuild once the persisted index is available so downloaded photo groups
     // are rendered immediately instead of being assembled again.
     if (mounted) setState(() {});
@@ -451,11 +474,13 @@ class _ChatDetailPageState extends State<ChatDetailPage>
         return message.copyWith(content: '');
       }
       final extractedBundle = extractBundleMarker(decryptedText);
+      final extractedAspect = extractMediaAspect(decryptedText);
       final isFwd = hasFwdMarker(decryptedText);
       return message.copyWith(
         content: stripMessageMarkers(decryptedText),
         bundleId: extractedBundle ?? message.bundleId,
         isForwarded: isFwd || message.isForwarded,
+        mediaAspectRatio: extractedAspect ?? message.mediaAspectRatio,
       );
     }).toList();
     if (changed) {
@@ -613,7 +638,7 @@ class _ChatDetailPageState extends State<ChatDetailPage>
   void _handleScrollChanged() {
     if (!_scrollController.hasClients) return;
     final show = _scrollController.position.pixels > 180;
-    if (show != _showJumpToLatest) setState(() => _showJumpToLatest = show);
+    if (show != _showJumpToLatest.value) _showJumpToLatest.value = show;
     if (!show) _newMessagesWhileAway = 0;
 
     if (_scrollController.position.userScrollDirection != ScrollDirection.idle) {
@@ -622,20 +647,45 @@ class _ChatDetailPageState extends State<ChatDetailPage>
     }
 
     // Trigger pagination when scrolling UP near top of chat history
-    if (_scrollController.position.pixels >=
-        _scrollController.position.maxScrollExtent - 250) {
+    if (!_isJumpingToMessage &&
+        _scrollController.position.pixels >=
+            _scrollController.position.maxScrollExtent - 250) {
       if (!_isLoadingMore && _hasMorePages && !_isLoadingMessages) {
         _loadOlderMessages();
       }
     }
   }
 
+  String? _replySenderLabel(ChatMessage? target) {
+    if (target == null) return null;
+    if (target.senderId == 'user') return 'You';
+    if (widget.conversation.isGroup) {
+      return _groupMemberNames[int.tryParse(target.senderId)] ?? 'Member';
+    }
+    return _chatName;
+  }
+
+  String? _replyPreviewText(ChatMessage? target) {
+    if (target == null) return null;
+    return target.isDeleted ? 'This message was deleted' : target.previewText;
+  }
+
   void _beginReply(ChatMessage message) {
-    if (int.tryParse(message.id) == null) return;
+    var target = message;
+    if (int.tryParse(target.id) == null) {
+      final mappedId = _pendingLocalToRealIdMap[target.id] ??
+          OutgoingAttachmentManager.instance.realIdFor(target.id);
+      if (mappedId != null && int.tryParse(mappedId) != null) {
+        target = target.copyWith(id: mappedId);
+      } else {
+        AppToast.show('Please wait a moment for the message to send');
+        return;
+      }
+    }
     HapticFeedback.selectionClick();
     setState(() {
       _editingMessage = null;
-      _replyingMessage = message;
+      _replyingMessage = target;
     });
     _inputFocusNode.requestFocus();
   }
@@ -927,6 +977,8 @@ class _ChatDetailPageState extends State<ChatDetailPage>
       isForwarded:
           serverMessage.forwardedFlag('chat_key_${serverMessage.chatHeadId}'),
       bundleId: serverMessage.bundleId('chat_key_${serverMessage.chatHeadId}'),
+      mediaAspectRatio:
+          serverMessage.mediaAspect('chat_key_${serverMessage.chatHeadId}'),
     );
     if (_isLoadingMessages) {
       _messagesReceivedWhileLoading[incoming.id] = incoming;
@@ -1025,7 +1077,7 @@ class _ChatDetailPageState extends State<ChatDetailPage>
     );
     if (dupIndex >= 0) {
       final old = _messages[dupIndex];
-      final mergedIncoming = incoming.copyWith(
+      final mergedIncoming = old.mergeOneWay(incoming).copyWith(
         isForwarded: incoming.isForwarded || old.isForwarded,
         bundleId: incoming.bundleId ?? old.bundleId,
       );
@@ -1580,9 +1632,12 @@ class _ChatDetailPageState extends State<ChatDetailPage>
       );
 
       if (mounted) {
+        debugPrint('[LOAD OLDER] server page=${res.page} got=${res.messages.length} '
+            'hasMore=${res.hasMore} ids=${res.messages.map((m) => m.id).take(6).toList()}');
         final existingById = {for (final m in _messages) m.id: m};
         for (final m in res.messages) {
-          existingById[m.id] = m;
+          final prev = existingById[m.id];
+          existingById[m.id] = prev != null ? prev.mergeOneWay(m) : m;
         }
         final merged = existingById.values.toList()..sort(_compareChatMessages);
 
@@ -1895,16 +1950,35 @@ class _ChatDetailPageState extends State<ChatDetailPage>
     if (data['message'] is Map) {
       data = Map<String, dynamic>.from(data['message'] as Map);
     }
-    final messageId = (data['id'] ?? data['message_id'])?.toString();
+    final rawId = (data['id'] ?? data['message_id'])?.toString();
+    if (rawId == null || !mounted) return;
+    final hasReactionField =
+        data.containsKey('chat_react') || data.containsKey('reaction');
+    if (!hasReactionField) return;
     final reaction = normalizeChatReaction(
       data['chat_react'] ?? data['reaction'],
     );
-    if (messageId == null || reaction == null || !mounted) return;
-    final index = _messages.indexWhere((message) => message.id == messageId);
+    final index = _messages.indexWhere(
+      (message) =>
+          message.id == rawId || _pendingLocalToRealIdMap[message.id] == rawId,
+    );
     if (index < 0) return;
+    final updated = _messages[index].copyWith(
+      reaction: reaction,
+      clearReaction: reaction == null,
+    );
     setState(() {
-      _messages[index] = _messages[index].copyWith(reaction: reaction);
+      _messages[index] = updated;
     });
+    unawaited(
+      LocalChatStorage.instance.saveMessage(
+        deviceId: widget.conversation.id,
+        peerName: _chatName,
+        message: updated,
+        markUnread: false,
+        peerUserId: widget.conversation.peerUserId,
+      ),
+    );
   }
 
   bool _isImageMsg(ChatMessage msg) {
@@ -2145,75 +2219,188 @@ class _ChatDetailPageState extends State<ChatDetailPage>
     _deleteMessage(msg);
   }
 
+  ChatThemeChromeColors _resolveChrome(bool isDark) {
+    return ChatThemeChromeColors.resolve(
+      chatId: widget.conversation.id,
+      backgroundUrl: widget.conversation.backgroundUrl,
+      isDark: isDark,
+    );
+  }
+
+  static const _months = [
+    'January', 'February', 'March', 'April', 'May', 'June',
+    'July', 'August', 'September', 'October', 'November', 'December',
+  ];
+  static const _weekdays = [
+    'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday',
+  ];
+
+  /// WhatsApp-style sticky label: Today / Yesterday / weekday name / day+month
+  /// / day+month+year.
+  String _compactDateLabel(DateTime ts) {
+    final local = ts.toLocal();
+    final now = DateTime.now();
+    final day = DateTime(local.year, local.month, local.day);
+    final today = DateTime(now.year, now.month, now.day);
+
+    if (day == today) return 'Today';
+    if (day == today.subtract(const Duration(days: 1))) return 'Yesterday';
+
+    final diffDays = today.difference(day).inDays;
+    // Within the current calendar week -> show the weekday name.
+    if (diffDays > 1 && diffDays < 7) {
+      return _weekdays[local.weekday - 1];
+    }
+
+    final month = _months[local.month - 1];
+    if (local.year == now.year) return '${local.day} $month';
+    return '${local.day} $month ${local.year}';
+  }
+
+  Widget _buildStickyDateChip(bool isDark, DateTime date) {
+    final chatTheme = SharedChatThemes.active.read(widget.conversation.id);
+    final pill = TimeHeader.pillBackground(isDark, theme: chatTheme);
+    final fg = TimeHeader.pillForeground(isDark, theme: chatTheme);
+    return Center(
+      // Key the chip on the label so AnimatedSwitcher slides the previous date
+      // out (upwards + fade) while the new date slides in — WhatsApp-style.
+      child: AnimatedSwitcher(
+        duration: const Duration(milliseconds: 260),
+        reverseDuration: const Duration(milliseconds: 200),
+        transitionBuilder: (child, animation) {
+          final slide = Tween<Offset>(
+            begin: const Offset(0, 0.55),
+            end: Offset.zero,
+          ).animate(
+            CurvedAnimation(parent: animation, curve: Curves.easeOutCubic),
+          );
+          final fade = CurvedAnimation(
+            parent: animation,
+            curve: Curves.easeInOut,
+          );
+          return FadeTransition(
+            opacity: fade,
+            child: SlideTransition(position: slide, child: child),
+          );
+        },
+        layoutBuilder: (currentChild, previousChildren) {
+          // Stack outgoing chip behind so the new one slides over the old.
+          return Stack(
+            alignment: Alignment.center,
+            children: [
+              ...previousChildren,
+              ?currentChild,
+            ],
+          );
+        },
+        child: Container(
+          key: ValueKey(_compactDateLabel(date)),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+          decoration: BoxDecoration(
+            color: pill,
+            borderRadius: BorderRadius.circular(14),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.14),
+                blurRadius: 8,
+                offset: const Offset(0, 2),
+              ),
+            ],
+          ),
+          child: Text(
+            _compactDateLabel(date),
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w700,
+              color: fg,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildSelectionHeader(bool isDark) {
     final topPadding = MediaQuery.paddingOf(context).top;
     final count = _selectedMessageIds.length;
     final selectableCount = _messages.where((m) => !m.isSystemMessage).length;
     final allSelected = count > 0 && count == selectableCount;
+    final chrome = _resolveChrome(isDark);
+    final useDark = chrome.useDarkChrome;
 
-    return Container(
-      padding: EdgeInsets.fromLTRB(16, topPadding + 10, 16, 12),
-      decoration: BoxDecoration(
-        color: isDark
-            ? const Color(0xF21C1C1E)
-            : Colors.white.withValues(alpha: 0.92),
-        border: Border(
-          bottom: BorderSide(
-            color: isDark ? Colors.white12 : Colors.black12,
-            width: 0.8,
+    return ClipRect(
+      child: BackdropFilter(
+        filter: ImageFilter.blur(sigmaX: 22, sigmaY: 22),
+        child: Container(
+          padding: EdgeInsets.fromLTRB(16, topPadding + 10, 16, 12),
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              stops: const [0.0, 0.55, 1.0],
+              colors: chrome.androidHeaderGradient,
+            ),
+            border: Border(
+              bottom: BorderSide(
+                color: chrome.headerBorderColor,
+                width: 0.8,
+              ),
+            ),
+          ),
+          child: Row(
+            children: [
+              GlassButton(
+                width: 36,
+                height: 36,
+                radius: 18,
+                isDark: useDark,
+                tintColor: chrome.glassButtonTint,
+                borderColor: chrome.glassButtonBorder,
+                onTap: _exitSelectionMode,
+                child: Center(
+                  child: Icon(
+                    CupertinoIcons.xmark,
+                    size: 18,
+                    color: chrome.headerForeground,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 14),
+              Text(
+                '$count Selected',
+                style: TextStyle(
+                  fontSize: 17,
+                  fontWeight: FontWeight.w700,
+                  color: chrome.headerForeground,
+                ),
+              ),
+              const Spacer(),
+              GestureDetector(
+                onTap: () {
+                  setState(() {
+                    if (allSelected) {
+                      _selectedMessageIds.clear();
+                    } else {
+                      _selectedMessageIds.addAll(
+                        _messages
+                            .where((m) => !m.isSystemMessage)
+                            .map((m) => m.id),
+                      );
+                    }
+                  });
+                },
+                child: Text(
+                  allSelected ? 'Deselect All' : 'Select All',
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w600,
+                    color: chrome.readableAccent,
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
-      ),
-      child: Row(
-        children: [
-          GlassButton(
-            width: 36,
-            height: 36,
-            radius: 18,
-            isDark: isDark,
-            onTap: _exitSelectionMode,
-            child: Center(
-              child: Icon(
-                CupertinoIcons.xmark,
-                size: 18,
-                color: isDark ? Colors.white : Colors.black,
-              ),
-            ),
-          ),
-          const SizedBox(width: 14),
-          Text(
-            '$count Selected',
-            style: TextStyle(
-              fontSize: 17,
-              fontWeight: FontWeight.w700,
-              color: isDark ? Colors.white : Colors.black,
-            ),
-          ),
-          const Spacer(),
-          GestureDetector(
-            onTap: () {
-              setState(() {
-                if (allSelected) {
-                  _selectedMessageIds.clear();
-                } else {
-                  _selectedMessageIds.addAll(
-                    _messages
-                        .where((m) => !m.isSystemMessage)
-                        .map((m) => m.id),
-                  );
-                }
-              });
-            },
-            child: Text(
-              allSelected ? 'Deselect All' : 'Select All',
-              style: const TextStyle(
-                fontSize: 15,
-                fontWeight: FontWeight.w600,
-                color: AppTheme.primaryColor,
-              ),
-            ),
-          ),
-        ],
       ),
     );
   }
@@ -2222,100 +2409,102 @@ class _ChatDetailPageState extends State<ChatDetailPage>
     final bottomPadding = MediaQuery.paddingOf(context).bottom;
     final count = _selectedMessageIds.length;
     final hasSelection = count > 0;
-    final redColor = isDark ? const Color(0xFFFF453A) : const Color(0xFFFF3B30);
+    final chrome = _resolveChrome(isDark);
+    final useDark = chrome.useDarkChrome;
+    final redColor = useDark ? const Color(0xFFFF453A) : const Color(0xFFFF3B30);
+    final disabledColor = useDark ? Colors.white30 : Colors.black26;
 
-    return Container(
-      padding: EdgeInsets.fromLTRB(
-        16,
-        12,
-        16,
-        math.max(12.0, bottomPadding + 6.0),
-      ),
-      decoration: BoxDecoration(
-        color: isDark
-            ? const Color(0xF21C1C1E)
-            : Colors.white.withValues(alpha: 0.95),
-        border: Border(
-          top: BorderSide(
-            color: isDark ? Colors.white12 : Colors.black12,
-            width: 0.8,
+    return ClipRect(
+      child: BackdropFilter(
+        filter: ImageFilter.blur(sigmaX: 22, sigmaY: 22),
+        child: Container(
+          padding: EdgeInsets.fromLTRB(
+            16,
+            12,
+            16,
+            math.max(12.0, bottomPadding + 6.0),
+          ),
+          decoration: BoxDecoration(
+            color: chrome.barSurfaceColor,
+            border: Border(
+              top: BorderSide(
+                color: chrome.headerBorderColor,
+                width: 0.8,
+              ),
+            ),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.08),
+                blurRadius: 10,
+                offset: const Offset(0, -2),
+              ),
+            ],
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              // Delete Button (Left - WhatsApp iOS Style)
+              InkWell(
+                onTap: hasSelection ? _deleteSelectedMessages : null,
+                borderRadius: BorderRadius.circular(20),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        CupertinoIcons.trash,
+                        size: 20,
+                        color: hasSelection ? redColor : disabledColor,
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        count > 0 ? 'Delete ($count)' : 'Delete',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w600,
+                          color: hasSelection ? redColor : disabledColor,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+
+              // Forward Button (Right - WhatsApp iOS Style)
+              InkWell(
+                onTap: hasSelection ? _openForwardDialog : null,
+                borderRadius: BorderRadius.circular(20),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.shortcut_rounded,
+                        size: 20,
+                        color: hasSelection
+                            ? chrome.readableAccent
+                            : disabledColor,
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        'Forward',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w600,
+                          color: hasSelection
+                              ? chrome.readableAccent
+                              : disabledColor,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.08),
-            blurRadius: 10,
-            offset: const Offset(0, -2),
-          ),
-        ],
-      ),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: [
-          // Delete Button (Left - WhatsApp iOS Style)
-          InkWell(
-            onTap: hasSelection ? _deleteSelectedMessages : null,
-            borderRadius: BorderRadius.circular(20),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    CupertinoIcons.trash,
-                    size: 20,
-                    color: hasSelection
-                        ? redColor
-                        : (isDark ? Colors.white30 : Colors.black26),
-                  ),
-                  const SizedBox(width: 6),
-                  Text(
-                    count > 0 ? 'Delete ($count)' : 'Delete',
-                    style: TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w600,
-                      color: hasSelection
-                          ? redColor
-                          : (isDark ? Colors.white30 : Colors.black26),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-
-          // Forward Button (Right - WhatsApp iOS Style)
-          InkWell(
-            onTap: hasSelection ? _openForwardDialog : null,
-            borderRadius: BorderRadius.circular(20),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    Icons.shortcut_rounded,
-                    size: 20,
-                    color: hasSelection
-                        ? AppTheme.primaryColor
-                        : (isDark ? Colors.white30 : Colors.black26),
-                  ),
-                  const SizedBox(width: 6),
-                  Text(
-                    'Forward',
-                    style: TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w600,
-                      color: hasSelection
-                          ? AppTheme.primaryColor
-                          : (isDark ? Colors.white30 : Colors.black26),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ],
       ),
     );
   }
@@ -2355,16 +2544,16 @@ class _ChatDetailPageState extends State<ChatDetailPage>
           : null,
       replyToId: message.replyToId,
       repliedMessage: replied,
-      replySender: replied == null
-          ? null
-          : replied.senderId == 'user'
-              ? 'You'
-              : widget.conversation.isGroup
-                  ? (_groupMemberNames[int.tryParse(replied.senderId)] ?? 'Member')
-                  : _chatName,
-      replyText: replied?.previewText,
+      replySender: _replySenderLabel(replied) ??
+          message.replySender ??
+          (message.replyToId != null ? 'Replied message' : null),
+      replyText: _replyPreviewText(replied) ??
+          message.replyPreview ??
+          (message.replyToId != null ? 'Tap to view original message' : null),
+      onResolveReplyTarget: _resolveReplyTarget,
       isForwarded: message.isForwarded,
       reactions: message.reaction == null ? null : [message.reaction!],
+      enableHero: false,
     );
   }
 
@@ -2374,15 +2563,21 @@ class _ChatDetailPageState extends State<ChatDetailPage>
     Size size, {
     bool reactionsOnly = false,
   }) async {
-    if (message.isDeleted) {
-      _enterSelectionMode(message);
+    final resolvedId = _pendingLocalToRealIdMap[message.id] ??
+        OutgoingAttachmentManager.instance.realIdFor(message.id) ??
+        message.id;
+    final resolvedMessage =
+        resolvedId != message.id ? message.copyWith(id: resolvedId) : message;
+
+    if (resolvedMessage.isDeleted) {
+      _enterSelectionMode(resolvedMessage);
       _deleteSelectedMessages();
       return;
     }
 
     final screenW = MediaQuery.sizeOf(context).width;
-    final isMine = message.senderId == 'user';
-    final messageId = int.tryParse(message.id);
+    final isMine = resolvedMessage.senderId == 'user';
+    final messageId = int.tryParse(resolvedMessage.id);
 
     // grid tiles report a small rect -> use a full-width row instead
     var rect = pos & size;
@@ -2390,15 +2585,15 @@ class _ChatDetailPageState extends State<ChatDetailPage>
       rect = Rect.fromLTWH(0, rect.top, screenW, rect.height);
     }
 
-    final isCall = message.type == 'call' ||
-        message.callStatus != null ||
-        message.callId != null ||
-        message.msgType == 'call';
-    final callVideo = (message.callType ?? '').toLowerCase() == 'video';
+    final isCall = resolvedMessage.type == 'call' ||
+        resolvedMessage.callStatus != null ||
+        resolvedMessage.callId != null ||
+        resolvedMessage.msgType == 'call';
+    final callVideo = (resolvedMessage.callType ?? '').toLowerCase() == 'video';
     final canEdit = isMine &&
         messageId != null &&
-        message.type == 'text' &&
-        DateTime.now().difference(message.timestamp).inMinutes < 15;
+        resolvedMessage.type == 'text' &&
+        DateTime.now().difference(resolvedMessage.timestamp).inMinutes < 15;
     final canDelete = messageId != null;
 
     final items = reactionsOnly
@@ -2406,203 +2601,251 @@ class _ChatDetailPageState extends State<ChatDetailPage>
         : <MessageMenuItem>[
             if (isCall)
               MessageMenuItem(
+                id: 'call_back',
                 icon: callVideo ? Icons.videocam_rounded : Icons.phone_rounded,
+                sfSymbol: callVideo ? 'video' : 'phone',
                 label: callVideo ? 'Video Call Back' : 'Call Back',
                 color: const Color(0xFF34C759),
                 onTap: callVideo ? _startVideoCall : _startVoiceCall,
               ),
             MessageMenuItem(
-                icon: Icons.reply_rounded,
-                label: 'Reply',
-                onTap: () => _beginReply(message)),
+              id: 'reply',
+              icon: Icons.reply_rounded,
+              sfSymbol: 'arrowshape.turn.up.left',
+              label: 'Reply',
+              onTap: () => _beginReply(resolvedMessage),
+            ),
             MessageMenuItem(
-                icon: Icons.shortcut_rounded,
-                label: 'Forward',
-                onTap: () => _enterSelectionMode(message)),
+              id: 'forward',
+              icon: Icons.shortcut_rounded,
+              sfSymbol: 'arrowshape.turn.up.right',
+              label: 'Forward',
+              onTap: () => _enterSelectionMode(resolvedMessage),
+            ),
             MessageMenuItem(
+              id: 'copy',
               icon: Icons.copy_rounded,
+              sfSymbol: 'doc.on.doc',
               label: 'Copy',
               onTap: () {
-                Clipboard.setData(ClipboardData(text: message.content));
+                Clipboard.setData(
+                  ClipboardData(text: resolvedMessage.content),
+                );
                 AppToast.show('Message copied');
               },
             ),
             MessageMenuItem(
-                icon: Icons.share_rounded,
-                label: 'Share',
-                onTap: () => _shareMessage(message)),
-            MessageMenuItem(
-                icon: Icons.info_outline_rounded,
-                label: 'Info',
-                onTap: () => _showMessageInfo(message)),
-            MessageMenuItem(
-              icon: message.reaction == 'star'
-                  ? Icons.star_rounded
-                  : Icons.star_outline_rounded,
-              label: message.reaction == 'star' ? 'Unstar' : 'Star',
-              color: message.reaction == 'star' ? Colors.amber : null,
-              onTap: () =>
-                  _reactToMessage(message, message.reaction == 'star' ? '' : 'star'),
+              id: 'share',
+              icon: Icons.share_rounded,
+              sfSymbol: 'square.and.arrow.up',
+              label: 'Share',
+              onTap: () => _shareMessage(resolvedMessage),
             ),
             MessageMenuItem(
-              icon: message.isSaved
+              id: 'info',
+              icon: Icons.info_outline_rounded,
+              sfSymbol: 'info.circle',
+              label: 'Info',
+              onTap: () => _showMessageInfo(resolvedMessage),
+            ),
+            MessageMenuItem(
+              id: 'star',
+              icon: resolvedMessage.reaction == 'star'
+                  ? Icons.star_rounded
+                  : Icons.star_outline_rounded,
+              sfSymbol:
+                  resolvedMessage.reaction == 'star' ? 'star.slash' : 'star',
+              label: resolvedMessage.reaction == 'star' ? 'Unstar' : 'Star',
+              color: resolvedMessage.reaction == 'star' ? Colors.amber : null,
+              onTap: () => _reactToMessage(
+                resolvedMessage,
+                resolvedMessage.reaction == 'star' ? '' : 'star',
+              ),
+            ),
+            MessageMenuItem(
+              id: 'save',
+              icon: resolvedMessage.isSaved
                   ? Icons.bookmark_rounded
                   : Icons.bookmark_border_rounded,
-              label: message.isSaved ? 'Unsave Message' : 'Save Message',
-              color: message.isSaved ? AppTheme.primaryColor : null,
-              onTap: () => _toggleSaveMessage(message),
+              sfSymbol:
+                  resolvedMessage.isSaved ? 'bookmark.slash' : 'bookmark',
+              label: resolvedMessage.isSaved ? 'Unsave Message' : 'Save Message',
+              color: resolvedMessage.isSaved ? AppTheme.primaryColor : null,
+              onTap: () => _toggleSaveMessage(resolvedMessage),
             ),
             if (canEdit)
               MessageMenuItem(
-                  icon: Icons.edit_outlined,
-                  label: 'Edit',
-                  onTap: () => _beginEditingMessage(message)),
+                id: 'edit',
+                icon: Icons.edit_outlined,
+                sfSymbol: 'pencil',
+                label: 'Edit',
+                onTap: () => _beginEditingMessage(resolvedMessage),
+              ),
             if (canDelete)
               MessageMenuItem(
+                id: 'delete',
                 icon: Icons.delete_outline_rounded,
+                sfSymbol: 'trash',
                 label: 'Delete',
                 color: Colors.redAccent,
+                dividerBefore: true,
                 onTap: () {
-                  _enterSelectionMode(message);
+                  _enterSelectionMode(resolvedMessage);
                   _deleteSelectedMessages();
                 },
               ),
           ];
 
-    setState(() => _hiddenMsgId = message.id); // hide the original bubble
-    await MessageActionsOverlay.show(
-      context,
-      bubbleRect: rect,
-      bubble: _overlayBubble(message, isMine),
-      isMine: isMine,
-      canReact: messageId != null,
-      emojis: const ['👍', '❤️', '😂', '😮', '😢', '🙏', '👻'],
-      currentReaction: message.reaction == 'star' ? null : message.reaction,
-      items: items,
-      onReact: (e) => _reactToMessage(message, e),
-      onMoreReactions: () => _showMoreReactions(message),
-    );
-    if (mounted) setState(() => _hiddenMsgId = null);
+    final currentReaction =
+        (resolvedMessage.reaction == null || resolvedMessage.reaction == 'star')
+            ? null
+            : normalizeEmojiText(resolvedMessage.reaction!);
+
+    if (!EmojiPickerSheet.isLoaded) {
+      await EmojiPickerSheet.ensureLoaded();
+      if (!mounted) return;
+    }
+
+    setState(() {
+      _hiddenMsgId = message.id; // hide the original bubble
+      _isActionsOverlayVisible = true; // hide floating header/banners/composer under overlay
+    });
+    try {
+      await MessageActionsOverlay.show(
+        context,
+        bubbleRect: rect,
+        bubble: _overlayBubble(resolvedMessage, isMine),
+        isMine: isMine,
+        canReact: messageId != null || widget.conversation.id.startsWith('local_'),
+        emojis: EmojiPickerSheet.getQuickReactions(),
+        currentReaction: currentReaction,
+        items: items,
+        onReact: (e) => _reactToMessage(resolvedMessage, e),
+        onMoreReactions: () => _showMoreReactions(resolvedMessage),
+      );
+    } finally {
+      if (mounted) {
+        setState(() {
+          _hiddenMsgId = null;
+          _isActionsOverlayVisible = false;
+        });
+      }
+    }
   }
 
   Future<void> _showMoreReactions(ChatMessage message) async {
-    const emojis = [
-      '😀',
-      '😃',
-      '😄',
-      '😁',
-      '😆',
-      '😅',
-      '😂',
-      '🙂',
-      '😊',
-      '😍',
-      '🥰',
-      '😘',
-      '😎',
-      '🤔',
-      '😮',
-      '😢',
-      '😭',
-      '😡',
-      '👍',
-      '👎',
-      '👏',
-      '🙌',
-      '🙏',
-      '❤️',
-      '🔥',
-      '🎉',
-      '💯',
-      '👻',
-      '🤝',
-      '💪',
-    ];
-    await showModalBottomSheet<void>(
-      context: context,
-      showDragHandle: true,
-      builder: (sheetContext) => SafeArea(
-        child: SizedBox(
-          height: 310,
-          child: GridView.builder(
-            padding: const EdgeInsets.all(16),
-            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-              crossAxisCount: 6,
-              mainAxisSpacing: 8,
-              crossAxisSpacing: 8,
-            ),
-            itemCount: emojis.length,
-            itemBuilder: (context, index) => InkWell(
-              borderRadius: BorderRadius.circular(14),
-              onTap: () {
-                Navigator.pop(sheetContext);
-                _reactToMessage(message, emojis[index]);
-              },
-              child: Center(
-                child: Text(
-                  emojis[index],
-                  style: const TextStyle(fontSize: 27),
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
+    final current = (message.reaction == null || message.reaction == 'star')
+        ? null
+        : normalizeEmojiText(message.reaction!);
+    final picked = await EmojiPickerSheet.show(
+      context,
+      currentReaction: current,
+      recordUsage: false,
     );
+    if (picked != null && mounted) {
+      unawaited(_reactToMessage(message, picked));
+    }
   }
 
   void _showMessageInfo(ChatMessage message) {
+    final conv =
+        LocalChatStorage.instance.getConversationSync(widget.conversation.id) ??
+            widget.conversation;
     MessageInfoPage.open(
       context,
       message: message,
-      conversation: widget.conversation,
+      conversation: conv,
     );
   }
 
   Future<void> _reactToMessage(ChatMessage message, String emoji) async {
-    final cleanEmoji = normalizeEmojiText(emoji);
-    final messageId = int.tryParse(message.id);
+    final resolvedId = _pendingLocalToRealIdMap[message.id] ??
+        OutgoingAttachmentManager.instance.realIdFor(message.id) ??
+        message.id;
+    final trimmed = emoji.trim();
+    final cleanEmoji = trimmed.isEmpty
+        ? ''
+        : (trimmed == 'star' ? 'star' : normalizeEmojiText(trimmed));
+    final newReaction = cleanEmoji.isEmpty ? null : cleanEmoji;
+
+    final messageId = int.tryParse(resolvedId);
+    final isLocalChat = widget.conversation.id.startsWith('local_');
+    if (messageId == null && !isLocalChat) {
+      if (mounted) {
+        AppToast.show('Still sending message… try again in a moment');
+      }
+      return;
+    }
+
+    final idx = _messages.indexWhere(
+      (item) =>
+          item.id == resolvedId ||
+          item.id == message.id ||
+          _pendingLocalToRealIdMap[item.id] == resolvedId,
+    );
+    final previousMsg = idx >= 0 ? _messages[idx] : message;
+    final updated = previousMsg.copyWith(
+      id: resolvedId,
+      reaction: newReaction,
+      clearReaction: newReaction == null,
+    );
+
+    if (mounted) {
+      setState(() {
+        if (idx >= 0) {
+          _messages[idx] = updated;
+        }
+      });
+    }
+    unawaited(
+      LocalChatStorage.instance.saveMessage(
+        deviceId: widget.conversation.id,
+        peerName: _chatName,
+        message: updated,
+        markUnread: false,
+        peerUserId: widget.conversation.peerUserId,
+      ),
+    );
+    if (newReaction != null && newReaction != 'star') {
+      unawaited(EmojiPickerSheet.recordRecent(newReaction));
+    }
+
     if (messageId == null) return;
+
     final saved = await ServerApiService.instance.reactMessageREST(
       messageId: messageId,
       chatReact: cleanEmoji,
     );
-    if (!saved) {
+    if (saved) {
+      SocketChatService.instance.reactMessage(
+        messageId: messageId,
+        chatReact: cleanEmoji,
+      );
+      return;
+    }
+
+    if (!isLocalChat) {
       if (mounted) {
+        setState(() {
+          final currentIdx =
+              _messages.indexWhere((item) => item.id == updated.id);
+          if (currentIdx >= 0 &&
+              _messages[currentIdx].reaction == updated.reaction) {
+            _messages[currentIdx] = previousMsg;
+          }
+        });
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('Reaction could not be saved.')),
         );
       }
-      return;
+      await LocalChatStorage.instance.saveMessage(
+        deviceId: widget.conversation.id,
+        peerName: _chatName,
+        message: previousMsg,
+        markUnread: false,
+        peerUserId: widget.conversation.peerUserId,
+      );
     }
-    final newReaction = emoji.isEmpty ? null : emoji;
-    final updated = ChatMessage(
-      id: message.id,
-      senderId: message.senderId,
-      content: message.content,
-      timestamp: message.timestamp,
-      type: message.type,
-      mediaUrl: message.mediaUrl,
-      fileName: message.fileName,
-      isRead: message.isRead,
-      isEdited: message.isEdited,
-      isDeleted: message.isDeleted,
-      reaction: newReaction,
-      replyToId: message.replyToId,
-    );
-    if (mounted) {
-      setState(() {
-        final index = _messages.indexWhere((item) => item.id == message.id);
-        if (index >= 0) _messages[index] = updated;
-      });
-    }
-    await LocalChatStorage.instance.saveMessage(
-      deviceId: widget.conversation.id,
-      peerName: _chatName,
-      message: updated,
-      markUnread: false,
-      peerUserId: widget.conversation.peerUserId,
-    );
   }
 
   static const Map<int, String> _disappearingLabels = {
@@ -2739,22 +2982,14 @@ class _ChatDetailPageState extends State<ChatDetailPage>
     final peerUserId = widget.conversation.peerUserId ?? int.tryParse(widget.conversation.id);
     if (peerUserId == null || peerUserId <= 0) return;
 
-    final confirm = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Block User'),
-        content: Text('Are you sure you want to block $_chatName? They will not be able to send you messages.'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('Block', style: TextStyle(color: Colors.redAccent)),
-          ),
-        ],
-      ),
+    final confirm = await AppBottomSheet.showConfirm(
+      context,
+      title: 'Block User',
+      message:
+          'Are you sure you want to block $_chatName? They will not be able to send you messages.',
+      confirmLabel: 'Block',
+      icon: CupertinoIcons.hand_raised_fill,
+      tone: AppSheetTone.destructive,
     );
 
     if (confirm != true) return;
@@ -2777,27 +3012,14 @@ class _ChatDetailPageState extends State<ChatDetailPage>
   }
 
   Future<void> _confirmClearChat() async {
-    final confirm = await showAdaptiveDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog.adaptive(
-        title: const Text('Clear chat?'),
-        content: Text(
+    final confirm = await AppBottomSheet.showConfirm(
+      context,
+      title: 'Clear chat?',
+      message:
           'Remove all messages in this chat with $_chatName? This action cannot be undone.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text(
-              'Clear chat',
-              style: TextStyle(color: Color(0xFFFF453A)),
-            ),
-          ),
-        ],
-      ),
+      confirmLabel: 'Clear chat',
+      icon: CupertinoIcons.trash_fill,
+      tone: AppSheetTone.destructive,
     );
 
     if (confirm != true) return;
@@ -2832,114 +3054,126 @@ class _ChatDetailPageState extends State<ChatDetailPage>
   }
 
   Widget _buildBlockedBanner(bool isDark) {
-    return Container(
-      padding: EdgeInsets.fromLTRB(16, 12, 16, MediaQuery.paddingOf(context).bottom + 12),
-      decoration: BoxDecoration(
-        color: isDark ? const Color(0xFF1C1C1E) : Colors.white,
-        border: Border(
-          top: BorderSide(
-            color: isDark ? Colors.white.withValues(alpha: 0.12) : Colors.black.withValues(alpha: 0.1),
-            width: 0.8,
+    final chrome = _resolveChrome(isDark);
+    final useDark = chrome.useDarkChrome;
+    return ClipRect(
+      child: BackdropFilter(
+        filter: ImageFilter.blur(sigmaX: 22, sigmaY: 22),
+        child: Container(
+          padding: EdgeInsets.fromLTRB(
+            16,
+            12,
+            16,
+            MediaQuery.paddingOf(context).bottom + 12,
           ),
-        ),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.1),
-            blurRadius: 10,
-            offset: const Offset(0, -2),
-          ),
-        ],
-      ),
-      child: SafeArea(
-        top: false,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(
-              'You have blocked this user.',
-              style: TextStyle(
-                fontSize: 13,
-                fontWeight: FontWeight.w500,
-                color: isDark ? Colors.white60 : Colors.black54,
+          decoration: BoxDecoration(
+            color: chrome.barSurfaceColor,
+            border: Border(
+              top: BorderSide(
+                color: chrome.headerBorderColor,
+                width: 0.8,
               ),
             ),
-            const SizedBox(height: 12),
-            Row(
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.1),
+                blurRadius: 10,
+                offset: const Offset(0, -2),
+              ),
+            ],
+          ),
+          child: SafeArea(
+            top: false,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
               children: [
-                Expanded(
-                  child: InkWell(
-                    onTap: _confirmClearChat,
-                    borderRadius: BorderRadius.circular(12),
-                    child: Container(
-                      height: 44,
-                      decoration: BoxDecoration(
-                        color: Colors.redAccent.withValues(alpha: 0.12),
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(
-                          color: Colors.redAccent.withValues(alpha: 0.3),
-                        ),
-                      ),
-                      child: const Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Icon(
-                            Icons.delete_sweep_outlined,
-                            size: 18,
-                            color: Colors.redAccent,
-                          ),
-                          SizedBox(width: 8),
-                          Text(
-                            'Clear Chat',
-                            style: TextStyle(
-                              fontSize: 14,
-                              fontWeight: FontWeight.w600,
-                              color: Colors.redAccent,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
+                Text(
+                  'You have blocked this user.',
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w500,
+                    color: useDark ? Colors.white60 : Colors.black54,
                   ),
                 ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: InkWell(
-                    onTap: _unblockCurrentPeer,
-                    borderRadius: BorderRadius.circular(12),
-                    child: Container(
-                      height: 44,
-                      decoration: BoxDecoration(
-                        color: AppTheme.primaryColor.withValues(alpha: 0.12),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: InkWell(
+                        onTap: _confirmClearChat,
                         borderRadius: BorderRadius.circular(12),
-                        border: Border.all(
-                          color: AppTheme.primaryColor.withValues(alpha: 0.4),
-                        ),
-                      ),
-                      child: const Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Icon(
-                            Icons.lock_open_rounded,
-                            size: 18,
-                            color: AppTheme.primaryColor,
-                          ),
-                          SizedBox(width: 8),
-                          Text(
-                            'Unblock',
-                            style: TextStyle(
-                              fontSize: 14,
-                              fontWeight: FontWeight.w600,
-                              color: AppTheme.primaryColor,
+                        child: Container(
+                          height: 44,
+                          decoration: BoxDecoration(
+                            color: Colors.redAccent.withValues(alpha: 0.12),
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(
+                              color: Colors.redAccent.withValues(alpha: 0.3),
                             ),
                           ),
-                        ],
+                          child: const Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Icon(
+                                Icons.delete_sweep_outlined,
+                                size: 18,
+                                color: Colors.redAccent,
+                              ),
+                              SizedBox(width: 8),
+                              Text(
+                                'Clear Chat',
+                                style: TextStyle(
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.w600,
+                                  color: Colors.redAccent,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
                       ),
                     ),
-                  ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: InkWell(
+                        onTap: _unblockCurrentPeer,
+                        borderRadius: BorderRadius.circular(12),
+                        child: Container(
+                          height: 44,
+                          decoration: BoxDecoration(
+                            color: chrome.bubbleColor.withValues(alpha: 0.14),
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(
+                              color: chrome.readableAccent.withValues(alpha: 0.45),
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Icon(
+                                Icons.lock_open_rounded,
+                                size: 18,
+                                color: chrome.readableAccent,
+                              ),
+                              const SizedBox(width: 8),
+                              Text(
+                                'Unblock',
+                                style: TextStyle(
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.w600,
+                                  color: chrome.readableAccent,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ],
             ),
-          ],
+          ),
         ),
       ),
     );
@@ -3342,8 +3576,9 @@ class _ChatDetailPageState extends State<ChatDetailPage>
 
     // Capture everything NOW; the input is cleared synchronously so rapid
     // taps can never double-send.
+    final replyTarget = _replyingMessage;
     final replyToId =
-        _replyingMessage == null ? null : int.tryParse(_replyingMessage!.id);
+        replyTarget == null ? null : int.tryParse(replyTarget.id);
 
     var ts = DateTime.now();
     if (_messages.isNotEmpty) {
@@ -3364,6 +3599,8 @@ class _ChatDetailPageState extends State<ChatDetailPage>
       isRead: false,
       clientId: localId,
       replyToId: replyToId,
+      replySender: _replySenderLabel(replyTarget),
+      replyPreview: _replyPreviewText(replyTarget),
     );
 
     _inputController.clear();
@@ -3520,9 +3757,10 @@ class _ChatDetailPageState extends State<ChatDetailPage>
                       ? 'Voice message'
                       : sendFileName);
 
-      final replyId = _replyingMessage == null
+      final replyTarget = _replyingMessage;
+      final replyId = replyTarget == null
           ? null
-          : int.tryParse(_replyingMessage!.id);
+          : int.tryParse(replyTarget.id);
 
       final localTimestamp = _nextLocalTimestamp();
       _lastAttachmentTimestamp = localTimestamp;
@@ -3541,6 +3779,8 @@ class _ChatDetailPageState extends State<ChatDetailPage>
         isDelivered: false,
         clientId: localMsgId,
         replyToId: replyId,
+        replySender: _replySenderLabel(replyTarget),
+        replyPreview: _replyPreviewText(replyTarget),
         bundleId: bundleId,
       );
 
@@ -3717,6 +3957,9 @@ class _ChatDetailPageState extends State<ChatDetailPage>
   Future<void> _sendSticker(StickerItem sticker) async {
     final ts = _nextLocalTimestamp();
     _lastAttachmentTimestamp = ts;
+    final replyTarget = _replyingMessage;
+    final replyId =
+        replyTarget == null ? null : int.tryParse(replyTarget.id);
     final localId = 'local_${DateTime.now().microsecondsSinceEpoch}_${_textSeq++}';
     final optimistic = ChatMessage(
       id: localId,
@@ -3728,10 +3971,14 @@ class _ChatDetailPageState extends State<ChatDetailPage>
       status: 'sending',
       isRead: false,
       clientId: localId,
+      replyToId: replyId,
+      replySender: _replySenderLabel(replyTarget),
+      replyPreview: _replyPreviewText(replyTarget),
     );
     if (mounted) {
       setState(() {
         _messages = [..._messages, optimistic];
+        _replyingMessage = null;
       });
       _scrollToBottom();
     }
@@ -3743,6 +3990,7 @@ class _ChatDetailPageState extends State<ChatDetailPage>
         text: sticker.id,
         fileType: 'sticker',
         filePath: sticker.id,
+        replyToId: replyId,
         localTimestamp: ts,
         localId: localId,
       ),
@@ -3754,8 +4002,9 @@ class _ChatDetailPageState extends State<ChatDetailPage>
     final peerName = _chatName;
     final peerUserId = widget.conversation.peerUserId;
     final secretKey = 'chat_key_$chatId';
+    final replyTarget = _replyingMessage;
     final replyId =
-        _replyingMessage == null ? null : int.tryParse(_replyingMessage!.id);
+        replyTarget == null ? null : int.tryParse(replyTarget.id);
     final ts = _nextLocalTimestamp();
     _lastAttachmentTimestamp = ts;
     final safeId = gif.id.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
@@ -3776,6 +4025,8 @@ class _ChatDetailPageState extends State<ChatDetailPage>
       isDelivered: false,
       clientId: localId,
       replyToId: replyId,
+      replySender: _replySenderLabel(replyTarget),
+      replyPreview: _replyPreviewText(replyTarget),
     );
 
     _pendingGifDownloads.add(localId);
@@ -3912,7 +4163,11 @@ class _ChatDetailPageState extends State<ChatDetailPage>
   void _handleCallStartError(Object e) {
     if (!mounted) return;
     if (e is CallException && e.isQuotaExceeded) {
-      CallLimitDialog.show(context, serverMessage: e.message);
+      CallLimitDialog.show(
+        context,
+        serverMessage: e.message,
+        onUpgradeTap: () => ProPaywallSheet.show(context),
+      );
     } else if (e is CallException && e.isCalleeQuotaExceeded) {
       AppToast.show(e.message, isError: true);
     } else {
@@ -3944,6 +4199,7 @@ class _ChatDetailPageState extends State<ChatDetailPage>
         CallLimitDialog.show(
           context,
           serverMessage: 'Your 15-minute free call limit has been reached.',
+          onUpgradeTap: () => ProPaywallSheet.show(context),
         ),
       );
       return;
@@ -4060,15 +4316,22 @@ class _ChatDetailPageState extends State<ChatDetailPage>
   double get _topInset {
     final safeTop = MediaQuery.paddingOf(context).top;
     const headerHeight = 56.0;
-    final searchHeight = _isSearchingMessages ? 56.0 : 0.0;
-    return safeTop + headerHeight + searchHeight + 12.0;
+    if (!_isSearchingMessages) {
+      return safeTop + headerHeight + 12.0;
+    }
+    final bannerBox =
+        _searchBannerKey.currentContext?.findRenderObject() as RenderBox?;
+    if (bannerBox != null && bannerBox.hasSize) {
+      return safeTop + 62.0 + bannerBox.size.height + 8.0;
+    }
+    return safeTop + headerHeight + 56.0 + 12.0;
   }
 
   double get _bottomInset {
     final kb = MediaQuery.viewInsetsOf(context).bottom;
     final composerSpace =
         _composerCtl.bottomSpace.value ?? _composerHeight.value;
-    final baseBottom = math.max(composerSpace, kb > 0 ? kb + 54.0 : 0.0);
+    final baseBottom = math.max(composerSpace, kb > 0 ? kb + 62.0 : 0.0);
     return baseBottom + 8.0;
   }
 
@@ -4085,110 +4348,382 @@ class _ChatDetailPageState extends State<ChatDetailPage>
     return _highlightedMessageId;
   }
 
+  double _computeCenterAlignment(double childHeight) {
+    final V = _scrollController.position.viewportDimension;
+    final T = _topInset;
+    final B = _bottomInset;
+    final visibleArea = (V - T - B).clamp(0.0, V);
+    final denom = V - childHeight;
+    if (denom.abs() < 1.0) return 0.5;
+
+    if (childHeight >= visibleArea) {
+      if (childHeight >= V) return 1.0;
+      return ((V - T - childHeight) / denom).clamp(0.0, 1.0);
+    }
+    return ((V + B - T - childHeight) / (2 * denom)).clamp(0.0, 1.0);
+  }
+
+  Future<void> _centerScrollTarget({
+    Duration duration = const Duration(milliseconds: 240),
+  }) async {
+    final ctx = _scrollTargetKey.currentContext;
+    if (ctx == null || !_scrollController.hasClients) return;
+    final box = ctx.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize) return;
+    final alignment = _computeCenterAlignment(box.size.height);
+    await Scrollable.ensureVisible(
+      ctx,
+      alignment: alignment,
+      duration: duration,
+      curve: Curves.easeOutCubic,
+    );
+  }
+
   void _scrollToMessage(int replyToId) =>
       _scrollToMessageId(replyToId.toString());
 
-  Future<void> _scrollToMessageId(String targetId) async {
-    // 1. Ensure message is loaded in memory
-    if (!_messages.any((m) => m.id == targetId)) {
-      AppToast.show('Finding message…');
-      int pagesLoaded = 0;
-      while (!_messages.any((m) => m.id == targetId) &&
-          _hasMorePages &&
-          pagesLoaded < 10) {
-        pagesLoaded++;
-        await _loadOlderMessages();
-      }
+  /// Lazily fetches a quoted (replied-to) message that isn't yet in the loaded
+  /// window so reply bubbles can display its thumbnail & preview text.
+  /// Intentionally NEVER mutates [_messages], so old quoted images never get
+  /// stranded at the end of the chat timeline or cause scroll jumps.
+  Future<ChatMessage?> _resolveReplyTarget(int replyToId) async {
+    final targetId = replyToId.toString();
+    final cached = _resolvedReplyTargets[replyToId];
+    if (cached != null) return cached;
+
+    final local = _messages.cast<ChatMessage?>().firstWhere(
+          (m) => m?.id == targetId,
+          orElse: () => null,
+        );
+    if (local != null) {
+      _resolvedReplyTargets[replyToId] = local;
+      return local;
     }
-
-    final index = _messages.indexWhere((m) => m.id == targetId);
-    if (index < 0) {
-      AppToast.show('Original message not found in history.');
-      return;
+    if (_attemptedReplyTargets.contains(replyToId)) {
+      return null;
     }
-    if (!_scrollController.hasClients) return;
+    _attemptedReplyTargets.add(replyToId);
 
-    // 2. Attach target key
-    setState(() {
-      _scrollTargetId = targetId;
-    });
-
-    // 3. Coarse Jump
-    final reversedIndex = (_messages.length - 1) - index;
-    final viewportHeight = _scrollController.position.viewportDimension;
-    final T = _topInset;
-    final B = _bottomInset;
-    final visibleCenter = (viewportHeight + B - T) / 2;
-    final centeredOffset = (reversedIndex * 78.0) - visibleCenter + 39.0;
-    final targetOffset = centeredOffset.clamp(
-      0.0,
-      _scrollController.position.maxScrollExtent,
-    );
-    _scrollController.jumpTo(targetOffset);
-
-    // 4. Retry until built & context exists
-    int retry = 0;
-    while (_scrollTargetKey.currentContext == null && retry < 20) {
-      retry++;
-      await WidgetsBinding.instance.endOfFrame;
-      if (_scrollTargetKey.currentContext != null) break;
-      final currentOffset = _scrollController.offset;
-      final nudge = (currentOffset + (targetOffset - currentOffset) * 0.5)
-          .clamp(0.0, _scrollController.position.maxScrollExtent);
-      _scrollController.jumpTo(nudge);
-      await Future.delayed(const Duration(milliseconds: 16));
-    }
-
-    // 5. Animate to exact position using Scrollable.ensureVisible
-    if (_scrollTargetKey.currentContext != null) {
-      final box =
-      _scrollTargetKey.currentContext!.findRenderObject() as RenderBox?;
-      final H = box?.size.height ?? 60.0;
-      final V = _scrollController.position.viewportDimension;
-      final T = _topInset;
-      final B = _bottomInset;
-      final visibleArea = V - T - B;
-
-      double alignment;
-      if (H >= visibleArea) {
-        alignment = (V - T - H) / (V - H);
-      } else {
-        alignment = (V + B - T - H) / (2 * (V - H));
-      }
-      alignment = alignment.clamp(0.0, 1.0);
-
-      await Scrollable.ensureVisible(
-        _scrollTargetKey.currentContext!,
-        alignment: alignment,
-        duration: const Duration(milliseconds: 300),
-        curve: Curves.easeOutCubic,
+    try {
+      final fetched = await ServerChatManager.instance.getMessage(
+        widget.conversation.id,
+        messageId: replyToId,
+        chatDisappearType: _disappearType,
       );
+      if (mounted && fetched != null) {
+        _resolvedReplyTargets[replyToId] = fetched;
+        return fetched;
+      }
+    } catch (e) {
+      debugPrint('[REPLY RESOLVE] getMessage error: $e');
+    }
+    return null;
+  }
 
-      // 6. Correct post-animation for images or layout shifts
-      await Future.delayed(const Duration(milliseconds: 250));
-      if (mounted && _scrollTargetKey.currentContext != null) {
-        await Scrollable.ensureVisible(
-          _scrollTargetKey.currentContext!,
-          alignment: alignment,
-          duration: const Duration(milliseconds: 100),
-          curve: Curves.easeOutCubic,
+  double _estimateMessageExtent(ChatMessage m, {ChatMessage? prev}) {
+    final bundleId = m.bundleId?.trim();
+    if (bundleId != null &&
+        bundleId.isNotEmpty &&
+        prev?.bundleId?.trim() == bundleId &&
+        (m.type == 'image' || m.type == 'video' || m.type == 'gif')) {
+      return 0.0;
+    }
+    if (m.senderId == 'system' || m.msgType == 'system') {
+      return 40.0;
+    }
+    final replyExtra = m.replyToId != null ? 46.0 : 0.0;
+    switch (m.type) {
+      case 'image':
+      case 'video':
+      case 'gif':
+        return 265.0 + replyExtra;
+      case 'location':
+      case 'live_location':
+        return 210.0 + replyExtra;
+      case 'sticker':
+        return 150.0 + replyExtra;
+      case 'audio':
+        return 76.0 + replyExtra;
+      case 'file':
+      case 'document':
+        return 88.0 + replyExtra;
+      case 'call':
+        return 68.0;
+      default:
+        final lineExtra = ((m.content.length / 42).floor() * 19.0).clamp(0.0, 120.0);
+        return 62.0 + lineExtra + replyExtra;
+    }
+  }
+
+  double _estimateRangeExtent(int fromInclusive, int toExclusive) {
+    final start = fromInclusive.clamp(0, _messages.length);
+    final end = toExclusive.clamp(0, _messages.length);
+    if (end <= start) return 0.0;
+    var sum = 0.0;
+    for (var i = start; i < end; i++) {
+      final prev = i > 0 ? _messages[i - 1] : null;
+      sum += _estimateMessageExtent(_messages[i], prev: prev);
+    }
+    return sum;
+  }
+
+  double _scrollTargetDriftPx() {
+    final ctx = _scrollTargetKey.currentContext;
+    if (ctx == null || !_scrollController.hasClients) return 0.0;
+    final box = ctx.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize) return 0.0;
+    final scrollBox =
+        _scrollController.position.context.notificationContext?.findRenderObject()
+            as RenderBox?;
+    if (scrollBox == null || !scrollBox.hasSize) return 0.0;
+    final targetTop = box.localToGlobal(Offset.zero, ancestor: scrollBox).dy;
+    final targetCenter = targetTop + box.size.height / 2;
+    final visibleCenter =
+        _topInset + ((_scrollController.position.viewportDimension - _topInset - _bottomInset) / 2);
+    return (targetCenter - visibleCenter).abs();
+  }
+
+  Future<void> _scrollToMessageId(String targetId) async {
+    debugPrint('[REPLY TAP] _scrollToMessageId target=$targetId '
+        'loadedCount=${_messages.length} hasMorePages=$_hasMorePages '
+        'page=$_currentPage inMemory=${_messages.any((m) => m.id == targetId)}');
+    final reqGen = ++_scrollRequestGeneration;
+    _scrollSettleTimer?.cancel();
+    _metricsDebounceTimer?.cancel();
+    _pendingScrollClearTimer?.cancel();
+    _isJumpingToMessage = true;
+    Timer? findingToastTimer;
+
+    try {
+      List<ChatMessage>? pendingMerged;
+      int? newPage;
+      int? newTotalPages;
+      bool? newHasMore;
+
+      // 1. If not in the contiguous loaded window, fetch in parallel batches
+      // using the SAME limit (20) as normal scroll pagination so pagination stays
+      // exact and disk persistence happens asynchronously after the jump starts.
+      if (!_messages.any((m) => m.id == targetId)) {
+        final targetInt = int.tryParse(targetId) ?? 0;
+        if (targetInt <= 0) {
+          AppToast.show('Original message not found in history.');
+          return;
+        }
+        findingToastTimer = Timer(const Duration(milliseconds: 220), () {
+          if (mounted && reqGen == _scrollRequestGeneration) {
+            AppToast.show('Finding message…');
+          }
+        });
+
+        // Wait if normal pagination is already mid-flight to avoid duplicate pages.
+        while (_isLoadingMore && mounted && reqGen == _scrollRequestGeneration) {
+          await Future<void>.delayed(const Duration(milliseconds: 30));
+        }
+        if (!mounted || reqGen != _scrollRequestGeneration) return;
+
+        if (!_messages.any((m) => m.id == targetId) && _hasMorePages) {
+          final startPage = _currentPage < 1 ? 1 : _currentPage + 1;
+          try {
+            final res = await ServerChatManager.instance.loadMessagesThroughMessage(
+              widget.conversation.id,
+              messageId: targetInt,
+              startPage: startPage,
+              limit: 20,
+              chatDisappearType: _disappearType,
+              knownTotalPages: _totalPages > 0 ? _totalPages : null,
+              persistAtEnd: false,
+            );
+            if (!mounted || reqGen != _scrollRequestGeneration) return;
+            if (res.messages.isNotEmpty) {
+              final existingById = {for (final m in _messages) m.id: m};
+              for (final m in res.messages) {
+                final prev = existingById[m.id];
+                existingById[m.id] = prev != null ? prev.mergeOneWay(m) : m;
+              }
+              pendingMerged = existingById.values.toList()
+                ..sort(_compareChatMessages);
+              newPage = res.page;
+              newTotalPages = res.totalPages;
+              newHasMore = res.hasMore;
+            }
+          } catch (e) {
+            debugPrint('[REPLY TAP] loadMessagesThroughMessage error: $e');
+          }
+        }
+      }
+
+      findingToastTimer?.cancel();
+      if (!mounted || reqGen != _scrollRequestGeneration) return;
+
+      final lookupList = pendingMerged ?? _messages;
+      final index = lookupList.indexWhere((m) => m.id == targetId);
+      debugPrint('[REPLY TAP] final lookup index=$index totalLoaded=${lookupList.length}');
+      if (index < 0) {
+        if (pendingMerged != null) {
+          final mergedToSave = pendingMerged;
+          setState(() {
+            _messages = mergedToSave;
+            _currentPage = newPage!;
+            _totalPages = newTotalPages!;
+            _hasMorePages = newHasMore!;
+          });
+          unawaited(
+            LocalChatStorage.instance.cacheMessages(
+              widget.conversation.id,
+              mergedToSave,
+              chatDisappearType: _disappearType,
+              keepReadSessionMessages: true,
+            ),
+          );
+        }
+        AppToast.show('Original message not found in history.');
+        return;
+      }
+      if (!_scrollController.hasClients) return;
+
+      // 2. Apply loaded messages + attach target key + highlight in ONE rebuild
+      _highlightTimer?.cancel();
+      setState(() {
+        if (pendingMerged != null) {
+          _messages = pendingMerged;
+          _currentPage = newPage!;
+          _totalPages = newTotalPages!;
+          _hasMorePages = newHasMore!;
+        }
+        _scrollTargetId = targetId;
+        _highlightedMessageId = targetId;
+        _pendingScrollTargetId = targetId;
+      });
+      if (pendingMerged != null) {
+        final mergedToSave = pendingMerged;
+        unawaited(
+          LocalChatStorage.instance.cacheMessages(
+            widget.conversation.id,
+            mergedToSave,
+            chatDisappearType: _disappearType,
+            keepReadSessionMessages: true,
+          ),
         );
       }
-    }
+      _highlightTimer = Timer(const Duration(milliseconds: 2200), () {
+        if (mounted && reqGen == _scrollRequestGeneration) {
+          setState(() {
+            _highlightedMessageId = null;
+            if (!_isSearchingMessages && _scrollTargetId == targetId) {
+              _scrollTargetId = null;
+            }
+          });
+        }
+      });
 
-    // 7. Highlight & store pending ID for keyboard metrics change
-    _highlightTimer?.cancel();
-    setState(() {
-      _highlightedMessageId = targetId;
-      _pendingScrollTargetId = targetId;
-    });
-    _highlightTimer = Timer(const Duration(milliseconds: 1600), () {
-      if (mounted) {
-        setState(() {
-          _highlightedMessageId = null;
-        });
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted || reqGen != _scrollRequestGeneration || !_scrollController.hasClients) {
+        return;
       }
-    });
+
+      // 3. Skip coarse jump if target is already mounted in or near the viewport
+      if (_scrollTargetKey.currentContext == null) {
+        final V = _scrollController.position.viewportDimension;
+        final T = _topInset;
+        final B = _bottomInset;
+        final visibleArea = math.max(0.0, V - T - B);
+        final maxScrollInitial = _scrollController.position.maxScrollExtent;
+
+        final prevForTarget = index > 0 ? _messages[index - 1] : null;
+        final targetOffset = index <= 2
+            ? maxScrollInitial
+            : ((_estimateRangeExtent(index + 1, _messages.length) +
+                        _estimateMessageExtent(_messages[index], prev: prevForTarget) * 0.5) -
+                    (visibleArea / 2))
+                .clamp(0.0, maxScrollInitial);
+        _scrollController.jumpTo(targetOffset);
+
+        // 4. Fast adaptive seek using estimated message heights (typically 1-3 frames)
+        int attempts = 0;
+        int lastDir = 0;
+        double damping = 1.0;
+        while (_scrollTargetKey.currentContext == null && attempts < 36) {
+          attempts++;
+          await WidgetsBinding.instance.endOfFrame;
+          if (!mounted || reqGen != _scrollRequestGeneration || !_scrollController.hasClients) {
+            return;
+          }
+          if (_scrollTargetKey.currentContext != null) break;
+
+          final currentOffset = _scrollController.offset;
+          final maxScroll = _scrollController.position.maxScrollExtent;
+          final minIdx = _scrollViewportTracker.minIndex;
+          final maxIdx = _scrollViewportTracker.maxIndex;
+          final viewportStep = math.max(160.0, V * 0.75);
+
+          double nextOffset = currentOffset;
+          int dir = 0;
+          if (minIdx != null && index < minIdx) {
+            dir = 1;
+            if (lastDir == -dir) damping *= 0.65;
+            if (index <= 2) {
+              nextOffset = maxScroll;
+            } else {
+              final est = _estimateRangeExtent(index, minIdx);
+              final step = math.max(viewportStep, est * damping);
+              nextOffset = (currentOffset + step).clamp(0.0, maxScroll);
+            }
+          } else if (maxIdx != null && index > maxIdx) {
+            dir = -1;
+            if (lastDir == -dir) damping *= 0.65;
+            final est = _estimateRangeExtent(maxIdx + 1, index + 1);
+            final step = math.max(viewportStep, est * damping);
+            nextOffset = (currentOffset - step).clamp(0.0, maxScroll);
+          } else {
+            break;
+          }
+          lastDir = dir;
+
+          if ((nextOffset - currentOffset).abs() < 1.0) break;
+          _scrollController.jumpTo(nextOffset);
+        }
+      }
+
+      // 5. Smooth animate to exact centered position using current viewport insets
+      if (_scrollTargetKey.currentContext != null) {
+        await _centerScrollTarget(duration: const Duration(milliseconds: 220));
+        if (!mounted || reqGen != _scrollRequestGeneration) return;
+
+        // 6. Lightweight drift check after async image sizing; only animates if > 6px off.
+        _scrollSettleTimer?.cancel();
+        _scrollSettleTimer = Timer(const Duration(milliseconds: 120), () {
+          if (!mounted || reqGen != _scrollRequestGeneration) {
+            return;
+          }
+          if (_scrollTargetKey.currentContext != null &&
+              _scrollTargetDriftPx() > 6.0) {
+            unawaited(
+              _centerScrollTarget(duration: const Duration(milliseconds: 100))
+                  .whenComplete(() {
+                if (reqGen == _scrollRequestGeneration) {
+                  _isJumpingToMessage = false;
+                  _pendingScrollTargetId = null;
+                }
+              }),
+            );
+          } else {
+            _isJumpingToMessage = false;
+            _pendingScrollTargetId = null;
+          }
+        });
+        return;
+      }
+      _isJumpingToMessage = false;
+      _pendingScrollTargetId = null;
+    } catch (_) {
+      if (reqGen == _scrollRequestGeneration) {
+        _isJumpingToMessage = false;
+        _pendingScrollTargetId = null;
+      }
+      rethrow;
+    } finally {
+      findingToastTimer?.cancel();
+    }
   }
 
   bool _isSearchingMessages = false;
@@ -4204,6 +4739,8 @@ class _ChatDetailPageState extends State<ChatDetailPage>
       _isSearchingMessages = !_isSearchingMessages;
       if (!_isSearchingMessages) {
         _searchGeneration++;
+        _searchDebounceTimer?.cancel();
+        _pendingScrollTargetId = null;
         _messageSearchController.clear();
         _searchResults = [];
         _currentSearchIndex = -1;
@@ -4297,8 +4834,14 @@ class _ChatDetailPageState extends State<ChatDetailPage>
   }
 
   Widget _buildInChatSearchBanner(bool isDark) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+    final chrome = _resolveChrome(isDark);
+    final useDark = chrome.useDarkChrome;
+    final mutedFg =
+        useDark ? const Color(0xFFEBEBF5).withValues(alpha: 0.72) : AppTheme.secondaryText(false);
+    return TextFieldTapRegion(
+      key: _searchBannerKey,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
       child: ClipRRect(
         borderRadius: BorderRadius.circular(18),
         child: BackdropFilter(
@@ -4306,17 +4849,15 @@ class _ChatDetailPageState extends State<ChatDetailPage>
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
             decoration: BoxDecoration(
-              color: isDark
-                  ? const Color(0xFF2C2C2E).withValues(alpha: 0.88)
-                  : Colors.white.withValues(alpha: 0.92),
+              color: chrome.barSurfaceColor,
               borderRadius: BorderRadius.circular(18),
               border: Border.all(
-                color: AppTheme.glassBorder(isDark),
+                color: chrome.glassButtonBorder,
                 width: 0.8,
               ),
               boxShadow: [
                 BoxShadow(
-                  color: Colors.black.withValues(alpha: isDark ? 0.3 : 0.06),
+                  color: Colors.black.withValues(alpha: useDark ? 0.3 : 0.06),
                   blurRadius: 8,
                   offset: const Offset(0, 2),
                 ),
@@ -4324,10 +4865,10 @@ class _ChatDetailPageState extends State<ChatDetailPage>
             ),
             child: Row(
               children: [
-                const Icon(
+                Icon(
                   CupertinoIcons.search,
                   size: 18,
-                  color: AppTheme.primaryColor,
+                  color: chrome.readableAccent,
                 ),
                 const SizedBox(width: 8),
                 Expanded(
@@ -4342,9 +4883,10 @@ class _ChatDetailPageState extends State<ChatDetailPage>
                     onSubmitted: (_) => _messageSearchFocusNode.unfocus(),
                     autocorrect: true,
                     enableSuggestions: true,
+                    cursorColor: chrome.readableAccent,
                     style: TextStyle(
                       fontSize: 15,
-                      color: AppTheme.primaryText(isDark),
+                      color: chrome.headerForeground,
                       letterSpacing: -0.2,
                     ),
                     decoration: InputDecoration(
@@ -4353,7 +4895,7 @@ class _ChatDetailPageState extends State<ChatDetailPage>
                       isDense: true,
                       contentPadding: EdgeInsets.zero,
                       hintStyle: TextStyle(
-                        color: AppTheme.secondaryText(isDark),
+                        color: mutedFg,
                         fontSize: 15,
                         letterSpacing: -0.2,
                       ),
@@ -4368,8 +4910,8 @@ class _ChatDetailPageState extends State<ChatDetailPage>
                     ),
                     decoration: BoxDecoration(
                       color: _searchResults.isEmpty
-                          ? (isDark ? Colors.white12 : Colors.black12)
-                          : AppTheme.primaryColor,
+                          ? (useDark ? Colors.white12 : Colors.black12)
+                          : chrome.bubbleColor,
                       borderRadius: BorderRadius.circular(10),
                     ),
                     child: Text(
@@ -4379,8 +4921,8 @@ class _ChatDetailPageState extends State<ChatDetailPage>
                       style: TextStyle(
                         fontSize: 11.5,
                         color: _searchResults.isEmpty
-                            ? AppTheme.secondaryText(isDark)
-                            : Colors.white,
+                            ? mutedFg
+                            : chrome.bubbleForeground,
                         fontWeight: FontWeight.bold,
                       ),
                     ),
@@ -4396,9 +4938,8 @@ class _ChatDetailPageState extends State<ChatDetailPage>
                         CupertinoIcons.chevron_up,
                         size: 18,
                         color: _searchResults.isEmpty
-                            ? AppTheme.secondaryText(isDark)
-                            .withValues(alpha: 0.4)
-                            : AppTheme.primaryColor,
+                            ? mutedFg.withValues(alpha: 0.4)
+                            : chrome.readableAccent,
                       ),
                     ),
                   ),
@@ -4412,9 +4953,8 @@ class _ChatDetailPageState extends State<ChatDetailPage>
                         CupertinoIcons.chevron_down,
                         size: 18,
                         color: _searchResults.isEmpty
-                            ? AppTheme.secondaryText(isDark)
-                            .withValues(alpha: 0.4)
-                            : AppTheme.primaryColor,
+                            ? mutedFg.withValues(alpha: 0.4)
+                            : chrome.readableAccent,
                       ),
                     ),
                   ),
@@ -4427,7 +4967,7 @@ class _ChatDetailPageState extends State<ChatDetailPage>
                     child: Icon(
                       CupertinoIcons.xmark_circle_fill,
                       size: 18,
-                      color: AppTheme.secondaryText(isDark),
+                      color: mutedFg,
                     ),
                   ),
                 ),
@@ -4436,6 +4976,7 @@ class _ChatDetailPageState extends State<ChatDetailPage>
           ),
         ),
       ),
+    ),
     );
   }
 
@@ -4512,54 +5053,51 @@ class _ChatDetailPageState extends State<ChatDetailPage>
     }
   }
 
+  String? get _activeScrollTargetId {
+    if (_isSearchingMessages &&
+        _searchResults.isNotEmpty &&
+        _currentSearchIndex >= 0 &&
+        _currentSearchIndex < _searchResults.length) {
+      return _searchResults[_currentSearchIndex].id;
+    }
+    return _pendingScrollTargetId;
+  }
+
   @override
   void didChangeMetrics() {
     super.didChangeMetrics();
-    if (_pendingScrollTargetId != null) {
+    final targetId = _activeScrollTargetId;
+    if (targetId != null) {
       _metricsDebounceTimer?.cancel();
-      _metricsDebounceTimer = Timer(const Duration(milliseconds: 100), () {
-        if (mounted && _pendingScrollTargetId != null) {
-          _recenterPendingScrollTarget();
+      _metricsDebounceTimer = Timer(const Duration(milliseconds: 110), () {
+        if (mounted) {
+          final currentTarget = _activeScrollTargetId;
+          if (currentTarget != null) {
+            unawaited(_recenterPendingScrollTarget(currentTarget));
+          }
         }
       });
+      if (!_isSearchingMessages) {
+        _pendingScrollClearTimer?.cancel();
+        _pendingScrollClearTimer = Timer(const Duration(milliseconds: 450), () {
+          if (mounted && !_isSearchingMessages) {
+            _pendingScrollTargetId = null;
+          }
+        });
+      }
     }
   }
 
-  Future<void> _recenterPendingScrollTarget() async {
-    final targetId = _pendingScrollTargetId ??
-        (_isSearchingMessages &&
-                _searchResults.isNotEmpty &&
-                _currentSearchIndex >= 0 &&
-                _currentSearchIndex < _searchResults.length
-            ? _searchResults[_currentSearchIndex].id
-            : null);
-    if (targetId == null) return;
-    if (_scrollTargetKey.currentContext != null) {
-      final box = _scrollTargetKey.currentContext!.findRenderObject() as RenderBox?;
-      if (box != null && box.hasSize) {
-        final H = box.size.height;
-        final V = _scrollController.position.viewportDimension;
-        final T = _topInset;
-        final B = _bottomInset;
-        final visibleArea = V - T - B;
-
-        double alignment;
-        if (H >= visibleArea) {
-          alignment = (V - T - H) / (V - H);
-        } else {
-          alignment = (V + B - T - H) / (2 * (V - H));
-        }
-        alignment = alignment.clamp(0.0, 1.0);
-
-        await Scrollable.ensureVisible(
-          _scrollTargetKey.currentContext!,
-          alignment: alignment,
-          duration: const Duration(milliseconds: 200),
-          curve: Curves.easeOutCubic,
-        );
-      }
+  Future<void> _recenterPendingScrollTarget(String targetId) async {
+    if (!mounted || !_scrollController.hasClients) return;
+    if (_scrollTargetId != targetId) {
+      setState(() {
+        _scrollTargetId = targetId;
+      });
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted) return;
     }
-    _pendingScrollTargetId = null;
+    await _centerScrollTarget(duration: const Duration(milliseconds: 180));
   }
 
   @override
@@ -4571,6 +5109,8 @@ class _ChatDetailPageState extends State<ChatDetailPage>
     );
     _searchDebounceTimer?.cancel();
     _metricsDebounceTimer?.cancel();
+    _pendingScrollClearTimer?.cancel();
+    _scrollSettleTimer?.cancel();
     _composerHeight.dispose();
     _inputController.removeListener(_onInputTextChanged);
     LocalChatStorage.instance.saveDraft(
@@ -4606,6 +5146,10 @@ class _ChatDetailPageState extends State<ChatDetailPage>
     _isPeerOnline.dispose();
     _isPeerTyping.dispose();
     _mediaCtl.dispose();
+    _pinnedDateHideTimer?.cancel();
+    _pinnedDate.dispose();
+    _pinnedDateVisible.dispose();
+    _showJumpToLatest.dispose();
     super.dispose();
   }
 
@@ -4615,7 +5159,10 @@ class _ChatDetailPageState extends State<ChatDetailPage>
     final isDark = theme.brightness == Brightness.dark;
 
     _mediaCtl.chatName = _chatName;
-    _mediaCtl.attach(_messages);
+    if (!identical(_lastAttachedMessages, _messages)) {
+      _lastAttachedMessages = _messages;
+      _mediaCtl.attach(_messages);
+    }
 
     return PopScope(
       canPop: !_composerCtl.isPanelOpen.value,
@@ -4636,9 +5183,12 @@ class _ChatDetailPageState extends State<ChatDetailPage>
           child: Scaffold(
           resizeToAvoidBottomInset: false,
           backgroundColor: AppTheme.chatCanvas(isDark),
-          body: ValueListenableBuilder<String>(
-            valueListenable: AppPreferences.chatWallpaperNotifier,
-            builder: (context, _, __) {
+          body: ListenableBuilder(
+            listenable: Listenable.merge([
+              AppPreferences.chatWallpaperNotifier,
+              SharedChatThemes.active.listen(widget.conversation.id),
+            ]),
+            builder: (context, _) {
               return ValueListenableBuilder<int>(
                 valueListenable: AppPreferences.chatBubbleColorNotifier,
                 builder: (context, _, __) {
@@ -4656,7 +5206,7 @@ class _ChatDetailPageState extends State<ChatDetailPage>
                             child: ChatWallpaperWidget(
                               chatId: widget.conversation.id,
                               isDark: isDark,
-                              backgroundUrl: widget.conversation.backgroundUrl,
+                              backgroundUrl: (liveConv ?? widget.conversation).backgroundUrl,
                             ),
                           ),
                           // Messages List (paints full screen behind header and composer)
@@ -4667,53 +5217,80 @@ class _ChatDetailPageState extends State<ChatDetailPage>
                                 return ListenableBuilder(
                                   listenable: Listenable.merge([_composerHeight, _composerCtl.bottomSpace]),
                                   builder: (context, _) {
-                                    final kb = MediaQuery.viewInsetsOf(context).bottom;
-                                    final composerSpace = _composerCtl.bottomSpace.value ?? _composerHeight.value;
-                                    final composerH = math.max(composerSpace, kb > 0 ? kb + 54.0 : 0.0);
-                                    return ChatMessageList(
-                                      messages: _messages,
-                                      hiddenMessageId: _hiddenMsgId,
-                                      isLoadingMessages: _isLoadingMessages,
-                                      isLoadingMore: _isLoadingMore,
-                                      isPeerTyping: isTyping,
-                                      showJumpToLatest: _showJumpToLatest,
-                                      newMessagesWhileAway: _newMessagesWhileAway,
-                                      historyError: _historyError,
-                                      scrollController: _scrollController,
-                                      conversation: widget.conversation,
-                                      groupMemberNames: _groupMemberNames,
-                                      chatName: _chatName,
-                                      chatAvatar: _chatAvatar,
-                                      onShowMessageActions: _showMessageActions,
-                                      onShowMessageInfo: _showMessageInfo,
-                                      onBeginReply: _beginReply,
-                                      onForwardMessage: _forwardSingleMessage,
-                                      onReactMessage: _reactSingleMessage,
-                                      onToggleStarMessage: _toggleStarSingleMessage,
-                                      onDeleteMessage: _deleteSingleMessage,
-                                      onTapReply: _scrollToMessage,
-                                      highlightedMessageId: _effectiveHighlightedMessageId,
-                                      searchQuery: _isSearchingMessages
-                                          ? _messageSearchController.text.trim()
-                                          : null,
-                                      decryptingMessageIds: _decryptingEditedMessageIds,
-                                      onJumpToLatest: _jumpToLatest,
-                                      onReloadMessages: _reloadMessages,
-                                      sessionStartTime: _sessionStartTime,
-                                      initialUnreadCount: _initialUnreadCount,
-                                      isSelectionMode: _isSelectionMode,
-                                      selectedMessageIds: _selectedMessageIds,
-                                      onToggleSelectMessage: _toggleSelectMessage,
-                                      onVoiceCallTap: _startVoiceCall,
-                                      onVideoCallTap: _startVideoCall,
-                                      onFailedTap: _showFailedActions,
-                                      onResendTap: _retryFailedMessage,
-                                      onDiscardFailedTap: _discardFailedMessage,
-                                      failedErrorBuilder: _failedErrorForMessage,
-                                      topInset: _topInset,
-                                      bottomInset: composerH + 8.0,
-                                      scrollTargetId: _scrollTargetId,
-                                      scrollTargetKey: _scrollTargetKey,
+                                    return NotificationListener<ScrollNotification>(
+                                      onNotification: (notification) {
+                                        if (notification.depth == 0 &&
+                                            notification.metrics.axis == Axis.vertical) {
+                                          if (notification is ScrollStartNotification) {
+                                            if (notification.dragDetails != null) {
+                                              _scrollRequestGeneration++;
+                                              _scrollSettleTimer?.cancel();
+                                              _metricsDebounceTimer?.cancel();
+                                              _pendingScrollClearTimer?.cancel();
+                                              _isJumpingToMessage = false;
+                                              _pendingScrollTargetId = null;
+                                              if (!_isSearchingMessages) {
+                                                _scrollTargetId = null;
+                                              }
+                                            }
+                                            // Show the sticky date while scrolling and
+                                            // cancel any pending auto-hide timer.
+                                            _onStickyDateScrollStart();
+                                          } else if (notification is ScrollEndNotification) {
+                                            _onStickyDateScrollEnd();
+                                          }
+                                        }
+                                        return false;
+                                      },
+                                      child: ChatMessageList(
+                                        messages: _messages,
+                                        hiddenMessageId: _hiddenMsgId,
+                                        isLoadingMessages: _isLoadingMessages,
+                                        isLoadingMore: _isLoadingMore,
+                                        isPeerTyping: isTyping,
+                                        showJumpToLatest: !_isActionsOverlayVisible,
+                                        showJumpToLatestListenable: _showJumpToLatest,
+                                        newMessagesWhileAway: _newMessagesWhileAway,
+                                        historyError: _historyError,
+                                        scrollController: _scrollController,
+                                        conversation: widget.conversation,
+                                        groupMemberNames: _groupMemberNames,
+                                        chatName: _chatName,
+                                        chatAvatar: _chatAvatar,
+                                        onShowMessageActions: _showMessageActions,
+                                        onShowMessageInfo: _showMessageInfo,
+                                        onBeginReply: _beginReply,
+                                        onForwardMessage: _forwardSingleMessage,
+                                        onReactMessage: _reactSingleMessage,
+                                        onToggleStarMessage: _toggleStarSingleMessage,
+                                        onDeleteMessage: _deleteSingleMessage,
+                                        onTapReply: _scrollToMessage,
+                                        onResolveReplyTarget: _resolveReplyTarget,
+                                        highlightedMessageId: _effectiveHighlightedMessageId,
+                                        searchQuery: _isSearchingMessages
+                                            ? _messageSearchController.text.trim()
+                                            : null,
+                                        decryptingMessageIds: _decryptingEditedMessageIds,
+                                        onJumpToLatest: _jumpToLatest,
+                                        onReloadMessages: _reloadMessages,
+                                        sessionStartTime: _sessionStartTime,
+                                        initialUnreadCount: _initialUnreadCount,
+                                        isSelectionMode: _isSelectionMode,
+                                        selectedMessageIds: _selectedMessageIds,
+                                        onToggleSelectMessage: _toggleSelectMessage,
+                                        onVoiceCallTap: _startVoiceCall,
+                                        onVideoCallTap: _startVideoCall,
+                                        onFailedTap: _showFailedActions,
+                                        onResendTap: _retryFailedMessage,
+                                        onDiscardFailedTap: _discardFailedMessage,
+                                        failedErrorBuilder: _failedErrorForMessage,
+                                        topInset: _topInset,
+                                        bottomInset: _bottomInset,
+                                        scrollTargetId: _scrollTargetId,
+                                        scrollTargetKey: _scrollTargetKey,
+                                        scrollViewportTracker: _scrollViewportTracker,
+                                        pinnedDate: _pinnedDate,
+                                      ),
                                     );
                                   },
                                 );
@@ -4726,27 +5303,71 @@ class _ChatDetailPageState extends State<ChatDetailPage>
                             top: 0,
                             left: 0,
                             right: 0,
-                            child: _isSelectionMode
-                                ? _buildSelectionHeader(isDark)
-                                : ChatDetailHeader(
-                              conversation: widget.conversation,
-                              chatName: _chatName,
-                              chatAvatar: _chatAvatar,
-                              isPeerOnline: _isPeerOnline,
-                              isPeerTyping: _isPeerTyping,
-                              isBlocked: _isBlocked || (liveConv?.isBlocked == true),
-                              onBlockTap: _blockCurrentPeer,
-                              onUnblockTap: _unblockCurrentPeer,
-                              onOpenChatInfo: _openChatInfo,
-                              onSearchMessages: _toggleMessageSearch,
-                              onVoiceCallTap: _startVoiceCall,
-                              onVideoCallTap: _startVideoCall,
-                              onOpenMediaGallery: _openMediaGallery,
-                              onOpenChatTheme: () => _openChatTheme(liveConv),
-                              onDisappearingMessages:
-                                  _showDisappearingMessagesPicker,
-                              onToggleMute: _toggleMuteCurrentChat,
-                              onClearChat: _confirmClearChat,
+                            child: Visibility.maintain(
+                              visible: !_isActionsOverlayVisible,
+                              child: _isSelectionMode
+                                  ? _buildSelectionHeader(isDark)
+                                  : ChatDetailHeader(
+                                conversation: widget.conversation,
+                                chatName: _chatName,
+                                chatAvatar: _chatAvatar,
+                                isPeerOnline: _isPeerOnline,
+                                isPeerTyping: _isPeerTyping,
+                                isBlocked: _isBlocked || (liveConv?.isBlocked == true),
+                                onBlockTap: _blockCurrentPeer,
+                                onUnblockTap: _unblockCurrentPeer,
+                                onOpenChatInfo: _openChatInfo,
+                                onSearchMessages: _toggleMessageSearch,
+                                onVoiceCallTap: _startVoiceCall,
+                                onVideoCallTap: _startVideoCall,
+                                onOpenMediaGallery: _openMediaGallery,
+                                onOpenChatTheme: !_isBlocked && (liveConv ?? widget.conversation).canEditTheme
+                                    ? () => _openChatTheme(liveConv)
+                                    : null,
+                                onDisappearingMessages:
+                                    _showDisappearingMessagesPicker,
+                                onToggleMute: _toggleMuteCurrentChat,
+                                onClearChat: _confirmClearChat,
+                              ),
+                            ),
+                          ),
+
+                          // WhatsApp-style sticky date chip pinned under the
+                          // header, following the top-most visible message.
+                          Positioned(
+                            top: MediaQuery.paddingOf(context).top + 64.0,
+                            left: 12,
+                            right: 12,
+                            child: RepaintBoundary(
+                              child: ValueListenableBuilder<bool>(
+                                valueListenable: _pinnedDateVisible,
+                                builder: (context, pinnedVisible, child) {
+                                  final showChip = !_isActionsOverlayVisible &&
+                                      !_isSelectionMode &&
+                                      pinnedVisible;
+                                  return AnimatedOpacity(
+                                    opacity: showChip ? 1.0 : 0.0,
+                                    duration: const Duration(milliseconds: 220),
+                                    curve: Curves.easeInOut,
+                                    child: IgnorePointer(
+                                      ignoring: !showChip,
+                                      child: child,
+                                    ),
+                                  );
+                                },
+                                child: ValueListenableBuilder<DateTime?>(
+                                  valueListenable: _pinnedDate,
+                                  builder: (context, date, _) {
+                                    if (date == null) {
+                                      return const SizedBox.shrink();
+                                    }
+                                    // Show the current date (incl. "Today" when
+                                    // at the latest) with a slide/fade transition
+                                    // on date change, like WhatsApp.
+                                    return _buildStickyDateChip(isDark, date);
+                                  },
+                                ),
+                              ),
                             ),
                           ),
 
@@ -4755,8 +5376,10 @@ class _ChatDetailPageState extends State<ChatDetailPage>
                               top: MediaQuery.paddingOf(context).top + 64.0,
                               left: 12,
                               right: 12,
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
+                              child: Visibility.maintain(
+                                visible: !_isActionsOverlayVisible,
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
                                 children: [
                                   ValueListenableBuilder<bool>(
                                     valueListenable: OutgoingMessageQueueService
@@ -4876,60 +5499,66 @@ class _ChatDetailPageState extends State<ChatDetailPage>
                                     },
                                   ),
                                   if (_disappearType != 0)
-                                    Center(
-                                      child: GestureDetector(
-                                        onTap: _showDisappearingMessagesPicker,
-                                        child: Container(
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 12,
-                                            vertical: 5,
-                                          ),
-                                          decoration: BoxDecoration(
-                                            color: (isDark
-                                                ? const Color(0xFF2C2C2E)
-                                                : Colors.white)
-                                                .withValues(alpha: 0.90),
-                                            borderRadius:
-                                                BorderRadius.circular(16),
-                                            border: Border.all(
-                                              color:
-                                                  AppTheme.glassBorder(isDark),
-                                              width: 0.8,
+                                    Builder(
+                                      builder: (context) {
+                                        final chrome = _resolveChrome(isDark);
+                                        return Center(
+                                          child: GestureDetector(
+                                            onTap:
+                                                _showDisappearingMessagesPicker,
+                                            child: Container(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                horizontal: 12,
+                                                vertical: 5,
+                                              ),
+                                              decoration: BoxDecoration(
+                                                color: chrome.barSurfaceColor,
+                                                borderRadius:
+                                                    BorderRadius.circular(16),
+                                                border: Border.all(
+                                                  color:
+                                                      chrome.glassButtonBorder,
+                                                  width: 0.8,
+                                                ),
+                                                boxShadow: [
+                                                  BoxShadow(
+                                                    color: Colors.black
+                                                        .withValues(alpha: 0.1),
+                                                    blurRadius: 6,
+                                                    offset: const Offset(0, 2),
+                                                  ),
+                                                ],
+                                              ),
+                                              child: Row(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  Icon(
+                                                    CupertinoIcons.timer,
+                                                    size: 13,
+                                                    color:
+                                                        chrome.readableAccent,
+                                                  ),
+                                                  const SizedBox(width: 5),
+                                                  Text(
+                                                    'Disappearing messages: ${_disappearingLabels[_disappearType] ?? ''}',
+                                                    style: TextStyle(
+                                                      fontSize: 12,
+                                                      fontWeight:
+                                                          FontWeight.w600,
+                                                      color: chrome
+                                                          .headerForeground,
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
                                             ),
-                                            boxShadow: [
-                                              BoxShadow(
-                                                color: Colors.black.withValues(
-                                                  alpha: 0.1,
-                                                ),
-                                                blurRadius: 6,
-                                                offset: const Offset(0, 2),
-                                              ),
-                                            ],
                                           ),
-                                          child: Row(
-                                            mainAxisSize: MainAxisSize.min,
-                                            children: [
-                                              const Icon(
-                                                CupertinoIcons.timer,
-                                                size: 13,
-                                                color: AppTheme.primaryColor,
-                                              ),
-                                              const SizedBox(width: 5),
-                                              Text(
-                                                'Disappearing messages: ${_disappearingLabels[_disappearType] ?? ''}',
-                                                style: TextStyle(
-                                                  fontSize: 12,
-                                                  fontWeight: FontWeight.w600,
-                                                  color: AppTheme.primaryText(
-                                                      isDark),
-                                                ),
-                                              ),
-                                            ],
-                                          ),
-                                        ),
-                                      ),
+                                        );
+                                      },
                                     ),
-                                ],
+                                  ],
+                                ),
                               ),
                             ),
 
@@ -4938,7 +5567,10 @@ class _ChatDetailPageState extends State<ChatDetailPage>
                               top: MediaQuery.paddingOf(context).top + 62.0,
                               left: 12,
                               right: 12,
-                              child: _buildInChatSearchBanner(isDark),
+                              child: Visibility.maintain(
+                                visible: !_isActionsOverlayVisible,
+                                child: _buildInChatSearchBanner(isDark),
+                              ),
                             ),
 
                           // Bottom Input Bar Composer / Selection Action Bar
@@ -4946,37 +5578,40 @@ class _ChatDetailPageState extends State<ChatDetailPage>
                             left: 0,
                             right: 0,
                             bottom: 0,
-                            child: _MeasureSize(
-                              onChange: (size) {
-                                if (_composerHeight.value != size.height) {
-                                  _composerHeight.value = size.height;
-                                }
-                              },
-                              child: _isSelectionMode
-                                  ? _buildSelectionBottomBar(isDark)
-                                  : ((_isBlocked || (liveConv?.isBlocked == true))
-                                  ? _buildBlockedBanner(isDark)
-                                  : ChatComposer(
-                                inputController: _inputController,
-                                inputFocusNode: _inputFocusNode,
-                                editingMessage: _editingMessage,
-                                replyingMessage: _replyingMessage,
-                                conversation: widget.conversation.copyWith(
-                                  disappearType: _disappearType,
-                                ),
-                                chatName: _chatName,
-                                groupMemberNames: _groupMemberNames,
-                                isSending: _isSending,
-                                onCancelEditing: _cancelEditingMessage,
-                                onCancelReply: _cancelReply,
-                                onTypingChanged: _onTypingChanged,
-                                onSendText: _sendMessage,
-                                onSendAttachment: _uploadAndSendAttachment,
-                                onSendSticker: _sendSticker,
-                                onSendGif: _sendGif,
-                                onDisappearingTap: _showDisappearingMessagesPicker,
-                                controller: _composerCtl,
-                              )),
+                            child: Visibility.maintain(
+                              visible: !_isActionsOverlayVisible,
+                              child: _MeasureSize(
+                                onChange: (size) {
+                                  if (_composerHeight.value != size.height) {
+                                    _composerHeight.value = size.height;
+                                  }
+                                },
+                                child: _isSelectionMode
+                                    ? _buildSelectionBottomBar(isDark)
+                                    : ((_isBlocked || (liveConv?.isBlocked == true))
+                                    ? _buildBlockedBanner(isDark)
+                                    : ChatComposer(
+                                  inputController: _inputController,
+                                  inputFocusNode: _inputFocusNode,
+                                  editingMessage: _editingMessage,
+                                  replyingMessage: _replyingMessage,
+                                  conversation: widget.conversation.copyWith(
+                                    disappearType: _disappearType,
+                                  ),
+                                  chatName: _chatName,
+                                  groupMemberNames: _groupMemberNames,
+                                  isSending: _isSending,
+                                  onCancelEditing: _cancelEditingMessage,
+                                  onCancelReply: _cancelReply,
+                                  onTypingChanged: _onTypingChanged,
+                                  onSendText: _sendMessage,
+                                  onSendAttachment: _uploadAndSendAttachment,
+                                  onSendSticker: _sendSticker,
+                                  onSendGif: _sendGif,
+                                  onDisappearingTap: _showDisappearingMessagesPicker,
+                                  controller: _composerCtl,
+                                )),
+                              ),
                             ),
                           ),
                         ],

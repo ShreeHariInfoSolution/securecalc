@@ -1,19 +1,31 @@
 import 'dart:math' as math;
 import 'dart:ui';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../domain/utils/emoji_normalizer.dart';
+import 'ios_liquid_glass_peek_menu.dart';
+import 'ios_liquid_glass_reaction_bar.dart';
+
 class MessageMenuItem {
+  final String? id;
   final IconData icon;
+  final String? sfSymbol;
   final String label;
   final VoidCallback onTap;
   final Color? color;
+  final bool dividerBefore;
+
   const MessageMenuItem({
+    this.id,
     required this.icon,
+    this.sfSymbol,
     required this.label,
     required this.onTap,
     this.color,
+    this.dividerBefore = false,
   });
 }
 
@@ -39,7 +51,7 @@ class MessageActionsOverlay {
       PageRouteBuilder<void>(
         opaque: false,
         transitionDuration: const Duration(milliseconds: 420),
-        reverseTransitionDuration: const Duration(milliseconds: 220),
+        reverseTransitionDuration: const Duration(milliseconds: 200),
         pageBuilder: (ctx, anim, _) => _OverlayBody(
           anim: anim,
           bubbleRect: bubbleRect,
@@ -53,13 +65,13 @@ class MessageActionsOverlay {
           currentReaction: currentReaction,
         ),
         // the body animates itself, so nothing (e.g. the blur) gets scaled
-        transitionsBuilder: (_, __, ___, child) => child,
+        transitionsBuilder: (_, _, _, child) => child,
       ),
     );
   }
 }
 
-class _OverlayBody extends StatelessWidget {
+class _OverlayBody extends StatefulWidget {
   final Animation<double> anim;
   final Rect bubbleRect;
   final Widget bubble;
@@ -83,23 +95,79 @@ class _OverlayBody extends StatelessWidget {
     required this.currentReaction,
   });
 
-  static const _barH = 52.0, _gap = 8.0, _rowH = 48.0, _menuW = 232.0, _edge = 12.0;
+  @override
+  State<_OverlayBody> createState() => _OverlayBodyState();
+}
+
+class _OverlayBodyState extends State<_OverlayBody> {
+  static const _barH = 52.0;
+  static const _gap = 8.0;
+  static const _rowH = 48.0;
+  static const _iosRowH = 44.0;
+  static const _iosVPad = 6.0;
+  static const _dividerExtraH = 9.0;
+  static const _menuW = 232.0;
+  static const _iosMenuW = 238.0;
+  static const _edge = 12.0;
+
+  bool _closing = false;
 
   Animation<double> _curve(double a, double b, Curve c) =>
-      anim.drive(CurveTween(curve: Interval(a, b, curve: c)));
+      widget.anim.drive(CurveTween(curve: Interval(a, b, curve: c)));
 
   void _close(BuildContext c, [VoidCallback? after]) {
+    if (_closing) return;
+    setState(() => _closing = true);
     Navigator.of(c).pop();
     if (after != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) => after());
     }
   }
 
-  Future<void> _pick(BuildContext c, String e) async {
+  Future<void> _pick(
+    BuildContext c,
+    String emoji,
+    String? normCurrent,
+  ) async {
     HapticFeedback.selectionClick();
-    await Future<void>.delayed(const Duration(milliseconds: 110)); // let the emoji pop
+    await Future<void>.delayed(
+      const Duration(milliseconds: 110),
+    ); // let the emoji pop
     if (c.mounted) {
-      _close(c, () => onReact(e == currentReaction ? '' : e));
+      _close(c, () => widget.onReact(emoji == normCurrent ? '' : emoji));
+    }
+  }
+
+  static String _defaultSfSymbolFor(String label) {
+    switch (label) {
+      case 'Call Back':
+        return 'phone';
+      case 'Video Call Back':
+        return 'video';
+      case 'Reply':
+        return 'arrowshape.turn.up.left';
+      case 'Forward':
+        return 'arrowshape.turn.up.right';
+      case 'Copy':
+        return 'doc.on.doc';
+      case 'Share':
+        return 'square.and.arrow.up';
+      case 'Info':
+        return 'info.circle';
+      case 'Star':
+        return 'star';
+      case 'Unstar':
+        return 'star.slash';
+      case 'Save Message':
+        return 'bookmark';
+      case 'Unsave Message':
+        return 'bookmark.slash';
+      case 'Edit':
+        return 'pencil';
+      case 'Delete':
+        return 'trash';
+      default:
+        return 'circle';
     }
   }
 
@@ -107,48 +175,111 @@ class _OverlayBody extends StatelessWidget {
   Widget build(BuildContext context) {
     final mq = MediaQuery.of(context);
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final hasMenu = items.isNotEmpty;
+    final useIosLiquidGlass =
+        !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
+    final hasMenu = widget.items.isNotEmpty;
+
+    final normEmojis =
+        widget.emojis.map(normalizeEmojiText).toList(growable: false);
+    final normCurrent =
+        widget.currentReaction == null || widget.currentReaction!.trim().isEmpty
+            ? null
+            : normalizeEmojiText(widget.currentReaction!.trim());
+
+    int dividerCount = 0;
+    for (int i = 1; i < widget.items.length; i++) {
+      if (widget.items[i].dividerBefore) {
+        dividerCount++;
+      }
+    }
 
     // ── layout maths ──
     final top = mq.padding.top + _edge;
     final bottom = mq.size.height - mq.padding.bottom - _edge;
-    final above = canReact ? _barH + _gap : 0.0;
-    final menuH = items.length * _rowH;
-    final below = hasMenu ? menuH + _gap : 0.0;
-    final maxBubbleH = math.max(60.0, bottom - top - above - below);
-    final bubbleH = math.min(bubbleRect.height, maxBubbleH);
+    final availableH = math.max(120.0, bottom - top);
+    final above = widget.canReact ? _barH + _gap : 0.0;
+
+    final double contentMenuH = !hasMenu
+        ? 0.0
+        : useIosLiquidGlass
+            ? (_iosVPad * 2 +
+                widget.items.length * _iosRowH +
+                dividerCount * _dividerExtraH)
+            : (widget.items.length * _rowH + dividerCount * _dividerExtraH);
+
+    final double minMenuReservation =
+        hasMenu ? math.min(contentMenuH, availableH * 0.48) + _gap : 0.0;
+    final double maxBubbleH =
+        math.max(60.0, availableH - above - minMenuReservation);
+    final double bubbleH = math.min(widget.bubbleRect.height, maxBubbleH);
+
+    final double maxMenuH = hasMenu
+        ? math.max(120.0, availableH - above - bubbleH - _gap)
+        : 0.0;
+    final double menuH = hasMenu ? math.min(contentMenuH, maxMenuH) : 0.0;
+    final bool needsScroll = hasMenu && contentMenuH > menuH + 0.5;
+    final double below = hasMenu ? menuH + _gap : 0.0;
+
     final totalH = above + bubbleH + below;
-    final desiredTop = bubbleRect.top - above;
+    final desiredTop = widget.bubbleRect.top - above;
     final finalTop =
         desiredTop.clamp(top, math.max(top, bottom - totalH)).toDouble();
     final dy = finalTop - desiredTop; // how far the whole stack must move
 
     // ── animations ──
-    final move = anim.drive(CurveTween(curve: Curves.easeOutCubic));
+    final move = widget.anim.drive(CurveTween(curve: Curves.easeOutCubic));
     final backdrop = _curve(0, .5, Curves.easeOut);
     final barScale = _curve(.05, .6, Curves.easeOutBack);
     final barFade = _curve(.05, .3, Curves.easeOut);
     final menuScale = _curve(.15, .75, Curves.easeOutBack);
     final menuFade = _curve(.15, .45, Curves.easeOut);
-    final lift = anim.drive(TweenSequence<double>([
-      TweenSequenceItem(
+    final lift = widget.anim.drive(
+      TweenSequence<double>([
+        TweenSequenceItem(
           tween: Tween(begin: 1.0, end: 1.035)
               .chain(CurveTween(curve: Curves.easeOut)),
-          weight: 35),
-      TweenSequenceItem(
+          weight: 35,
+        ),
+        TweenSequenceItem(
           tween: Tween(begin: 1.035, end: 1.0)
               .chain(CurveTween(curve: Curves.easeOutBack)),
-          weight: 65),
-    ]));
+          weight: 65,
+        ),
+      ]),
+    );
 
-    final side = isMine ? Alignment.centerRight : Alignment.centerLeft;
-    final barOrigin = isMine ? Alignment.bottomRight : Alignment.bottomLeft;
-    final menuOrigin = isMine ? Alignment.topRight : Alignment.topLeft;
+    final side = widget.isMine ? Alignment.centerRight : Alignment.centerLeft;
+    final barOrigin = widget.isMine ? Alignment.bottomRight : Alignment.bottomLeft;
+    final menuOrigin = widget.isMine ? Alignment.topRight : Alignment.topLeft;
+
+    final iosBarWidth = ((normEmojis.length + 1) * 42.0 + 18.0)
+        .clamp(180.0, math.max(180.0, mq.size.width - _edge * 2))
+        .toDouble();
+    final iosAnchorX = widget.isMine ? 0.85 : 0.15;
+
+    final iosMenuItems = useIosLiquidGlass && hasMenu
+        ? [
+            for (int i = 0; i < widget.items.length; i++)
+              IosLiquidGlassPeekMenuItem(
+                id: widget.items[i].id ?? 'item_$i',
+                title: widget.items[i].label,
+                sfSymbol: widget.items[i].sfSymbol ??
+                    _defaultSfSymbolFor(widget.items[i].label),
+                isDestructive: widget.items[i].color == Colors.redAccent ||
+                    widget.items[i].label == 'Delete',
+                iconColor: (widget.items[i].color != null &&
+                        widget.items[i].color != Colors.redAccent)
+                    ? widget.items[i].color
+                    : null,
+                dividerBefore: widget.items[i].dividerBefore,
+              ),
+          ]
+        : const <IosLiquidGlassPeekMenuItem>[];
 
     return Material(
       type: MaterialType.transparency,
       child: AnimatedBuilder(
-        animation: anim,
+        animation: widget.anim,
         builder: (context, _) {
           final shift = dy * move.value;
           return Stack(
@@ -165,7 +296,8 @@ class _OverlayBody extends StatelessWidget {
                     ),
                     child: ColoredBox(
                       color: Colors.black.withValues(
-                          alpha: (isDark ? 0.45 : 0.25) * backdrop.value),
+                        alpha: (isDark ? 0.45 : 0.25) * backdrop.value,
+                      ),
                     ),
                   ),
                 ),
@@ -173,9 +305,9 @@ class _OverlayBody extends StatelessWidget {
 
               // 2. the bubble, exactly where it was, lifting a little
               Positioned(
-                left: bubbleRect.left,
-                top: bubbleRect.top + shift,
-                width: bubbleRect.width,
+                left: widget.bubbleRect.left,
+                top: widget.bubbleRect.top + shift,
+                width: widget.bubbleRect.width,
                 height: bubbleH,
                 child: IgnorePointer(
                   child: Transform.scale(
@@ -186,44 +318,88 @@ class _OverlayBody extends StatelessWidget {
                         minHeight: 0,
                         maxHeight: double.infinity,
                         alignment: Alignment.topCenter,
-                        child: bubble,
+                        child: widget.bubble,
                       ),
                     ),
                   ),
                 ),
               ),
 
-              // 3. reaction bar (springs out of the bubble corner)
-              if (canReact)
+              // 3. reaction bar (native iOS Liquid Glass or Flutter glass fallback)
+              if (widget.canReact)
                 Positioned(
-                  top: bubbleRect.top - _barH - _gap + shift,
-                  left: isMine ? null : _edge,
-                  right: isMine ? _edge : null,
-                  child: FadeTransition(
-                    opacity: barFade,
-                    child: ScaleTransition(
-                      alignment: barOrigin,
-                      scale: barScale.drive(Tween(begin: 0.3, end: 1.0)),
-                      child: _bar(context, isDark),
-                    ),
-                  ),
+                  top: widget.bubbleRect.top - _barH - _gap + shift,
+                  left: widget.isMine ? null : _edge,
+                  right: widget.isMine ? _edge : null,
+                  child: useIosLiquidGlass
+                      ? IosLiquidGlassReactionBar(
+                          emojis: normEmojis,
+                          currentReaction: normCurrent,
+                          isDark: isDark,
+                          width: iosBarWidth,
+                          height: _barH,
+                          anchorX: iosAnchorX,
+                          isClosing: _closing,
+                          onEmojiSelected: (e) {
+                            final normalized = normalizeEmojiText(e);
+                            _close(
+                              context,
+                              () => widget.onReact(
+                                normalized == normCurrent ? '' : normalized,
+                              ),
+                            );
+                          },
+                          onMoreTap: () => _close(context, widget.onMore),
+                        )
+                      : FadeTransition(
+                          opacity: barFade,
+                          child: ScaleTransition(
+                            alignment: barOrigin,
+                            scale: barScale.drive(Tween(begin: 0.3, end: 1.0)),
+                            child: _bar(context, isDark, normEmojis, normCurrent),
+                          ),
+                        ),
                 ),
 
-              // 4. action menu
+              // 4. action menu (native iOS Liquid Glass or Flutter glass fallback)
               if (hasMenu)
                 Positioned(
-                  top: bubbleRect.top + bubbleH + _gap + shift,
-                  left: isMine ? null : 16,
-                  right: isMine ? 16 : null,
-                  width: _menuW,
-                  child: FadeTransition(
-                    opacity: menuFade,
-                    child: ScaleTransition(
-                      alignment: menuOrigin,
-                      scale: menuScale.drive(Tween(begin: 0.5, end: 1.0)),
-                      child: _menu(context, isDark),
-                    ),
-                  ),
+                  top: widget.bubbleRect.top + bubbleH + _gap + shift,
+                  left: widget.isMine ? null : 16,
+                  right: widget.isMine ? 16 : null,
+                  width: useIosLiquidGlass ? _iosMenuW : _menuW,
+                  height: useIosLiquidGlass
+                      ? menuH
+                      : (needsScroll ? menuH : null),
+                  child: useIosLiquidGlass
+                      ? IosLiquidGlassPeekMenu(
+                          items: iosMenuItems,
+                          width: _iosMenuW,
+                          height: menuH,
+                          rowHeight: _iosRowH,
+                          verticalPad: _iosVPad,
+                          anchorX: iosAnchorX,
+                          cornerRadius: 22.0,
+                          isDark: isDark,
+                          needsScroll: needsScroll,
+                          isClosing: _closing,
+                          onItemSelected: (selectedId) {
+                            final idx = iosMenuItems.indexWhere(
+                              (e) => e.id == selectedId,
+                            );
+                            if (idx >= 0 && idx < widget.items.length) {
+                              _close(context, widget.items[idx].onTap);
+                            }
+                          },
+                        )
+                      : FadeTransition(
+                          opacity: menuFade,
+                          child: ScaleTransition(
+                            alignment: menuOrigin,
+                            scale: menuScale.drive(Tween(begin: 0.5, end: 1.0)),
+                            child: _menu(context, isDark, needsScroll),
+                          ),
+                        ),
                 ),
             ],
           );
@@ -232,7 +408,7 @@ class _OverlayBody extends StatelessWidget {
     );
   }
 
-  // ───────────── reaction bar ─────────────
+  // ───────────── reaction bar (fallback) ─────────────
   Widget _pop(int i, Widget child) {
     final s = .12 + i * .045;
     return ScaleTransition(
@@ -241,7 +417,12 @@ class _OverlayBody extends StatelessWidget {
     );
   }
 
-  Widget _bar(BuildContext context, bool isDark) {
+  Widget _bar(
+    BuildContext context,
+    bool isDark,
+    List<String> normEmojis,
+    String? normCurrent,
+  ) {
     return DecoratedBox(
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(30),
@@ -266,35 +447,39 @@ class _OverlayBody extends StatelessWidget {
                   : Colors.white.withValues(alpha: 0.94),
               borderRadius: BorderRadius.circular(30),
               border: Border.all(
-                  color: isDark ? Colors.white12 : Colors.black12, width: 0.6),
+                color: isDark ? Colors.white12 : Colors.black12,
+                width: 0.6,
+              ),
             ),
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                for (int i = 0; i < emojis.length; i++)
+                for (int i = 0; i < normEmojis.length; i++)
                   _pop(
                     i,
                     _EmojiButton(
-                      emoji: emojis[i],
-                      selected: emojis[i] == currentReaction,
+                      emoji: normEmojis[i],
+                      selected: normEmojis[i] == normCurrent,
                       isDark: isDark,
-                      onTap: () => _pick(context, emojis[i]),
+                      onTap: () => _pick(context, normEmojis[i], normCurrent),
                     ),
                   ),
                 _pop(
-                  emojis.length,
+                  normEmojis.length,
                   GestureDetector(
                     behavior: HitTestBehavior.opaque,
                     onTap: () {
                       HapticFeedback.selectionClick();
-                      _close(context, onMore);
+                      _close(context, widget.onMore);
                     },
                     child: SizedBox(
                       width: 38,
                       height: 38,
-                      child: Icon(Icons.add_rounded,
-                          size: 26,
-                          color: isDark ? Colors.white60 : Colors.black45),
+                      child: Icon(
+                        Icons.add_rounded,
+                        size: 26,
+                        color: isDark ? Colors.white60 : Colors.black45,
+                      ),
                     ),
                   ),
                 ),
@@ -306,8 +491,22 @@ class _OverlayBody extends StatelessWidget {
     );
   }
 
-  // ───────────── menu ─────────────
-  Widget _menu(BuildContext context, bool isDark) {
+  // ───────────── menu (fallback) ─────────────
+  Widget _menu(BuildContext context, bool isDark, bool needsScroll) {
+    final column = Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (int i = 0; i < widget.items.length; i++)
+          _row(
+            context,
+            widget.items[i],
+            i == 0,
+            i == widget.items.length - 1,
+            isDark,
+          ),
+      ],
+    );
+
     return DecoratedBox(
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(18),
@@ -330,26 +529,41 @@ class _OverlayBody extends StatelessWidget {
                   : Colors.white.withValues(alpha: 0.94),
               borderRadius: BorderRadius.circular(18),
               border: Border.all(
-                  color: isDark ? Colors.white12 : Colors.black12, width: 0.6),
+                color: isDark ? Colors.white12 : Colors.black12,
+                width: 0.6,
+              ),
             ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                for (int i = 0; i < items.length; i++)
-                  _row(context, items[i], i == items.length - 1, isDark),
-              ],
-            ),
+            child: needsScroll
+                ? SingleChildScrollView(child: column)
+                : column,
           ),
         ),
       ),
     );
   }
 
-  Widget _row(BuildContext c, MessageMenuItem it, bool last, bool isDark) {
+  Widget _row(
+    BuildContext c,
+    MessageMenuItem it,
+    bool first,
+    bool last,
+    bool isDark,
+  ) {
     final col = it.color ?? (isDark ? Colors.white : Colors.black87);
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
+        if (!first && it.dividerBefore)
+          Container(
+            height: _dividerExtraH,
+            alignment: Alignment.center,
+            padding: const EdgeInsets.symmetric(horizontal: 14),
+            child: Divider(
+              height: 0.5,
+              thickness: 0.5,
+              color: isDark ? Colors.white24 : Colors.black12,
+            ),
+          ),
         InkWell(
           onTap: () {
             HapticFeedback.selectionClick();
@@ -432,7 +646,17 @@ class _EmojiButtonState extends State<_EmojiButton> {
                 ? (widget.isDark ? Colors.white24 : Colors.black12)
                 : Colors.transparent,
           ),
-          child: Text(widget.emoji, style: const TextStyle(fontSize: 26)),
+          child: Text(
+            widget.emoji,
+            style: const TextStyle(
+              fontSize: 26,
+              fontFamilyFallback: [
+                'Apple Color Emoji',
+                'Noto Color Emoji',
+                'Segoe UI Emoji',
+              ],
+            ),
+          ),
         ),
       ),
     );

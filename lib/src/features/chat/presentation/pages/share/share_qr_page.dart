@@ -14,6 +14,7 @@ import 'package:share_plus/share_plus.dart';
 import '../../../../../core/config/app_preferences.dart';
 import '../../../../../core/theme/app_theme.dart';
 import '../../../../../core/utils/app_toast.dart';
+import '../../../../../core/widgets/app_bottom_sheet.dart';
 import '../../../../../core/widgets/ios_avatar.dart';
 import '../../../domain/entities/chat_conversation.dart';
 import '../../../domain/entities/chat_message.dart';
@@ -444,23 +445,13 @@ class _ShareQrPageState extends State<ShareQrPage> {
   Future<void> _confirmAndResetInvite() async {
     final handler = widget.onResetInvite;
     if (handler == null || _isResettingInvite) return;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogCtx) => AlertDialog(
-        title: const Text('Reset QR Link?'),
-        content: const Text('Old QR codes and links stop working.'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogCtx, false),
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(dialogCtx, true),
-            style: TextButton.styleFrom(foregroundColor: Colors.redAccent),
-            child: const Text('Reset'),
-          ),
-        ],
-      ),
+    final confirmed = await AppBottomSheet.showConfirm(
+      context,
+      title: 'Reset QR Link?',
+      message: 'Old QR codes and links stop working.',
+      confirmLabel: 'Reset',
+      icon: CupertinoIcons.qrcode,
+      tone: AppSheetTone.destructive,
     );
     if (confirmed != true || !mounted) return;
 

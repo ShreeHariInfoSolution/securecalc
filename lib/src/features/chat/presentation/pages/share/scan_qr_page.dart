@@ -25,19 +25,32 @@ class ScanQrPage extends StatefulWidget {
 
 class _ScanQrPageState extends State<ScanQrPage>
     with SingleTickerProviderStateMixin, WidgetsBindingObserver {
-  final MobileScannerController _controller = MobileScannerController(
+  late final bool _isAndroid =
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+  late final MobileScannerController _controller = MobileScannerController(
     formats: const [BarcodeFormat.qrCode],
     detectionSpeed: DetectionSpeed.normal,
     detectionTimeoutMs: 250,
+    // On Android, request permission explicitly under isPickerActive before starting
+    // CameraX so the permission dialog never locks to Calculator or races start().
+    autoStart: !_isAndroid,
   );
   final ImagePicker _picker = ImagePicker();
 
   late final AnimationController _scanLineController;
   Timer? _feedbackTimer;
+  Completer<void>? _resumeCompleter;
 
   bool _handled = false;
   bool _scanSucceeded = false;
   bool _isAnalyzingImage = false;
+  bool _isRequestingPermission = false;
+  bool _isOpeningSettings = false;
+  bool _isStartingCamera = false;
+  bool _isOpeningMyQr = false;
+  bool _androidPermissionDenied = false;
+  bool _androidPermissionPermanentlyDenied = false;
+  bool _androidStartRetried = false;
   int _zoomStep = 0; // 0 => 1x, 1 => 1.5x, 2 => 2x
   String? _statusMessage;
   bool _statusIsError = false;
@@ -53,17 +66,226 @@ class _ScanQrPageState extends State<ScanQrPage>
       vsync: this,
       duration: const Duration(milliseconds: 2200),
     )..repeat(reverse: true);
+    if (_isAndroid) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && !_handled) {
+          unawaited(_initAndroidScanner());
+        }
+      });
+    }
+  }
+
+  Future<void> _initAndroidScanner() async {
+    if (!_isAndroid || !mounted || _handled) return;
+    final status = await Permission.camera.status;
+    if (!mounted || _handled) return;
+    if (status.isGranted || status.isLimited) {
+      setState(() {
+        _androidPermissionDenied = false;
+        _androidPermissionPermanentlyDenied = false;
+      });
+      await _waitForResumedIfNeeded();
+      await _startAndroidCamera();
+      return;
+    }
+    await _requestAndroidCameraPermission();
+  }
+
+  Future<void> _requestAndroidCameraPermission() async {
+    if (!_isAndroid || !mounted || _handled || _isRequestingPermission) return;
+    _isRequestingPermission = true;
+    AppPreferences.isPickerActive = true;
+    try {
+      final status = await Permission.camera.request();
+      if (!mounted || _handled) return;
+      if (status.isGranted || status.isLimited) {
+        setState(() {
+          _androidPermissionDenied = false;
+          _androidPermissionPermanentlyDenied = false;
+        });
+      } else {
+        setState(() {
+          _androidPermissionDenied = true;
+          _androidPermissionPermanentlyDenied = status.isPermanentlyDenied;
+        });
+        return;
+      }
+    } catch (e) {
+      debugPrint('[SCAN QR PERMISSION ERROR] $e');
+      if (mounted) {
+        setState(() {
+          _androidPermissionDenied = true;
+          _androidPermissionPermanentlyDenied = false;
+        });
+      }
+      return;
+    } finally {
+      _isRequestingPermission = false;
+      AppPreferences.isPickerActive = false;
+    }
+
+    // Wait for MainActivity to finish resuming after the system permission dialog
+    // closes before binding CameraX preview + SurfaceProducer.
+    await _waitForResumedIfNeeded();
+    if (mounted && !_handled) {
+      await _startAndroidCamera();
+    }
+  }
+
+  Future<void> _waitForResumedIfNeeded() async {
+    if (!_isAndroid || !mounted || _handled) return;
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    if (lifecycle != null && lifecycle != AppLifecycleState.resumed) {
+      final completer = Completer<void>();
+      _resumeCompleter = completer;
+      try {
+        await completer.future.timeout(const Duration(milliseconds: 800));
+      } catch (_) {
+        // Proceed after timeout so camera never stays stuck waiting forever.
+      } finally {
+        if (identical(_resumeCompleter, completer)) {
+          _resumeCompleter = null;
+        }
+      }
+    }
+    if (!mounted || _handled) return;
+    final nextFrame = Completer<void>();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!nextFrame.isCompleted) nextFrame.complete();
+    });
+    await nextFrame.future;
+  }
+
+  Future<void> _startAndroidCamera() async {
+    if (!_isAndroid ||
+        !mounted ||
+        _handled ||
+        _isStartingCamera ||
+        _isRequestingPermission ||
+        _isOpeningSettings ||
+        _isAnalyzingImage ||
+        _isOpeningMyQr ||
+        _androidPermissionDenied) {
+      return;
+    }
+    if (_controller.value.isRunning || _controller.value.isStarting) {
+      return;
+    }
+
+    _isStartingCamera = true;
+    try {
+      await _controller.start();
+      if (!mounted || _handled) return;
+      final state = _controller.value;
+      if (state.isRunning && state.error == null) {
+        _androidStartRetried = false;
+        return;
+      }
+      if (state.error?.errorCode == MobileScannerErrorCode.permissionDenied) {
+        final permStatus = await Permission.camera.status;
+        if (!mounted || _handled) return;
+        setState(() {
+          _androidPermissionDenied = true;
+          _androidPermissionPermanentlyDenied = permStatus.isPermanentlyDenied;
+        });
+        return;
+      }
+      if (!_androidStartRetried && state.error != null) {
+        _androidStartRetried = true;
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        if (!mounted || _handled) return;
+        try {
+          await _controller.stop();
+        } catch (_) {}
+        await _controller.start();
+        if (_controller.value.isRunning && _controller.value.error == null) {
+          _androidStartRetried = false;
+        }
+      }
+    } catch (e) {
+      debugPrint('[SCAN QR START ERROR] $e');
+      if (!_androidStartRetried && mounted && !_handled) {
+        _androidStartRetried = true;
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        if (!mounted || _handled) return;
+        try {
+          await _controller.stop();
+        } catch (_) {}
+        try {
+          await _controller.start();
+          if (_controller.value.isRunning && _controller.value.error == null) {
+            _androidStartRetried = false;
+          }
+        } catch (retryError) {
+          debugPrint('[SCAN QR RETRY ERROR] $retryError');
+        }
+      }
+    } finally {
+      _isStartingCamera = false;
+    }
+  }
+
+  Future<bool> _openCameraSettings() async {
+    if (!_isAndroid) {
+      return openAppSettings();
+    }
+    _isOpeningSettings = true;
+    AppPreferences.isPickerActive = true;
+    final opened = await openAppSettings();
+    if (!opened) {
+      _isOpeningSettings = false;
+      AppPreferences.isPickerActive = false;
+    }
+    return opened;
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (_handled) return;
+    if (!_isAndroid) {
+      switch (state) {
+        case AppLifecycleState.resumed:
+          if (!_controller.value.isRunning && !_controller.value.isStarting) {
+            unawaited(_controller.start());
+          }
+        case AppLifecycleState.inactive:
+          if (_controller.value.hasCameraPermission &&
+              _controller.value.isRunning) {
+            unawaited(_controller.stop());
+          }
+        case AppLifecycleState.paused:
+        case AppLifecycleState.hidden:
+        case AppLifecycleState.detached:
+          break;
+      }
+      return;
+    }
+
     switch (state) {
       case AppLifecycleState.resumed:
-        if (!_controller.value.isRunning && !_controller.value.isStarting) {
-          unawaited(_controller.start());
+        if (_resumeCompleter != null && !_resumeCompleter!.isCompleted) {
+          _resumeCompleter!.complete();
+        }
+        if (_isOpeningSettings) {
+          _isOpeningSettings = false;
+          AppPreferences.isPickerActive = false;
+          unawaited(_initAndroidScanner());
+          return;
+        }
+        if (_isRequestingPermission || _isAnalyzingImage || _isOpeningMyQr) {
+          return;
+        }
+        if (!_androidPermissionDenied &&
+            !_controller.value.isRunning &&
+            !_controller.value.isStarting) {
+          unawaited(_startAndroidCamera());
         }
       case AppLifecycleState.inactive:
+        if (_isRequestingPermission ||
+            _isOpeningSettings ||
+            AppPreferences.isPickerActive) {
+          return;
+        }
         if (_controller.value.hasCameraPermission &&
             _controller.value.isRunning) {
           unawaited(_controller.stop());
@@ -78,6 +300,12 @@ class _ScanQrPageState extends State<ScanQrPage>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    if (_resumeCompleter != null && !_resumeCompleter!.isCompleted) {
+      _resumeCompleter!.complete();
+    }
+    if (_isAndroid && (_isRequestingPermission || _isOpeningSettings)) {
+      AppPreferences.isPickerActive = false;
+    }
     _feedbackTimer?.cancel();
     _scanLineController.dispose();
     _controller.dispose();
@@ -201,6 +429,9 @@ class _ScanQrPageState extends State<ScanQrPage>
       if (mounted) {
         setState(() => _isAnalyzingImage = false);
       }
+      if (_isAndroid && mounted && !_handled && !_androidPermissionDenied) {
+        unawaited(_startAndroidCamera());
+      }
     }
   }
 
@@ -218,8 +449,12 @@ class _ScanQrPageState extends State<ScanQrPage>
     final userId = ServerApiService.instance.currentUserId;
     if (userId == null || _handled) return;
     HapticFeedback.selectionClick();
+    _isOpeningMyQr = true;
     await _controller.stop();
-    if (!mounted) return;
+    if (!mounted) {
+      _isOpeningMyQr = false;
+      return;
+    }
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => ShareQrPage(
@@ -230,8 +465,13 @@ class _ScanQrPageState extends State<ScanQrPage>
         ),
       ),
     );
+    _isOpeningMyQr = false;
     if (mounted && !_handled) {
-      unawaited(_controller.start());
+      if (_isAndroid) {
+        unawaited(_startAndroidCamera());
+      } else {
+        unawaited(_controller.start());
+      }
     }
   }
 
@@ -278,7 +518,13 @@ class _ScanQrPageState extends State<ScanQrPage>
                   errorBuilder: (_, error) => _ScannerErrorView(
                     error: error,
                     onPickPhoto: _pickAndAnalyzePhoto,
-                    onOpenSettings: openAppSettings,
+                    onOpenSettings: _openCameraSettings,
+                    onRetryPermission: _isAndroid &&
+                            error.errorCode ==
+                                MobileScannerErrorCode.permissionDenied &&
+                            !_androidPermissionPermanentlyDenied
+                        ? _requestAndroidCameraPermission
+                        : null,
                   ),
                   overlayBuilder: (_, previewConstraints) {
                     final r = _computeScanWindow(previewConstraints.biggest);
@@ -289,6 +535,20 @@ class _ScanQrPageState extends State<ScanQrPage>
                     );
                   },
                 ),
+
+                if (_isAndroid && _androidPermissionDenied)
+                  Positioned.fill(
+                    child: _ScannerErrorView(
+                      error: const MobileScannerException(
+                        errorCode: MobileScannerErrorCode.permissionDenied,
+                      ),
+                      onPickPhoto: _pickAndAnalyzePhoto,
+                      onOpenSettings: _openCameraSettings,
+                      onRetryPermission: !_androidPermissionPermanentlyDenied
+                          ? _requestAndroidCameraPermission
+                          : null,
+                    ),
+                  ),
 
                 // Top Frosted Glass Header
                 Positioned(
@@ -981,11 +1241,13 @@ class _ScannerErrorView extends StatelessWidget {
   final MobileScannerException error;
   final VoidCallback onPickPhoto;
   final Future<bool> Function() onOpenSettings;
+  final VoidCallback? onRetryPermission;
 
   const _ScannerErrorView({
     required this.error,
     required this.onPickPhoto,
     required this.onOpenSettings,
+    this.onRetryPermission,
   });
 
   @override
@@ -1050,7 +1312,9 @@ class _ScannerErrorView extends StatelessWidget {
               const SizedBox(height: 8),
               Text(
                 isPermissionDenied
-                    ? 'Allow camera access in Settings to scan SecureCalc profile QR codes, or import a QR screenshot from Photos.'
+                    ? (onRetryPermission != null
+                        ? 'Allow camera access to scan SecureCalc profile QR codes, or import a QR screenshot from Photos.'
+                        : 'Allow camera access in Settings to scan SecureCalc profile QR codes, or import a QR screenshot from Photos.')
                     : 'The camera could not be started (${error.errorCode.name}). You can still scan a QR code from your photo library.',
                 textAlign: TextAlign.center,
                 style: TextStyle(
@@ -1060,7 +1324,29 @@ class _ScannerErrorView extends StatelessWidget {
                 ),
               ),
               const SizedBox(height: 20),
-              if (isPermissionDenied) ...[
+              if (isPermissionDenied && onRetryPermission != null) ...[
+                SizedBox(
+                  width: double.infinity,
+                  height: 46,
+                  child: ElevatedButton.icon(
+                    onPressed: onRetryPermission,
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: AppTheme.primaryColor,
+                      foregroundColor: Colors.white,
+                      elevation: 0,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                    ),
+                    icon: const Icon(CupertinoIcons.camera_fill, size: 18),
+                    label: const Text(
+                      'Allow Camera',
+                      style: TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 10),
+              ] else if (isPermissionDenied) ...[
                 SizedBox(
                   width: double.infinity,
                   height: 46,

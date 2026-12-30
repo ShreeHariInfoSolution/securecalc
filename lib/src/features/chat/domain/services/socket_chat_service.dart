@@ -191,6 +191,12 @@ class SocketChatService {
         _emitOnlineIfForeground();
         return;
       }
+      if (currentSocketToken == token &&
+          (forceForCall || CallService.instance.state != CallState.idle)) {
+        debugPrint('[SOCKET] Reconnecting existing socket immediately for active call...');
+        _socket!.connect();
+        return;
+      }
       debugPrint(
         '[SOCKET] Token changed or socket inactive. Reconnecting socket for active user...',
       );
@@ -203,9 +209,11 @@ class SocketChatService {
       'http://synqerp.com:3000',
       IO.OptionBuilder()
           .setTransports(['websocket', 'polling'])
-          .setAuth({'token': token})
+          .setAuth({'token': token, 'chat_theme_version': 1})
           .enableReconnection()
-          .setReconnectionDelay(2000)
+          .setReconnectionDelay(1000)
+          .setReconnectionDelayMax(4000)
+          .setTimeout(10000)
           .disableAutoConnect()
           .build(),
     );
@@ -234,6 +242,7 @@ class SocketChatService {
     _socket!.onDisconnect((reason) {
       debugPrint('[SOCKET] Disconnected from server. Reason: $reason');
       connectionStateNotifier.value = false;
+      CallService.instance.handleSocketDisconnected();
     });
 
     _socket!.onConnectError((error) {
@@ -367,12 +376,19 @@ class SocketChatService {
     });
 
     // 4. Message Reaction
-    _socket!.on('message_reaction', (data) {
+    void handleReaction(dynamic data) {
       debugPrint('[SOCKET] Event message_reaction: $data');
-      if (data is Map) {
-        _messageReactionStreamController.add(Map<String, dynamic>.from(data));
+      final eventData = data is List && data.isNotEmpty ? data.first : data;
+      if (eventData is Map) {
+        _messageReactionStreamController.add(
+          Map<String, dynamic>.from(eventData),
+        );
       }
-    });
+    }
+
+    _socket!.on('message_reaction', handleReaction);
+    _socket!.on('react_message', handleReaction);
+    _socket!.on('message:reaction', handleReaction);
 
     // 5. Messages Read
     void handleRead(dynamic data) {
@@ -538,6 +554,17 @@ class SocketChatService {
     if (!canConnectSocket()) {
       disconnect();
     }
+  }
+
+  /// Forces a fresh Socket.IO connection during an active call when the
+  /// previous TCP socket became stale/half-open across a network transition.
+  void reconnectForCall() {
+    if (CallService.instance.state == CallState.idle) return;
+    final token = ServerApiService.instance.authToken;
+    if (token == null || token.isEmpty) return;
+    debugPrint('[SOCKET] Recycling stale socket during active call...');
+    disconnect();
+    connect(forceForCall: true);
   }
 
   void disconnect() {

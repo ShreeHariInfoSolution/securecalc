@@ -26,6 +26,18 @@ class _RichLinkPreviewCardState extends State<RichLinkPreviewCard> {
   bool _isLoading = true;
   double? _resolvedAspect;
   String? _loadedImageUrl;
+  ImageStream? _imageStream;
+  ImageStreamListener? _imageListener;
+
+  void _disposeImageStream() {
+    final s = _imageStream;
+    final l = _imageListener;
+    if (s != null && l != null) {
+      s.removeListener(l);
+    }
+    _imageStream = null;
+    _imageListener = null;
+  }
 
   void _resolveImageAspect(WebLinkMetadata d) {
     final localPath = d.localImagePath;
@@ -33,6 +45,7 @@ class _RichLinkPreviewCardState extends State<RichLinkPreviewCard> {
     final key = localPath ?? url;
     if (_loadedImageUrl == key || key.isEmpty) return;
     _loadedImageUrl = key;
+    _disposeImageStream();
 
     try {
       final ImageProvider provider =
@@ -41,7 +54,7 @@ class _RichLinkPreviewCardState extends State<RichLinkPreviewCard> {
               : NetworkImage(url) as ImageProvider;
 
       final stream = provider.resolve(const ImageConfiguration());
-      stream.addListener(ImageStreamListener(
+      final listener = ImageStreamListener(
         (info, _) {
           if (mounted && _loadedImageUrl == key) {
             final w = info.image.width.toDouble();
@@ -55,12 +68,23 @@ class _RichLinkPreviewCardState extends State<RichLinkPreviewCard> {
               }
             }
           }
+          _disposeImageStream();
         },
         onError: (exception, stackTrace) {
           debugPrint('[LINK PREVIEW IMAGE LOAD ERROR] $exception');
+          _disposeImageStream();
         },
-      ));
+      );
+      _imageStream = stream;
+      _imageListener = listener;
+      stream.addListener(listener);
     } catch (_) {}
+  }
+
+  @override
+  void dispose() {
+    _disposeImageStream();
+    super.dispose();
   }
 
   @override
@@ -73,6 +97,7 @@ class _RichLinkPreviewCardState extends State<RichLinkPreviewCard> {
   void didUpdateWidget(RichLinkPreviewCard oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.url != widget.url) {
+      _disposeImageStream();
       _data = null;
       _isLoading = true;
       _resolvedAspect = null;
@@ -148,21 +173,18 @@ class _RichLinkPreviewCardState extends State<RichLinkPreviewCard> {
       content = _buildFallbackCard(fg, bg, domain, faviconUrl);
     }
 
+    final card = ClipRRect(
+      borderRadius: BorderRadius.circular(10),
+      child: Container(
+        width: widget.width,
+        color: bg,
+        child: content,
+      ),
+    );
+
     return GestureDetector(
       onTap: _open,
-      child: AnimatedSize(
-        duration: const Duration(milliseconds: 200),
-        curve: Curves.easeOut,
-        alignment: Alignment.topCenter,
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(10),
-          child: Container(
-            width: widget.width,
-            color: bg,
-            child: content,
-          ),
-        ),
-      ),
+      child: card,
     );
   }
 

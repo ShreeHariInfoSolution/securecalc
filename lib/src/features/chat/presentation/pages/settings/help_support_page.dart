@@ -1,14 +1,15 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:ui';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 
 import 'package:securecalc/src/core/config/app_preferences.dart';
 import 'package:securecalc/src/core/theme/app_theme.dart';
+import 'package:securecalc/src/core/widgets/app_bottom_sheet.dart';
 import 'package:securecalc/src/core/widgets/compact_settings_header.dart';
 import 'package:securecalc/src/core/widgets/shake_panic_wrapper.dart';
 import 'package:securecalc/src/features/calling/domain/services/device_identity_service.dart';
@@ -83,7 +84,7 @@ class _HelpSupportPageState extends State<HelpSupportPage> {
     );
   }
 
-  /// Glassmorphic Warning Dialog Widget
+  /// Warning confirmation bottom sheet
   Future<bool?> _showGlassWarningDialog({
     required BuildContext context,
     required String title,
@@ -94,537 +95,39 @@ class _HelpSupportPageState extends State<HelpSupportPage> {
     Color confirmButtonColor = AppTheme.primaryColor,
     Widget? extraContent,
   }) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    return showGeneralDialog<bool>(
-      context: context,
-      barrierDismissible: true,
-      barrierLabel: title,
-      barrierColor: Colors.black.withValues(alpha: 0.65),
-      transitionDuration: const Duration(milliseconds: 250),
-      pageBuilder: (context, anim1, anim2) {
-        return BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
-          child: Center(
-            child: Material(
-              color: Colors.transparent,
-              child: Container(
-                width: MediaQuery.of(context).size.width * 0.88,
-                padding: const EdgeInsets.all(22),
-                decoration: BoxDecoration(
-                  color: isDark
-                      ? const Color(0xEE1C1C1E)
-                      : const Color(0xF5FFFFFF),
-                  borderRadius: BorderRadius.circular(24),
-                  border: Border.all(
-                    color: isDark
-                        ? Colors.white.withValues(alpha: 0.15)
-                        : Colors.black.withValues(alpha: 0.12),
-                    width: 1.2,
-                  ),
-                  boxShadow: [
-                    BoxShadow(
-                      color: Colors.black.withValues(alpha: 0.4),
-                      blurRadius: 32,
-                      spreadRadius: 2,
-                    ),
-                  ],
-                ),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Container(
-                      padding: const EdgeInsets.all(14),
-                      decoration: BoxDecoration(
-                        color: iconColor.withValues(alpha: 0.15),
-                        shape: BoxShape.circle,
-                        border: Border.all(
-                          color: iconColor.withValues(alpha: 0.3),
-                          width: 1.5,
-                        ),
-                      ),
-                      child: Icon(
-                        icon,
-                        size: 32,
-                        color: iconColor,
-                      ),
-                    ),
-                    const SizedBox(height: 16),
-                    Text(
-                      title,
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        fontSize: 18,
-                        fontWeight: FontWeight.bold,
-                        color: isDark ? Colors.white : Colors.black,
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(14),
-                      decoration: BoxDecoration(
-                        color: iconColor.withValues(alpha: 0.08),
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(
-                          color: iconColor.withValues(alpha: 0.25),
-                          width: 1,
-                        ),
-                      ),
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Icon(
-                            Icons.warning_amber_rounded,
-                            size: 20,
-                            color: iconColor,
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Text(
-                              message,
-                              style: TextStyle(
-                                fontSize: 13,
-                                height: 1.4,
-                                fontWeight: FontWeight.w500,
-                                color: isDark
-                                    ? Colors.white.withValues(alpha: 0.9)
-                                    : Colors.black87,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    if (extraContent != null) ...[
-                      const SizedBox(height: 14),
-                      extraContent,
-                    ],
-                    const SizedBox(height: 20),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: TextButton(
-                            style: TextButton.styleFrom(
-                              padding: const EdgeInsets.symmetric(vertical: 12),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(12),
-                              ),
-                            ),
-                            onPressed: () => Navigator.of(context).pop(false),
-                            child: Text(
-                              'Cancel',
-                              style: TextStyle(
-                                fontSize: 14,
-                                fontWeight: FontWeight.w600,
-                                color: isDark ? Colors.white60 : Colors.black54,
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: ElevatedButton(
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: confirmButtonColor,
-                              foregroundColor: Colors.white,
-                              padding: const EdgeInsets.symmetric(vertical: 12),
-                              elevation: 0,
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(12),
-                              ),
-                            ),
-                            onPressed: () => Navigator.of(context).pop(true),
-                            child: Text(
-                              confirmButtonText,
-                              textAlign: TextAlign.center,
-                              style: const TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        );
-      },
+    return AppBottomSheet.showConfirm(
+      context,
+      title: title,
+      message: message,
+      icon: icon,
+      accentColor: confirmButtonColor,
+      confirmLabel: confirmButtonText,
+      tone: AppSheetTone.warning,
+      showWarningBanner: true,
+      extraContent: extraContent,
     );
   }
 
-  /// Shows password creation dialog when exporting backup
+  /// Shows password creation bottom sheet when exporting backup
   Future<String?> _showSetBackupPasswordDialog(BuildContext context) async {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final passwordController = TextEditingController();
-    final confirmController = TextEditingController();
-    bool obscurePassword = true;
-    bool obscureConfirm = true;
-    String? errorText;
-
-    return showDialog<String>(
-      context: context,
-      barrierDismissible: false,
-      builder: (dialogCtx) {
-        return StatefulBuilder(
-          builder: (context, setDialogState) {
-            return Dialog(
-              backgroundColor: Colors.transparent,
-              elevation: 0,
-              insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(22),
-                child: BackdropFilter(
-                  filter: ImageFilter.blur(sigmaX: 20, sigmaY: 20),
-                  child: Container(
-                    padding: const EdgeInsets.all(22),
-                    decoration: BoxDecoration(
-                      color: isDark
-                          ? const Color(0xFF1C1C1E).withValues(alpha: 0.90)
-                          : Colors.white.withValues(alpha: 0.94),
-                      borderRadius: BorderRadius.circular(22),
-                      border: Border.all(
-                        color: isDark ? Colors.white12 : Colors.black12,
-                        width: 1,
-                      ),
-                      boxShadow: [
-                        BoxShadow(
-                          color: Colors.black.withValues(alpha: 0.25),
-                          blurRadius: 24,
-                          offset: const Offset(0, 10),
-                        ),
-                      ],
-                    ),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Container(
-                          padding: const EdgeInsets.all(14),
-                          decoration: BoxDecoration(
-                            color: AppTheme.primaryColor.withValues(alpha: 0.15),
-                            shape: BoxShape.circle,
-                            border: Border.all(
-                              color: AppTheme.primaryColor.withValues(alpha: 0.3),
-                              width: 1.5,
-                            ),
-                          ),
-                          child: const Icon(
-                            Icons.lock_outline_rounded,
-                            size: 32,
-                            color: AppTheme.primaryColor,
-                          ),
-                        ),
-                        const SizedBox(height: 14),
-                        Text(
-                          'Protect Backup File',
-                          textAlign: TextAlign.center,
-                          style: TextStyle(
-                            fontSize: 18,
-                            fontWeight: FontWeight.bold,
-                            color: isDark ? Colors.white : Colors.black,
-                          ),
-                        ),
-                        const SizedBox(height: 6),
-                        Text(
-                          'Set a password to encrypt this backup file. You will need this exact password to unlock and restore your account on your new device.',
-                          textAlign: TextAlign.center,
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            height: 1.35,
-                            color: isDark ? Colors.white70 : Colors.black87,
-                          ),
-                        ),
-                        const SizedBox(height: 16),
-                        TextField(
-                          controller: passwordController,
-                          obscureText: obscurePassword,
-                          autofocus: true,
-                          style: TextStyle(color: isDark ? Colors.white : Colors.black, fontSize: 14),
-                          decoration: InputDecoration(
-                            labelText: 'Backup Password',
-                            hintText: 'Enter password (min 4 chars)',
-                            prefixIcon: const Icon(Icons.password_rounded, size: 20),
-                            suffixIcon: IconButton(
-                              icon: Icon(
-                                obscurePassword ? Icons.visibility_off_outlined : Icons.visibility_outlined,
-                                size: 20,
-                              ),
-                              onPressed: () => setDialogState(() => obscurePassword = !obscurePassword),
-                            ),
-                            filled: true,
-                            fillColor: isDark ? const Color(0xFF2C2C2E) : const Color(0xFFF2F2F7),
-                            contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-                            border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
-                          ),
-                        ),
-                        const SizedBox(height: 10),
-                        TextField(
-                          controller: confirmController,
-                          obscureText: obscureConfirm,
-                          style: TextStyle(color: isDark ? Colors.white : Colors.black, fontSize: 14),
-                          decoration: InputDecoration(
-                            labelText: 'Confirm Password',
-                            hintText: 'Re-enter password',
-                            prefixIcon: const Icon(Icons.check_circle_outline_rounded, size: 20),
-                            suffixIcon: IconButton(
-                              icon: Icon(
-                                obscureConfirm ? Icons.visibility_off_outlined : Icons.visibility_outlined,
-                                size: 20,
-                              ),
-                              onPressed: () => setDialogState(() => obscureConfirm = !obscureConfirm),
-                            ),
-                            filled: true,
-                            fillColor: isDark ? const Color(0xFF2C2C2E) : const Color(0xFFF2F2F7),
-                            contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-                            border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
-                          ),
-                        ),
-                        if (errorText != null) ...[
-                          const SizedBox(height: 8),
-                          Text(
-                            errorText!,
-                            style: const TextStyle(color: Color(0xFFFF453A), fontSize: 12, fontWeight: FontWeight.w600),
-                            textAlign: TextAlign.center,
-                          ),
-                        ],
-                        const SizedBox(height: 18),
-                        Row(
-                          children: [
-                            Expanded(
-                              child: TextButton(
-                                onPressed: () => Navigator.of(dialogCtx).pop(null),
-                                style: TextButton.styleFrom(
-                                  padding: const EdgeInsets.symmetric(vertical: 12),
-                                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                                ),
-                                child: Text(
-                                  'Cancel',
-                                  style: TextStyle(
-                                    fontSize: 14,
-                                    fontWeight: FontWeight.w600,
-                                    color: isDark ? Colors.white60 : Colors.black54,
-                                  ),
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 10),
-                            Expanded(
-                              child: ElevatedButton(
-                                style: ElevatedButton.styleFrom(
-                                  backgroundColor: AppTheme.primaryColor,
-                                  foregroundColor: Colors.white,
-                                  padding: const EdgeInsets.symmetric(vertical: 12),
-                                  elevation: 0,
-                                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                                ),
-                                onPressed: () {
-                                  final p1 = passwordController.text.trim();
-                                  final p2 = confirmController.text.trim();
-                                  if (p1.isEmpty) {
-                                    setDialogState(() => errorText = 'Please enter a password');
-                                    return;
-                                  }
-                                  if (p1.length < 4) {
-                                    setDialogState(() => errorText = 'Password must be at least 4 characters');
-                                    return;
-                                  }
-                                  if (p1 != p2) {
-                                    setDialogState(() => errorText = 'Passwords do not match');
-                                    return;
-                                  }
-                                  Navigator.of(dialogCtx).pop(p1);
-                                },
-                                child: const Text(
-                                  'Encrypt & Save',
-                                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            );
-          },
-        );
-      },
+    return AppBottomSheet.showCustom<String>(
+      context,
+      isDismissible: false,
+      enableDrag: false,
+      builder: (_) => const _SetBackupPasswordSheet(),
     );
   }
 
-  /// Shows password input dialog when unlocking encrypted backup
+  /// Shows password input bottom sheet when unlocking encrypted backup
   Future<String?> _showEnterBackupPasswordDialog(
     BuildContext context, {
     String? initialError,
   }) async {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final passwordController = TextEditingController();
-    bool obscurePassword = true;
-    String? errorText = initialError;
-
-    return showDialog<String>(
-      context: context,
-      barrierDismissible: false,
-      builder: (dialogCtx) {
-        return StatefulBuilder(
-          builder: (context, setDialogState) {
-            return Dialog(
-              backgroundColor: Colors.transparent,
-              elevation: 0,
-              insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(22),
-                child: BackdropFilter(
-                  filter: ImageFilter.blur(sigmaX: 20, sigmaY: 20),
-                  child: Container(
-                    padding: const EdgeInsets.all(22),
-                    decoration: BoxDecoration(
-                      color: isDark
-                          ? const Color(0xFF1C1C1E).withValues(alpha: 0.90)
-                          : Colors.white.withValues(alpha: 0.94),
-                      borderRadius: BorderRadius.circular(22),
-                      border: Border.all(
-                        color: isDark ? Colors.white12 : Colors.black12,
-                        width: 1,
-                      ),
-                      boxShadow: [
-                        BoxShadow(
-                          color: Colors.black.withValues(alpha: 0.25),
-                          blurRadius: 24,
-                          offset: const Offset(0, 10),
-                        ),
-                      ],
-                    ),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Container(
-                          padding: const EdgeInsets.all(14),
-                          decoration: BoxDecoration(
-                            color: const Color(0xFFFF9500).withValues(alpha: 0.15),
-                            shape: BoxShape.circle,
-                            border: Border.all(
-                              color: const Color(0xFFFF9500).withValues(alpha: 0.3),
-                              width: 1.5,
-                            ),
-                          ),
-                          child: const Icon(
-                            Icons.lock_open_rounded,
-                            size: 32,
-                            color: Color(0xFFFF9500),
-                          ),
-                        ),
-                        const SizedBox(height: 14),
-                        Text(
-                          'Encrypted Backup',
-                          textAlign: TextAlign.center,
-                          style: TextStyle(
-                            fontSize: 18,
-                            fontWeight: FontWeight.bold,
-                            color: isDark ? Colors.white : Colors.black,
-                          ),
-                        ),
-                        const SizedBox(height: 6),
-                        Text(
-                          'This backup file is protected with a password. Enter the password you used when creating it.',
-                          textAlign: TextAlign.center,
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            height: 1.35,
-                            color: isDark ? Colors.white70 : Colors.black87,
-                          ),
-                        ),
-                        const SizedBox(height: 16),
-                        TextField(
-                          controller: passwordController,
-                          obscureText: obscurePassword,
-                          autofocus: true,
-                          style: TextStyle(color: isDark ? Colors.white : Colors.black, fontSize: 14),
-                          decoration: InputDecoration(
-                            labelText: 'Backup Password',
-                            hintText: 'Enter password to unlock',
-                            prefixIcon: const Icon(Icons.key_rounded, size: 20),
-                            suffixIcon: IconButton(
-                              icon: Icon(
-                                obscurePassword ? Icons.visibility_off_outlined : Icons.visibility_outlined,
-                                size: 20,
-                              ),
-                              onPressed: () => setDialogState(() => obscurePassword = !obscurePassword),
-                            ),
-                            filled: true,
-                            fillColor: isDark ? const Color(0xFF2C2C2E) : const Color(0xFFF2F2F7),
-                            contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-                            border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
-                          ),
-                        ),
-                        if (errorText != null) ...[
-                          const SizedBox(height: 8),
-                          Text(
-                            errorText!,
-                            style: const TextStyle(color: Color(0xFFFF453A), fontSize: 12, fontWeight: FontWeight.w600),
-                            textAlign: TextAlign.center,
-                          ),
-                        ],
-                        const SizedBox(height: 18),
-                        Row(
-                          children: [
-                            Expanded(
-                              child: TextButton(
-                                onPressed: () => Navigator.of(dialogCtx).pop(null),
-                                style: TextButton.styleFrom(
-                                  padding: const EdgeInsets.symmetric(vertical: 12),
-                                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                                ),
-                                child: Text(
-                                  'Cancel',
-                                  style: TextStyle(
-                                    fontSize: 14,
-                                    fontWeight: FontWeight.w600,
-                                    color: isDark ? Colors.white60 : Colors.black54,
-                                  ),
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 10),
-                            Expanded(
-                              child: ElevatedButton(
-                                style: ElevatedButton.styleFrom(
-                                  backgroundColor: const Color(0xFFFF9500),
-                                  foregroundColor: Colors.white,
-                                  padding: const EdgeInsets.symmetric(vertical: 12),
-                                  elevation: 0,
-                                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                                ),
-                                onPressed: () {
-                                  final p = passwordController.text.trim();
-                                  if (p.isEmpty) {
-                                    setDialogState(() => errorText = 'Please enter password');
-                                    return;
-                                  }
-                                  Navigator.of(dialogCtx).pop(p);
-                                },
-                                child: const Text(
-                                  'Unlock & Restore',
-                                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            );
-          },
-        );
-      },
+    return AppBottomSheet.showCustom<String>(
+      context,
+      isDismissible: false,
+      enableDrag: false,
+      builder: (_) => _EnterBackupPasswordSheet(initialError: initialError),
     );
   }
 
@@ -1168,9 +671,9 @@ class _HelpSupportPageState extends State<HelpSupportPage> {
                           _buildFaqItem(
                             isDark: isDark,
                             icon: Icons.shield_outlined,
-                            question: 'What is Duress / Decoy Mode?',
+                            question: 'What does the fake PIN do?',
                             answer:
-                                'Entering your decoy passcode (e.g. 4321=) opens a fake empty vault. This protects your actual secret chats if forced to unlock the app.',
+                                'Enter your fake PIN in the calculator and tap = to open an empty chat list. Your real chats stay hidden. You can change the fake PIN in Personal Settings.',
                           ),
                           Divider(
                             height: 24,
@@ -1343,6 +846,328 @@ class _HelpSupportPageState extends State<HelpSupportPage> {
         clipBehavior: Clip.antiAlias,
         child: Padding(padding: const EdgeInsets.all(16.0), child: child),
       ),
+    );
+  }
+}
+
+class _SetBackupPasswordSheet extends StatefulWidget {
+  const _SetBackupPasswordSheet();
+
+  @override
+  State<_SetBackupPasswordSheet> createState() =>
+      _SetBackupPasswordSheetState();
+}
+
+class _SetBackupPasswordSheetState extends State<_SetBackupPasswordSheet> {
+  final _passwordController = TextEditingController();
+  final _confirmController = TextEditingController();
+  bool _obscurePassword = true;
+  bool _obscureConfirm = true;
+  String? _errorText;
+
+  @override
+  void dispose() {
+    _passwordController.dispose();
+    _confirmController.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final p1 = _passwordController.text.trim();
+    final p2 = _confirmController.text.trim();
+    if (p1.isEmpty) {
+      setState(() => _errorText = 'Please enter a password');
+      return;
+    }
+    if (p1.length < 4) {
+      setState(() => _errorText = 'Password must be at least 4 characters');
+      return;
+    }
+    if (p1 != p2) {
+      setState(() => _errorText = 'Passwords do not match');
+      return;
+    }
+    Navigator.of(context).pop(p1);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const AppSheetIconBadge(
+          icon: CupertinoIcons.lock_fill,
+          color: AppTheme.primaryColor,
+        ),
+        const SizedBox(height: 14),
+        Text(
+          'Protect Backup File',
+          textAlign: TextAlign.center,
+          style: TextStyle(
+            fontSize: 19,
+            fontWeight: FontWeight.w700,
+            letterSpacing: -0.4,
+            color: AppTheme.primaryText(isDark),
+          ),
+        ),
+        const SizedBox(height: 6),
+        Text(
+          'Set a password to encrypt this backup file. You will need this exact password to unlock and restore your account on your new device.',
+          textAlign: TextAlign.center,
+          style: TextStyle(
+            fontSize: 13,
+            height: 1.4,
+            color: isDark ? Colors.white70 : Colors.black54,
+          ),
+        ),
+        const SizedBox(height: 16),
+        TextField(
+          controller: _passwordController,
+          obscureText: _obscurePassword,
+          autofocus: true,
+          textInputAction: TextInputAction.next,
+          onChanged: (_) {
+            if (_errorText != null) setState(() => _errorText = null);
+          },
+          style: TextStyle(
+            color: AppTheme.primaryText(isDark),
+            fontSize: 14.5,
+          ),
+          decoration: InputDecoration(
+            labelText: 'Backup Password',
+            hintText: 'Enter password (min 4 chars)',
+            prefixIcon: const Icon(Icons.password_rounded, size: 20),
+            suffixIcon: IconButton(
+              icon: Icon(
+                _obscurePassword
+                    ? Icons.visibility_off_outlined
+                    : Icons.visibility_outlined,
+                size: 20,
+              ),
+              onPressed: () =>
+                  setState(() => _obscurePassword = !_obscurePassword),
+            ),
+            filled: true,
+            fillColor: isDark ? const Color(0xFF2C2C2E) : const Color(0xFFF2F2F7),
+            contentPadding:
+                const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(14),
+              borderSide: BorderSide.none,
+            ),
+          ),
+        ),
+        const SizedBox(height: 10),
+        TextField(
+          controller: _confirmController,
+          obscureText: _obscureConfirm,
+          textInputAction: TextInputAction.done,
+          onSubmitted: (_) => _submit(),
+          onChanged: (_) {
+            if (_errorText != null) setState(() => _errorText = null);
+          },
+          style: TextStyle(
+            color: AppTheme.primaryText(isDark),
+            fontSize: 14.5,
+          ),
+          decoration: InputDecoration(
+            labelText: 'Confirm Password',
+            hintText: 'Re-enter password',
+            prefixIcon: const Icon(Icons.check_circle_outline_rounded, size: 20),
+            suffixIcon: IconButton(
+              icon: Icon(
+                _obscureConfirm
+                    ? Icons.visibility_off_outlined
+                    : Icons.visibility_outlined,
+                size: 20,
+              ),
+              onPressed: () =>
+                  setState(() => _obscureConfirm = !_obscureConfirm),
+            ),
+            filled: true,
+            fillColor: isDark ? const Color(0xFF2C2C2E) : const Color(0xFFF2F2F7),
+            contentPadding:
+                const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(14),
+              borderSide: BorderSide.none,
+            ),
+          ),
+        ),
+        if (_errorText != null) ...[
+          const SizedBox(height: 8),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: Text(
+              _errorText!,
+              style: TextStyle(
+                color: AppBottomSheet.toneColor(AppSheetTone.destructive, isDark),
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+        ],
+        const SizedBox(height: 18),
+        Row(
+          children: [
+            Expanded(
+              child: AppSheetSecondaryButton(
+                label: 'Cancel',
+                onPressed: () => Navigator.of(context).pop(null),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: AppSheetPrimaryButton(
+                label: 'Encrypt & Save',
+                color: AppTheme.primaryColor,
+                onPressed: _submit,
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+class _EnterBackupPasswordSheet extends StatefulWidget {
+  final String? initialError;
+
+  const _EnterBackupPasswordSheet({this.initialError});
+
+  @override
+  State<_EnterBackupPasswordSheet> createState() =>
+      _EnterBackupPasswordSheetState();
+}
+
+class _EnterBackupPasswordSheetState extends State<_EnterBackupPasswordSheet> {
+  final _passwordController = TextEditingController();
+  bool _obscurePassword = true;
+  late String? _errorText = widget.initialError;
+
+  @override
+  void dispose() {
+    _passwordController.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final p = _passwordController.text.trim();
+    if (p.isEmpty) {
+      setState(() => _errorText = 'Please enter password');
+      return;
+    }
+    Navigator.of(context).pop(p);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final warningColor = AppBottomSheet.toneColor(AppSheetTone.warning, isDark);
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        AppSheetIconBadge(
+          icon: CupertinoIcons.lock_open_fill,
+          color: warningColor,
+        ),
+        const SizedBox(height: 14),
+        Text(
+          'Encrypted Backup',
+          textAlign: TextAlign.center,
+          style: TextStyle(
+            fontSize: 19,
+            fontWeight: FontWeight.w700,
+            letterSpacing: -0.4,
+            color: AppTheme.primaryText(isDark),
+          ),
+        ),
+        const SizedBox(height: 6),
+        Text(
+          'This backup file is protected with a password. Enter the password you used when creating it.',
+          textAlign: TextAlign.center,
+          style: TextStyle(
+            fontSize: 13,
+            height: 1.4,
+            color: isDark ? Colors.white70 : Colors.black54,
+          ),
+        ),
+        const SizedBox(height: 16),
+        TextField(
+          controller: _passwordController,
+          obscureText: _obscurePassword,
+          autofocus: true,
+          textInputAction: TextInputAction.done,
+          onSubmitted: (_) => _submit(),
+          onChanged: (_) {
+            if (_errorText != null) setState(() => _errorText = null);
+          },
+          style: TextStyle(
+            color: AppTheme.primaryText(isDark),
+            fontSize: 14.5,
+          ),
+          decoration: InputDecoration(
+            labelText: 'Backup Password',
+            hintText: 'Enter password to unlock',
+            prefixIcon: const Icon(Icons.key_rounded, size: 20),
+            suffixIcon: IconButton(
+              icon: Icon(
+                _obscurePassword
+                    ? Icons.visibility_off_outlined
+                    : Icons.visibility_outlined,
+                size: 20,
+              ),
+              onPressed: () =>
+                  setState(() => _obscurePassword = !_obscurePassword),
+            ),
+            filled: true,
+            fillColor: isDark ? const Color(0xFF2C2C2E) : const Color(0xFFF2F2F7),
+            contentPadding:
+                const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(14),
+              borderSide: BorderSide.none,
+            ),
+          ),
+        ),
+        if (_errorText != null) ...[
+          const SizedBox(height: 8),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: Text(
+              _errorText!,
+              style: TextStyle(
+                color: AppBottomSheet.toneColor(AppSheetTone.destructive, isDark),
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+        ],
+        const SizedBox(height: 18),
+        Row(
+          children: [
+            Expanded(
+              child: AppSheetSecondaryButton(
+                label: 'Cancel',
+                onPressed: () => Navigator.of(context).pop(null),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: AppSheetPrimaryButton(
+                label: 'Unlock & Restore',
+                color: warningColor,
+                onPressed: _submit,
+              ),
+            ),
+          ],
+        ),
+      ],
     );
   }
 }

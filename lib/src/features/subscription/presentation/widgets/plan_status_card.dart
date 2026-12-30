@@ -3,15 +3,43 @@ import 'package:flutter/material.dart';
 
 import '../../../../core/theme/app_theme.dart';
 import '../../domain/models/subscription_plan.dart';
+import '../../domain/services/iap_purchase_service.dart';
 import '../../domain/services/subscription_service.dart';
 
-/// Displays the user's current plan (Pro vs Free) and remaining 15-min call quota
-/// inside Vault Settings (`SecretSettingsPage`).
+/// Displays the user's current plan (Pro vs Free), renewal/expiry details,
+/// remaining 15-min call quota, and upgrade/manage/restore actions inside
+/// Vault Settings (`SecretSettingsPage`).
 class PlanStatusCard extends StatelessWidget {
-  /// Single Phase-2 hook for upgrading when payments are turned on later.
   final VoidCallback? onUpgradeTap;
+  final VoidCallback? onManageTap;
+  final VoidCallback? onRestoreTap;
 
-  const PlanStatusCard({super.key, this.onUpgradeTap});
+  const PlanStatusCard({
+    super.key,
+    this.onUpgradeTap,
+    this.onManageTap,
+    this.onRestoreTap,
+  });
+
+  static const _months = [
+    'Jan',
+    'Feb',
+    'Mar',
+    'Apr',
+    'May',
+    'Jun',
+    'Jul',
+    'Aug',
+    'Sep',
+    'Oct',
+    'Nov',
+    'Dec',
+  ];
+
+  static String _formatDate(DateTime date) {
+    final local = date.toLocal();
+    return '${_months[local.month - 1]} ${local.day}, ${local.year}';
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -33,6 +61,35 @@ class PlanStatusCard extends StatelessWidget {
   }
 
   Widget _buildProCard(bool isDark, SubscriptionPlan plan) {
+    final activeSub = plan.activeSubscription;
+    final expiresAt = activeSub?.expiresAt ?? plan.subscriptionExpiresAt;
+    final sourceLabel = plan.sourceDisplayLabel;
+
+    final String subtitle;
+    if (activeSub != null && activeSub.isInGracePeriod) {
+      subtitle = 'Grace period · update payment method in $sourceLabel';
+    } else if (activeSub != null &&
+        activeSub.isCanceled &&
+        expiresAt != null) {
+      subtitle = 'Expires ${_formatDate(expiresAt)} · Auto-renew off';
+    } else if (activeSub != null && expiresAt != null) {
+      final prefix = activeSub.isTrial ? 'Trial ends' : 'Renews';
+      subtitle =
+          '${activeSub.tierLabel} · $prefix ${_formatDate(expiresAt)} ($sourceLabel)';
+    } else if (expiresAt != null && plan.isStoreManaged) {
+      subtitle = 'Active until ${_formatDate(expiresAt)} ($sourceLabel)';
+    } else {
+      subtitle = 'Pro: unlimited calls, no ads';
+    }
+
+    final badgeLabel = activeSub != null && activeSub.isTrial
+        ? 'TRIAL'
+        : 'PRO';
+    final badgeColor = activeSub != null && activeSub.isInGracePeriod
+        ? const Color(0xFFFF9F0A)
+        : AppTheme.onlineGreen;
+    final showManage = plan.isStoreManaged || onManageTap != null;
+
     return Container(
       key: const ValueKey('plan_pro'),
       padding: const EdgeInsets.all(16),
@@ -42,14 +99,8 @@ class PlanStatusCard extends StatelessWidget {
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
           colors: isDark
-              ? [
-                  const Color(0xFF14273D),
-                  const Color(0xFF1B1F2E),
-                ]
-              : [
-                  const Color(0xFFEAF3FF),
-                  const Color(0xFFF5F9FF),
-                ],
+              ? [const Color(0xFF14273D), const Color(0xFF1B1F2E)]
+              : [const Color(0xFFEAF3FF), const Color(0xFFF5F9FF)],
         ),
         border: Border.all(
           color: AppTheme.primaryColor.withValues(alpha: isDark ? 0.35 : 0.22),
@@ -63,83 +114,124 @@ class PlanStatusCard extends StatelessWidget {
           ),
         ],
       ),
-      child: Row(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Container(
-            width: 44,
-            height: 44,
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(13),
-              gradient: const LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-                colors: [Color(0xFF0A84FF), Color(0xFF30D158)],
+          Row(
+            children: [
+              Container(
+                width: 44,
+                height: 44,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(13),
+                  gradient: const LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [Color(0xFF0A84FF), Color(0xFF30D158)],
+                  ),
+                ),
+                child: const Icon(
+                  CupertinoIcons.checkmark_seal_fill,
+                  color: Colors.white,
+                  size: 22,
+                ),
               ),
-            ),
-            child: const Icon(
-              CupertinoIcons.checkmark_seal_fill,
-              color: Colors.white,
-              size: 22,
-            ),
-          ),
-          const SizedBox(width: 14),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Flexible(
-                      child: Text(
-                        'SecureCalc Pro',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: -0.3,
-                          color: AppTheme.primaryText(isDark),
+                    Row(
+                      children: [
+                        Flexible(
+                          child: Text(
+                            'SecureCalc Pro',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: -0.3,
+                              color: AppTheme.primaryText(isDark),
+                            ),
+                          ),
                         ),
-                      ),
+                        const SizedBox(width: 8),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 2.5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: badgeColor.withValues(
+                              alpha: isDark ? 0.22 : 0.16,
+                            ),
+                            borderRadius: BorderRadius.circular(99),
+                          ),
+                          child: Text(
+                            badgeLabel,
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w800,
+                              letterSpacing: 0.5,
+                              color: badgeColor,
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
-                    const SizedBox(width: 8),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 2.5,
-                      ),
-                      decoration: BoxDecoration(
-                        color: AppTheme.onlineGreen.withValues(
-                          alpha: isDark ? 0.22 : 0.16,
-                        ),
-                        borderRadius: BorderRadius.circular(99),
-                      ),
-                      child: const Text(
-                        'PRO',
-                        style: TextStyle(
-                          fontSize: 10.5,
-                          fontWeight: FontWeight.w800,
-                          letterSpacing: 0.5,
-                          color: AppTheme.onlineGreen,
-                        ),
+                    const SizedBox(height: 3),
+                    Text(
+                      subtitle,
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w500,
+                        color: isDark
+                            ? Colors.white.withValues(alpha: 0.72)
+                            : Colors.black.withValues(alpha: 0.62),
                       ),
                     ),
                   ],
                 ),
-                const SizedBox(height: 3),
-                Text(
-                  'Pro: unlimited calls, no ads',
-                  style: TextStyle(
-                    fontSize: 13.5,
-                    fontWeight: FontWeight.w500,
-                    color: isDark
-                        ? Colors.white.withValues(alpha: 0.72)
-                        : Colors.black.withValues(alpha: 0.62),
+              ),
+            ],
+          ),
+          if (showManage) ...[
+            const SizedBox(height: 12),
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton.icon(
+                onPressed: onManageTap ??
+                    () => IapPurchaseService.instance.openManageSubscriptions(),
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6,
+                  ),
+                  backgroundColor: AppTheme.primaryColor.withValues(
+                    alpha: isDark ? 0.16 : 0.10,
+                  ),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(99),
                   ),
                 ),
-              ],
+                icon: const Icon(
+                  CupertinoIcons.arrow_up_right_square,
+                  size: 14,
+                  color: AppTheme.primaryColor,
+                ),
+                label: const Text(
+                  'Manage Subscription',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: AppTheme.primaryColor,
+                  ),
+                ),
+              ),
             ),
-          ),
+          ],
         ],
       ),
     );
@@ -268,7 +360,10 @@ class PlanStatusCard extends StatelessWidget {
             child: TweenAnimationBuilder<double>(
               duration: const Duration(milliseconds: 400),
               curve: Curves.easeOutCubic,
-              tween: Tween<double>(begin: remainingFraction, end: remainingFraction),
+              tween: Tween<double>(
+                begin: remainingFraction,
+                end: remainingFraction,
+              ),
               builder: (context, value, _) {
                 return LinearProgressIndicator(
                   value: value,
@@ -285,14 +380,33 @@ class PlanStatusCard extends StatelessWidget {
           Row(
             children: [
               Expanded(
-                child: Text(
-                  isExhausted
-                      ? 'Voice & video call quota used'
-                      : 'Voice & video share a 15-min quota',
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    color: AppTheme.secondaryText(isDark),
-                  ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      isExhausted
+                          ? 'Voice & video call quota used'
+                          : 'Voice & video share a 15-min quota',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: AppTheme.secondaryText(isDark),
+                      ),
+                    ),
+                    if (onRestoreTap != null) ...[
+                      const SizedBox(height: 2),
+                      GestureDetector(
+                        onTap: onRestoreTap,
+                        child: Text(
+                          'Restore Purchases',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: AppTheme.primaryColor.withValues(alpha: 0.9),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
                 ),
               ),
               if (onUpgradeTap != null)
@@ -300,8 +414,8 @@ class PlanStatusCard extends StatelessWidget {
                   onTap: onUpgradeTap,
                   child: Container(
                     padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 6,
+                      horizontal: 14,
+                      vertical: 7,
                     ),
                     decoration: BoxDecoration(
                       color: AppTheme.primaryColor,
@@ -310,7 +424,7 @@ class PlanStatusCard extends StatelessWidget {
                     child: const Text(
                       'Upgrade',
                       style: TextStyle(
-                        fontSize: 12,
+                        fontSize: 12.5,
                         fontWeight: FontWeight.w700,
                         color: Colors.white,
                       ),
@@ -329,7 +443,7 @@ class PlanStatusCard extends StatelessWidget {
                     ),
                     borderRadius: BorderRadius.circular(99),
                   ),
-                  child: Text(
+                  child: const Text(
                     'Upgrade coming soon',
                     style: TextStyle(
                       fontSize: 11.5,

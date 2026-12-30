@@ -6,6 +6,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:securecalc/src/core/config/app_preferences.dart';
 import 'package:securecalc/src/core/utils/media_compression_service.dart';
+import 'package:securecalc/src/core/widgets/app_bottom_sheet.dart';
 import 'package:securecalc/src/core/widgets/shake_panic_wrapper.dart';
 import 'package:securecalc/src/core/widgets/vault_edge_panel_wrapper.dart';
 import 'package:securecalc/src/features/chat/domain/models/server_models.dart';
@@ -196,39 +197,21 @@ class _PrivateFolderPageState extends State<PrivateFolderPage> {
     return true;
   }
 
-  void _showCreateFolderDialog() {
-    final controller = TextEditingController(text: 'New folder');
-    showCupertinoDialog(
-      context: context,
-      builder: (ctx) => CupertinoAlertDialog(
-        title: const Text('Create New Folder'),
-        content: Padding(
-          padding: const EdgeInsets.only(top: 10),
-          child: CupertinoTextField(
-            controller: controller,
-            placeholder: 'Folder Name',
-            autofocus: true,
-          ),
-        ),
-        actions: [
-          CupertinoDialogAction(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          CupertinoDialogAction(
-            isDefaultAction: true,
-            onPressed: () {
-              final folderName = controller.text.trim();
-              Navigator.pop(ctx);
-              if (folderName.isNotEmpty) {
-                _createFolder(folderName);
-              }
-            },
-            child: const Text('Create'),
-          ),
-        ],
-      ),
+  Future<void> _showCreateFolderDialog() async {
+    final folderName = await AppBottomSheet.showInput(
+      context,
+      title: 'Create New Folder',
+      subtitle: 'Organize your private vault items into a dedicated folder.',
+      initialValue: 'New folder',
+      placeholder: 'Folder Name',
+      confirmLabel: 'Create',
+      icon: CupertinoIcons.folder_fill_badge_plus,
+      tone: AppSheetTone.primary,
+      validator: (val) => val.isEmpty ? 'Please enter a folder name' : null,
     );
+    if (folderName != null && folderName.isNotEmpty) {
+      _createFolder(folderName);
+    }
   }
 
   Future<void> _createFolder(String name) async {
@@ -251,31 +234,15 @@ class _PrivateFolderPageState extends State<PrivateFolderPage> {
   }
 
   Future<void> _renameItem(UploadItemModel item) async {
-    final controller = TextEditingController(text: item.fileName);
-    final newName = await showCupertinoDialog<String>(
-      context: context,
-      builder: (ctx) => CupertinoAlertDialog(
-        title: Text(item.isFolder ? 'Rename Folder' : 'Rename File'),
-        content: Padding(
-          padding: const EdgeInsets.only(top: 10),
-          child: CupertinoTextField(
-            controller: controller,
-            placeholder: 'Enter new name',
-            autofocus: true,
-          ),
-        ),
-        actions: [
-          CupertinoDialogAction(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          CupertinoDialogAction(
-            isDefaultAction: true,
-            onPressed: () => Navigator.pop(ctx, controller.text.trim()),
-            child: const Text('Save'),
-          ),
-        ],
-      ),
+    final newName = await AppBottomSheet.showInput(
+      context,
+      title: item.isFolder ? 'Rename Folder' : 'Rename File',
+      initialValue: item.fileName,
+      placeholder: 'Enter new name',
+      confirmLabel: 'Save',
+      icon: CupertinoIcons.pencil,
+      tone: AppSheetTone.primary,
+      validator: (val) => val.isEmpty ? 'Name cannot be empty' : null,
     );
 
     if (newName != null && newName.isNotEmpty && newName != item.fileName) {
@@ -293,24 +260,13 @@ class _PrivateFolderPageState extends State<PrivateFolderPage> {
   }
 
   Future<void> _deleteItem(UploadItemModel item) async {
-    final confirm = await showCupertinoDialog<bool>(
-      context: context,
-      builder: (ctx) => CupertinoAlertDialog(
-        title: Text(item.isFolder ? 'Delete Folder' : 'Delete File'),
-        content: Text('Are you sure you want to delete "${item.fileName}"?'),
-        actions: [
-          CupertinoDialogAction(
-            isDestructiveAction: true,
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Delete'),
-          ),
-          CupertinoDialogAction(
-            isDefaultAction: true,
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel'),
-          ),
-        ],
-      ),
+    final confirm = await AppBottomSheet.showConfirm(
+      context,
+      title: item.isFolder ? 'Delete Folder' : 'Delete File',
+      message: 'Are you sure you want to delete "${item.fileName}"?',
+      confirmLabel: 'Delete',
+      icon: CupertinoIcons.trash_fill,
+      tone: AppSheetTone.destructive,
     );
 
     if (confirm == true) {
@@ -546,45 +502,34 @@ class _PrivateFolderPageState extends State<PrivateFolderPage> {
     }
   }
 
-  void _promptDeleteLocalFiles(List<File> files) {
+  Future<void> _promptDeleteLocalFiles(List<File> files) async {
     final count = files.length;
-    showCupertinoDialog(
-      context: context,
-      builder: (ctx) => CupertinoAlertDialog(
-        title: const Text('Delete Local Copy?'),
-        content: Text(
+    final confirm = await AppBottomSheet.showConfirm(
+      context,
+      title: 'Delete Local Copy?',
+      message:
           'Uploaded $count item${count > 1 ? 's' : ''} to Private Vault.\n\n'
           'Do you want to delete the local file${count > 1 ? 's' : ''} from your phone storage to save space and protect your privacy?',
-        ),
-        actions: [
-          CupertinoDialogAction(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Keep Local Copy'),
-          ),
-          CupertinoDialogAction(
-            isDestructiveAction: true,
-            onPressed: () async {
-              Navigator.pop(ctx);
-              int deletedCount = 0;
-              for (final f in files) {
-                try {
-                  if (await f.exists()) {
-                    await f.delete();
-                    deletedCount++;
-                  }
-                } catch (e) {
-                  debugPrint('[DeleteLocal] Failed deleting ${f.path}: $e');
-                }
-              }
-              if (deletedCount > 0) {
-                AppToast.show('Deleted $deletedCount file(s) from phone storage.');
-              }
-            },
-            child: const Text('Delete from Phone'),
-          ),
-        ],
-      ),
+      confirmLabel: 'Delete from Phone',
+      cancelLabel: 'Keep Local Copy',
+      icon: CupertinoIcons.device_phone_portrait,
+      tone: AppSheetTone.destructive,
     );
+    if (confirm != true) return;
+    int deletedCount = 0;
+    for (final f in files) {
+      try {
+        if (await f.exists()) {
+          await f.delete();
+          deletedCount++;
+        }
+      } catch (e) {
+        debugPrint('[DeleteLocal] Failed deleting ${f.path}: $e');
+      }
+    }
+    if (deletedCount > 0) {
+      AppToast.show('Deleted $deletedCount file(s) from phone storage.');
+    }
   }
 
   List<UploadItemModel> _getFilteredItems() {

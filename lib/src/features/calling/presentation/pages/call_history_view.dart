@@ -10,9 +10,11 @@ import 'package:flutter/services.dart';
 import 'package:securecalc/src/core/config/app_preferences.dart';
 import 'package:securecalc/src/core/theme/app_theme.dart';
 import 'package:securecalc/src/core/utils/app_toast.dart';
+import 'package:securecalc/src/core/widgets/app_bottom_sheet.dart';
 import 'package:securecalc/src/core/widgets/apple_liquid_glass_popup_menu.dart';
 import 'package:securecalc/src/core/widgets/ios_avatar.dart';
 import 'package:securecalc/src/core/widgets/vault_edge_panel_wrapper.dart';
+import 'package:securecalc/src/features/calling/presentation/widgets/call_history_widgets.dart';
 import 'package:securecalc/src/features/calling/presentation/widgets/ios_liquid_glass_call_history_header.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:securecalc/src/features/chat/domain/entities/chat_conversation.dart';
@@ -24,6 +26,7 @@ import 'package:securecalc/src/features/chat/domain/services/server_api_service.
 import 'package:securecalc/src/features/chat/presentation/pages/chat_detail_page.dart';
 import 'package:securecalc/src/features/subscription/domain/services/ad_manager_service.dart';
 import 'package:securecalc/src/features/subscription/domain/services/subscription_service.dart';
+import 'package:securecalc/src/features/subscription/presentation/pages/pro_paywall_sheet.dart';
 import 'package:securecalc/src/features/subscription/presentation/widgets/call_limit_dialog.dart';
 
 enum CallHistoryFilter { all, missed }
@@ -47,8 +50,10 @@ class CallHistoryViewState extends State<CallHistoryView> {
   int _currentPage = 1;
   bool _hasMore = true;
   CallHistoryFilter _filter = CallHistoryFilter.all;
+  CallHistoryMediaFilter _mediaFilter = CallHistoryMediaFilter.all;
   final Map<int, UserModel> _userCache = {};
   int? _currentUserId;
+  int? _selectedPeerId;
 
   // Multi-selection state
   bool _isSelectionMode = false;
@@ -380,6 +385,7 @@ class CallHistoryViewState extends State<CallHistoryView> {
         CallLimitDialog.show(
           context,
           serverMessage: 'Your 15-minute free call limit has been reached.',
+          onUpgradeTap: () => ProPaywallSheet.show(context),
         ),
       );
       return;
@@ -408,7 +414,11 @@ class CallHistoryViewState extends State<CallHistoryView> {
     } catch (e) {
       if (!mounted) return;
       if (e is CallException && e.isQuotaExceeded) {
-        CallLimitDialog.show(context, serverMessage: e.message);
+        CallLimitDialog.show(
+          context,
+          serverMessage: e.message,
+          onUpgradeTap: () => ProPaywallSheet.show(context),
+        );
       } else if (e is CallException && e.isCalleeQuotaExceeded) {
         AppToast.show(e.message, isError: true);
       } else {
@@ -417,46 +427,6 @@ class CallHistoryViewState extends State<CallHistoryView> {
     } finally {
       _isStartingCall = false;
     }
-  }
-
-  String _formatCallDate(DateTime date) {
-    final now = DateTime.now();
-    final localDate = date.toLocal();
-
-    final hour12 = localDate.hour == 0
-        ? 12
-        : (localDate.hour > 12 ? localDate.hour - 12 : localDate.hour);
-    final period = localDate.hour >= 12 ? 'PM' : 'AM';
-    final minuteStr = localDate.minute.toString().padLeft(2, '0');
-    final timeStr = '$hour12:$minuteStr $period';
-
-    if (localDate.year == now.year &&
-        localDate.month == now.month &&
-        localDate.day == now.day) {
-      return timeStr;
-    }
-    final yesterday = now.subtract(const Duration(days: 1));
-    if (localDate.year == yesterday.year &&
-        localDate.month == yesterday.month &&
-        localDate.day == yesterday.day) {
-      return 'Yesterday, $timeStr';
-    }
-
-    const months = [
-      'Jan',
-      'Feb',
-      'Mar',
-      'Apr',
-      'May',
-      'Jun',
-      'Jul',
-      'Aug',
-      'Sep',
-      'Oct',
-      'Nov',
-      'Dec',
-    ];
-    return '${months[localDate.month - 1]} ${localDate.day}, $timeStr';
   }
 
   // ─── Selection Mode Handlers ────────────────────────────────────────────────
@@ -514,25 +484,14 @@ class CallHistoryViewState extends State<CallHistoryView> {
 
     final count = _selectedIds.length;
 
-    final confirm = await showCupertinoDialog<bool>(
-      context: context,
-      builder: (context) => CupertinoAlertDialog(
-        title: Text('Delete $count Call ${count == 1 ? 'Log' : 'Logs'}?'),
-        content: Text(
+    final confirm = await AppBottomSheet.showConfirm(
+      context,
+      title: 'Delete $count Call ${count == 1 ? 'Log' : 'Logs'}?',
+      message:
           'Are you sure you want to delete ${count == 1 ? 'this call log' : 'the $count selected call logs'}? This action cannot be undone.',
-        ),
-        actions: [
-          CupertinoDialogAction(
-            child: const Text('Cancel'),
-            onPressed: () => Navigator.pop(context, false),
-          ),
-          CupertinoDialogAction(
-            isDestructiveAction: true,
-            child: const Text('Delete'),
-            onPressed: () => Navigator.pop(context, true),
-          ),
-        ],
-      ),
+      confirmLabel: 'Delete',
+      icon: CupertinoIcons.trash_fill,
+      tone: AppSheetTone.destructive,
     );
 
     if (confirm != true) return;
@@ -561,25 +520,14 @@ class CallHistoryViewState extends State<CallHistoryView> {
   Future<void> _confirmClearAll() async {
     if (_callLogs.isEmpty || _isDeleting) return;
 
-    final confirm = await showCupertinoDialog<bool>(
-      context: context,
-      builder: (context) => CupertinoAlertDialog(
-        title: const Text('Clear Call History?'),
-        content: const Text(
+    final confirm = await AppBottomSheet.showConfirm(
+      context,
+      title: 'Clear Call History?',
+      message:
           'Are you sure you want to clear all call history? This action cannot be undone.',
-        ),
-        actions: [
-          CupertinoDialogAction(
-            child: const Text('Cancel'),
-            onPressed: () => Navigator.pop(context, false),
-          ),
-          CupertinoDialogAction(
-            isDestructiveAction: true,
-            child: const Text('Clear All'),
-            onPressed: () => Navigator.pop(context, true),
-          ),
-        ],
-      ),
+      confirmLabel: 'Clear All',
+      icon: CupertinoIcons.trash_fill,
+      tone: AppSheetTone.destructive,
     );
 
     if (confirm != true) return;
@@ -605,25 +553,13 @@ class CallHistoryViewState extends State<CallHistoryView> {
   }
 
   Future<void> _confirmDeleteSingle(CallHistoryModel log) async {
-    final confirm = await showCupertinoDialog<bool>(
-      context: context,
-      builder: (context) => CupertinoAlertDialog(
-        title: const Text('Delete Call Log?'),
-        content: const Text(
-          'Are you sure you want to delete this call log?',
-        ),
-        actions: [
-          CupertinoDialogAction(
-            child: const Text('Cancel'),
-            onPressed: () => Navigator.pop(context, false),
-          ),
-          CupertinoDialogAction(
-            isDestructiveAction: true,
-            child: const Text('Delete'),
-            onPressed: () => Navigator.pop(context, true),
-          ),
-        ],
-      ),
+    final confirm = await AppBottomSheet.showConfirm(
+      context,
+      title: 'Delete Call Log?',
+      message: 'Are you sure you want to delete this call log?',
+      confirmLabel: 'Delete',
+      icon: CupertinoIcons.trash_fill,
+      tone: AppSheetTone.destructive,
     );
 
     if (confirm == true) {
@@ -733,230 +669,105 @@ class CallHistoryViewState extends State<CallHistoryView> {
     }
   }
 
-  // ─── Call Log Tile Builder ──────────────────────────────────────────────────
+  List<CallHistoryPeerSummary> _buildPeerSummaries(
+    List<CallHistoryModel> logs,
+    List<ChatConversation> conversations,
+  ) {
+    final myId = _currentUserId ?? ServerApiService.instance.currentUserId;
+    final byPeer = <int, List<CallHistoryModel>>{};
+    final order = <int>[];
+
+    for (final log in logs) {
+      final peerId = log.getPeerUserId(myId);
+      final key = peerId > 0 ? peerId : -log.id;
+      if (!byPeer.containsKey(key)) {
+        byPeer[key] = [];
+        order.add(key);
+      }
+      byPeer[key]!.add(log);
+    }
+
+    return order.map((key) {
+      final peerLogs = byPeer[key]!;
+      final latest = peerLogs.first;
+      return CallHistoryPeerSummary(
+        peerId: key,
+        name: _getPeerName(latest, conversations),
+        avatar: _getPeerAvatar(latest, conversations),
+        latestLog: latest,
+        logs: peerLogs,
+      );
+    }).toList(growable: false);
+  }
+
+  // ─── Call Log Row Builder ───────────────────────────────────────────────────
 
   Widget _buildCallLogTile({
     required CallHistoryModel log,
     required List<ChatConversation> conversations,
+    required String sectionTitle,
     required bool isDark,
+    required bool isFirst,
+    required bool isLast,
+    required double horizontalMargin,
+    required bool showDualActions,
+    required bool isExpandedLayout,
+    required int? activePeerId,
   }) {
     final myId = _currentUserId ?? ServerApiService.instance.currentUserId;
+    final peerId = log.getPeerUserId(myId);
+    final summaryKey = peerId > 0 ? peerId : -log.id;
     final isOutgoing = log.isOutgoing(myId);
     final isVideo = log.callType.toLowerCase() == 'video';
-    final isMissed = log.isMissed;
     final peerName = _getPeerName(log, conversations);
     final peerAvatar = _getPeerAvatar(log, conversations);
-
-    final Color statusColor;
-    final IconData directionIcon;
-
-    if (isMissed) {
-      statusColor = const Color(0xFFFF3B30);
-      directionIcon = isVideo
-          ? Icons.videocam_off_rounded
-          : Icons.phone_missed_rounded;
-    } else if (isOutgoing) {
-      statusColor = const Color(0xFF34C759);
-      directionIcon = isVideo
-          ? Icons.videocam_rounded
-          : Icons.call_made_rounded;
-    } else {
-      statusColor = const Color(0xFF34C759);
-      directionIcon = isVideo
-          ? Icons.videocam_rounded
-          : Icons.call_received_rounded;
-    }
-
-    final directionText = isMissed
-        ? (isVideo ? 'Missed video call' : 'Missed voice call')
-        : (isOutgoing
-            ? (isVideo ? 'Outgoing video call' : 'Outgoing voice call')
-            : (isVideo ? 'Incoming video call' : 'Incoming voice call'));
-
-    final durationStr = log.formattedDuration;
-    final fullStatusText = (durationStr.isNotEmpty && durationStr != 'Ended' && durationStr != '0s' && !isMissed)
-        ? '$directionText • $durationStr'
-        : directionText;
-
     final isSelected = _selectedIds.contains(log.id);
+    final isActivePeer = isExpandedLayout &&
+        !_isSelectionMode &&
+        activePeerId != null &&
+        activePeerId == summaryKey;
 
-    final tileContent = Container(
-      margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-      decoration: BoxDecoration(
-        color: isSelected
-            ? (isDark ? const Color(0xFF2C2C2E) : const Color(0xFFE5F0FF))
-            : (isDark
-                ? const Color(0x991C1C1E)
-                : Colors.white.withValues(alpha: 0.82)),
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(
-          color: isSelected
-              ? AppTheme.primaryColor
-              : AppTheme.glassBorder(isDark),
-          width: isSelected ? 1.5 : 0.6,
-        ),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(
-              alpha: isDark ? 0.25 : 0.04,
-            ),
-            blurRadius: 10,
-            offset: const Offset(0, 3),
-          ),
-        ],
-      ),
-      child: Material(
-        color: Colors.transparent,
-        borderRadius: BorderRadius.circular(18),
-        child: Builder(
-          builder: (tileContext) {
-            return InkWell(
-              borderRadius: BorderRadius.circular(18),
-              onTap: () => _makeCall(
-                log,
-                conversations,
-                isVideo ? CallType.video : CallType.voice,
-              ),
-              onLongPress: () => _showGlassPopupMenu(tileContext, log, conversations),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-                child: Row(
-              children: [
-                // Selection Checkbox in Multi-Select Mode
-                AnimatedContainer(
-                  duration: const Duration(milliseconds: 200),
-                  width: _isSelectionMode ? 32 : 0,
-                  child: _isSelectionMode
-                      ? Padding(
-                          padding: const EdgeInsets.only(right: 8),
-                          child: Icon(
-                            isSelected
-                                ? CupertinoIcons.checkmark_circle_fill
-                                : CupertinoIcons.circle,
-                            color: isSelected
-                                ? AppTheme.primaryColor
-                                : AppTheme.secondaryText(isDark),
-                            size: 22,
-                          ),
-                        )
-                      : const SizedBox.shrink(),
-                ),
-
-                // User Avatar
-                IosAvatar(
-                  name: peerName,
-                  imagePath: peerAvatar,
-                  size: 48,
-                ),
-                const SizedBox(width: 14),
-
-                // Peer Name & Call Info
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        peerName,
-                        style: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w700,
-                          color: isMissed
-                              ? const Color(0xFFFF3B30)
-                              : AppTheme.primaryText(isDark),
-                          letterSpacing: -0.3,
-                        ),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      const SizedBox(height: 3),
-                      Row(
-                        children: [
-                          Icon(
-                            directionIcon,
-                            size: 14,
-                            color: statusColor,
-                          ),
-                          const SizedBox(width: 5),
-                          Expanded(
-                            child: Text(
-                              fullStatusText,
-                              style: TextStyle(
-                                fontSize: 12.5,
-                                color: isMissed
-                                    ? const Color(0xFFFF3B30).withValues(alpha: 0.9)
-                                    : AppTheme.secondaryText(isDark),
-                                fontWeight: isMissed
-                                    ? FontWeight.w600
-                                    : FontWeight.w400,
-                              ),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
-                ),
-
-                const SizedBox(width: 8),
-
-                // Date/Time & Call Icon Button (matching call type)
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: [
-                    Text(
-                      _formatCallDate(log.createdDateTime),
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        color: AppTheme.secondaryText(isDark),
-                        fontWeight: FontWeight.w500,
-                      ),
-                    ),
-                    const SizedBox(height: 6),
-                    if (!_isSelectionMode)
-                      GestureDetector(
-                        onTap: () => _makeCall(
-                          log,
-                          conversations,
-                          isVideo ? CallType.video : CallType.voice,
-                        ),
-                        child: Container(
-                          padding: const EdgeInsets.all(8),
-                          decoration: BoxDecoration(
-                            color: isVideo
-                                ? const Color(0xFF34C759).withValues(alpha: 0.12)
-                                : AppTheme.primaryColor.withValues(alpha: 0.12),
-                            shape: BoxShape.circle,
-                          ),
-                          child: Icon(
-                            isVideo ? Icons.videocam_rounded : Icons.phone_rounded,
-                            size: 18,
-                            color: isVideo
-                                ? const Color(0xFF34C759)
-                                : AppTheme.primaryColor,
-                          ),
-                        ),
-                      ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-        );
+    final row = CallHistoryLogRow(
+      log: log,
+      peerName: peerName,
+      peerAvatar: peerAvatar,
+      sectionTitle: sectionTitle,
+      isOutgoing: isOutgoing,
+      isDark: isDark,
+      isFirst: isFirst,
+      isLast: isLast,
+      isSelected: isSelected,
+      isActivePeer: isActivePeer,
+      isSelectionMode: _isSelectionMode,
+      showDualActions: showDualActions,
+      horizontalMargin: horizontalMargin,
+      onTap: () {
+        if (_isSelectionMode) {
+          _toggleSelection(log.id);
+        } else if (isExpandedLayout) {
+          setState(() => _selectedPeerId = summaryKey);
+        } else {
+          _makeCall(
+            log,
+            conversations,
+            isVideo ? CallType.video : CallType.voice,
+          );
+        }
       },
-    ),
-  ),
-);
+      onVoiceCallTap: () => _makeCall(log, conversations, CallType.voice),
+      onVideoCallTap: () => _makeCall(log, conversations, CallType.video),
+      onLongPress: (tileContext) =>
+          _showGlassPopupMenu(tileContext, log, conversations),
+    );
 
-    // Swipe-to-delete widget when NOT in multi-selection mode
     if (_isSelectionMode) {
-      return tileContent;
+      return row;
     }
 
     return AppleSlideToDelete(
       key: ValueKey('call_log_${log.id}'),
       id: log.id,
+      horizontalMargin: horizontalMargin,
       activeSwipedId: _activeSwipedLogId,
       onSwipeStarted: () {
         if (_activeSwipedLogId != log.id) {
@@ -967,37 +778,28 @@ class CallHistoryViewState extends State<CallHistoryView> {
       },
       enabled: !_isSelectionMode,
       onConfirmDelete: () async {
-        return await showCupertinoDialog<bool>(
-          context: context,
-          builder: (context) => CupertinoAlertDialog(
-            title: const Text('Delete Call Log?'),
-            content: const Text(
-              'Are you sure you want to delete this call log?',
-            ),
-            actions: [
-              CupertinoDialogAction(
-                child: const Text('Cancel'),
-                onPressed: () => Navigator.pop(context, false),
-              ),
-              CupertinoDialogAction(
-                isDestructiveAction: true,
-                child: const Text('Delete'),
-                onPressed: () => Navigator.pop(context, true),
-              ),
-            ],
-          ),
+        return await AppBottomSheet.showConfirm(
+          context,
+          title: 'Delete Call Log?',
+          message: 'Are you sure you want to delete this call log?',
+          confirmLabel: 'Delete',
+          icon: CupertinoIcons.trash_fill,
+          tone: AppSheetTone.destructive,
         );
       },
       onDelete: () {
         _deleteSingleLog(log);
       },
-      child: tileContent,
+      child: row,
     );
   }
 
-  Widget _buildIosTitleAndSearch(bool isDark) {
+  Widget _buildIosTitleAndSearch(
+    bool isDark, {
+    double horizontalPadding = 16,
+  }) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+      padding: EdgeInsets.fromLTRB(horizontalPadding, 4, horizontalPadding, 10),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -1012,74 +814,76 @@ class CallHistoryViewState extends State<CallHistoryView> {
             ),
           ),
           const SizedBox(height: 10),
-          Container(
-            height: 40,
-            padding: const EdgeInsets.symmetric(horizontal: 13),
-            decoration: BoxDecoration(
-              color: isDark
-                  ? const Color(0xFF2C2C2E)
-                  : const Color(0xFFE9E9EF),
-              borderRadius: BorderRadius.circular(20),
-              border: Border.all(
-                color: isDark
-                    ? Colors.white.withValues(alpha: 0.06)
-                    : Colors.black.withValues(alpha: 0.04),
-                width: 0.6,
+          _buildSearchField(isDark),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSearchField(bool isDark) {
+    return Container(
+      height: 40,
+      padding: const EdgeInsets.symmetric(horizontal: 13),
+      decoration: BoxDecoration(
+        color: isDark ? const Color(0xFF1C1C1E) : const Color(0xFFE7E7EE),
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(
+          color: isDark
+              ? Colors.white.withValues(alpha: 0.08)
+              : Colors.black.withValues(alpha: 0.04),
+          width: 0.6,
+        ),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            CupertinoIcons.search,
+            size: 18,
+            color: AppTheme.secondaryText(isDark),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: TextField(
+              controller: _searchController,
+              textCapitalization: TextCapitalization.sentences,
+              textInputAction: TextInputAction.search,
+              style: TextStyle(
+                fontSize: 15.5,
+                color: AppTheme.primaryText(isDark),
               ),
-            ),
-            child: Row(
-              children: [
-                Icon(
-                  CupertinoIcons.search,
-                  size: 18,
+              decoration: InputDecoration(
+                hintText: 'Search calls',
+                hintStyle: TextStyle(
+                  fontSize: 15.5,
                   color: AppTheme.secondaryText(isDark),
                 ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: TextField(
-                    controller: _searchController,
-                    textCapitalization: TextCapitalization.sentences,
-                    textInputAction: TextInputAction.search,
-                    style: TextStyle(
-                      fontSize: 15.5,
-                      color: AppTheme.primaryText(isDark),
-                    ),
-                    decoration: InputDecoration(
-                      hintText: 'Search',
-                      hintStyle: TextStyle(
-                        fontSize: 15.5,
-                        color: AppTheme.secondaryText(isDark),
-                      ),
-                      border: InputBorder.none,
-                      isDense: true,
-                      contentPadding: EdgeInsets.zero,
-                    ),
+                border: InputBorder.none,
+                isDense: true,
+                contentPadding: EdgeInsets.zero,
+              ),
+            ),
+          ),
+          ValueListenableBuilder<TextEditingValue>(
+            valueListenable: _searchController,
+            builder: (context, value, _) {
+              if (value.text.isEmpty) {
+                return const SizedBox.shrink();
+              }
+              return GestureDetector(
+                onTap: () {
+                  HapticFeedback.selectionClick();
+                  _searchController.clear();
+                },
+                child: Padding(
+                  padding: const EdgeInsets.only(left: 6),
+                  child: Icon(
+                    CupertinoIcons.clear_thick_circled,
+                    size: 18,
+                    color: AppTheme.secondaryText(isDark),
                   ),
                 ),
-                ValueListenableBuilder<TextEditingValue>(
-                  valueListenable: _searchController,
-                  builder: (context, value, _) {
-                    if (value.text.isEmpty) {
-                      return const SizedBox.shrink();
-                    }
-                    return GestureDetector(
-                      onTap: () {
-                        HapticFeedback.selectionClick();
-                        _searchController.clear();
-                      },
-                      child: Padding(
-                        padding: const EdgeInsets.only(left: 6),
-                        child: Icon(
-                          CupertinoIcons.clear_thick_circled,
-                          size: 18,
-                          color: AppTheme.secondaryText(isDark),
-                        ),
-                      ),
-                    );
-                  },
-                ),
-              ],
-            ),
+              );
+            },
           ),
         ],
       ),
@@ -1090,6 +894,7 @@ class CallHistoryViewState extends State<CallHistoryView> {
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final topPadding = MediaQuery.paddingOf(context).top;
+    final bottomPadding = MediaQuery.paddingOf(context).bottom;
     final isIos = !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
 
     return ValueListenableBuilder<List<ChatConversation>>(
@@ -1101,319 +906,602 @@ class CallHistoryViewState extends State<CallHistoryView> {
 
         final query = _searchController.text.trim().toLowerCase();
 
-        final filteredLogs = _callLogs.where((log) {
+        final scopeLogs = _callLogs.where((log) {
           final peerName = _getPeerName(log, conversations).toLowerCase();
           final matchesQuery = query.isEmpty || peerName.contains(query);
-
+          if (!matchesQuery) return false;
           if (_filter == CallHistoryFilter.missed) {
-            return matchesQuery && log.isMissed;
+            return log.isMissed;
           }
-          return matchesQuery;
+          return true;
+        }).toList();
+
+        final voiceCount = scopeLogs
+            .where((l) => l.callType.toLowerCase() != 'video')
+            .length;
+        final videoCount = scopeLogs.length - voiceCount;
+
+        final filteredLogs = scopeLogs.where((log) {
+          final isVideo = log.callType.toLowerCase() == 'video';
+          if (_mediaFilter == CallHistoryMediaFilter.voice) return !isVideo;
+          if (_mediaFilter == CallHistoryMediaFilter.video) return isVideo;
+          return true;
         }).toList();
 
         final missedCount = _callLogs.where((l) => l.isMissed).length;
-
         final allFilteredSelected = filteredLogs.isNotEmpty &&
             _selectedIds.containsAll(filteredLogs.map((e) => e.id));
+
+        final sections = groupCallLogsByDate(filteredLogs);
+        final listEntries = <_CallListEntry>[];
+        for (final section in sections) {
+          listEntries.add(_CallListEntry.header(section.title, section.logs.length));
+          for (var i = 0; i < section.logs.length; i++) {
+            listEntries.add(
+              _CallListEntry.row(
+                sectionTitle: section.title,
+                log: section.logs[i],
+                isFirst: i == 0,
+                isLast: i == section.logs.length - 1,
+              ),
+            );
+          }
+        }
+
+        final peerSummaries = _buildPeerSummaries(
+          _filter == CallHistoryFilter.missed ? filteredLogs : _callLogs,
+          conversations,
+        );
+        final filteredSummaries = _buildPeerSummaries(filteredLogs, conversations);
+        final quickRedialPeers = _buildPeerSummaries(_callLogs, conversations)
+            .take(8)
+            .toList(growable: false);
 
         final currentUser = ServerApiService.instance.currentUser;
         final rawUserName = (currentUser?.name.trim().isNotEmpty == true)
             ? currentUser!.name.trim()
             : AppPreferences.getDisplayName();
-        final rawAvatar = currentUser?.avatarUrl ?? AppPreferences.getProfileImagePath();
+        final rawAvatar =
+            currentUser?.avatarUrl ?? AppPreferences.getProfileImagePath();
         final resolvedAvatarUrl = resolveAvatarUrl(rawAvatar);
         final cachedOrResolvedAvatar = resolvedAvatarUrl != null
-            ? (AttachmentCacheService.instance.resolveLocalPathSync(resolvedAvatarUrl) ??
+            ? (AttachmentCacheService.instance
+                    .resolveLocalPathSync(resolvedAvatarUrl) ??
                 resolvedAvatarUrl)
             : rawAvatar;
 
-        return Stack(
-          children: [
-            CustomScrollView(
-              controller: _scrollController,
-              keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-              physics: const BouncingScrollPhysics(
-                parent: AlwaysScrollableScrollPhysics(),
-              ),
-              slivers: [
-                if (isIos) ...[
-                  SliverToBoxAdapter(
-                    child: SizedBox(height: topPadding + 56),
-                  ),
-                  CupertinoSliverRefreshControl(onRefresh: loadCallHistory),
-                  SliverToBoxAdapter(
-                    child: _buildIosTitleAndSearch(isDark),
-                  ),
-                ] else ...[
-                  // Android persistent header (kept as-is)
-                  SliverPersistentHeader(
-                    pinned: true,
-                    delegate: _CallHistoryHeaderDelegate(
-                      topPadding: topPadding,
-                      isDark: isDark,
-                      filter: _filter,
-                      searchController: _searchController,
-                      isSelectionMode: _isSelectionMode,
-                      selectedCount: _selectedIds.length,
-                      totalCount: filteredLogs.length,
-                      missedCount: missedCount,
-                      allFilteredSelected: allFilteredSelected,
-                      onFilterChanged: (f) => setState(() => _filter = f),
-                      onRefresh: loadCallHistory,
-                      onToggleSelectionMode: _toggleSelectionMode,
-                      onSelectAllToggle: () => _selectAll(filteredLogs),
-                      onClearAllTap: _confirmClearAll,
-                    ),
-                  ),
-                  CupertinoSliverRefreshControl(onRefresh: loadCallHistory),
-                ],
+        return LayoutBuilder(
+          builder: (context, constraints) {
+            final width = constraints.maxWidth;
+            final isExpanded = width >= 840;
+            final isMedium = width >= 600 && !isExpanded;
+            final horizontalPadding = isExpanded ? 16.0 : (isMedium ? 24.0 : 16.0);
+            final showDualActions = isMedium;
 
-                // Call log items
-                if (_isLoading)
-                  SliverPadding(
-                    padding: const EdgeInsets.only(top: 8, bottom: 120),
-                    sliver: SliverList(
-                      delegate: SliverChildBuilderDelegate(
-                        (context, index) => const CallHistoryShimmerTile(),
-                        childCount: 8,
+            CallHistoryPeerSummary? activeSummary;
+            if (isExpanded && filteredSummaries.isNotEmpty) {
+              activeSummary = filteredSummaries.firstWhere(
+                (s) => s.peerId == _selectedPeerId,
+                orElse: () => peerSummaries.firstWhere(
+                  (s) => s.peerId == _selectedPeerId,
+                  orElse: () => filteredSummaries.first,
+                ),
+              );
+            }
+
+            Widget buildScrollBody({required bool inSplitPane}) {
+              final listBottomPadding = _isSelectionMode
+                  ? (164.0 + bottomPadding)
+                  : (104.0 + bottomPadding);
+
+              final scrollView = CustomScrollView(
+                controller: _scrollController,
+                keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+                physics: isIos
+                    ? const BouncingScrollPhysics(
+                        parent: AlwaysScrollableScrollPhysics(),
+                      )
+                    : const AlwaysScrollableScrollPhysics(),
+                slivers: [
+                  if (isIos) ...[
+                    SliverToBoxAdapter(
+                      child: SizedBox(height: topPadding + 56),
+                    ),
+                    CupertinoSliverRefreshControl(onRefresh: loadCallHistory),
+                    SliverToBoxAdapter(
+                      child: _buildIosTitleAndSearch(
+                        isDark,
+                        horizontalPadding: horizontalPadding,
                       ),
                     ),
-                  )
-                else if (filteredLogs.isEmpty)
-                  SliverFillRemaining(
-                    hasScrollBody: false,
-                    child: Center(
+                  ] else ...[
+                    SliverPersistentHeader(
+                      pinned: true,
+                      delegate: _CallHistoryHeaderDelegate(
+                        topPadding: topPadding,
+                        horizontalPadding: horizontalPadding,
+                        isDark: isDark,
+                        filter: _filter,
+                        isSelectionMode: _isSelectionMode,
+                        selectedCount: _selectedIds.length,
+                        totalCount: filteredLogs.length,
+                        missedCount: missedCount,
+                        allFilteredSelected: allFilteredSelected,
+                        onFilterChanged: (f) => setState(() => _filter = f),
+                        onToggleSelectionMode: _toggleSelectionMode,
+                        onSelectAllToggle: () => _selectAll(filteredLogs),
+                        onClearAllTap: _confirmClearAll,
+                      ),
+                    ),
+                    SliverToBoxAdapter(
                       child: Padding(
-                        padding: const EdgeInsets.all(32.0),
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Container(
-                              width: 72,
-                              height: 72,
-                              decoration: BoxDecoration(
-                                color: isDark
-                                    ? const Color(0xFF2C2C2E)
-                                    : const Color(0xFFF2F2F7),
-                                shape: BoxShape.circle,
-                              ),
-                              child: Icon(
-                                _filter == CallHistoryFilter.missed
-                                    ? Icons.phone_missed_rounded
-                                    : CupertinoIcons.phone_fill,
-                                size: 34,
-                                color: AppTheme.secondaryText(isDark),
-                              ),
-                            ),
-                            const SizedBox(height: 16),
-                            Text(
-                              _filter == CallHistoryFilter.missed
-                                  ? 'No Missed Calls'
-                                  : 'No Call History',
-                              style: TextStyle(
-                                fontSize: 18,
-                                fontWeight: FontWeight.bold,
-                                color: AppTheme.primaryText(isDark),
-                              ),
-                            ),
-                            const SizedBox(height: 6),
-                            Text(
-                              _filter == CallHistoryFilter.missed
-                                  ? 'You have no missed voice or video calls.'
-                                  : 'Voice and video calls you make or receive will appear here.',
-                              textAlign: TextAlign.center,
-                              style: TextStyle(
-                                fontSize: 13,
-                                color: AppTheme.secondaryText(isDark),
-                              ),
-                            ),
-                            const SizedBox(height: 70),
-                          ],
+                        padding: EdgeInsets.fromLTRB(
+                          horizontalPadding,
+                          10,
+                          horizontalPadding,
+                          6,
+                        ),
+                        child: _buildSearchField(isDark),
+                      ),
+                    ),
+                  ],
+
+                  if (!_isLoading && _callLogs.isNotEmpty)
+                    SliverToBoxAdapter(
+                      child: Padding(
+                        padding: const EdgeInsets.only(top: 2, bottom: 4),
+                        child: CallHistoryMediaFilterBar(
+                          selected: _mediaFilter,
+                          totalCount: scopeLogs.length,
+                          voiceCount: voiceCount,
+                          videoCount: videoCount,
+                          isDark: isDark,
+                          horizontalPadding: horizontalPadding,
+                          onChanged: (next) =>
+                              setState(() => _mediaFilter = next),
                         ),
                       ),
                     ),
-                  )
-                else
-                  SliverPadding(
-                    padding: EdgeInsets.only(
-                      top: 8,
-                      bottom: _isSelectionMode
-                          ? (160 + (MediaQuery.paddingOf(context).bottom > 0 ? MediaQuery.paddingOf(context).bottom : 0))
-                          : (100 + (MediaQuery.paddingOf(context).bottom > 0 ? MediaQuery.paddingOf(context).bottom : 0)),
-                    ),
-                    sliver: SliverList(
-                      delegate: SliverChildBuilderDelegate(
-                        (context, index) {
-                          if (index < filteredLogs.length) {
-                            final log = filteredLogs[index];
-                            return _buildCallLogTile(
-                              log: log,
-                              conversations: conversations,
-                              isDark: isDark,
+
+                  if (!_isLoading &&
+                      !_isSelectionMode &&
+                      query.isEmpty &&
+                      _filter == CallHistoryFilter.all &&
+                      _mediaFilter == CallHistoryMediaFilter.all &&
+                      quickRedialPeers.length >= 2)
+                    SliverToBoxAdapter(
+                      child: CallHistoryQuickRedialStrip(
+                        peers: quickRedialPeers,
+                        isDark: isDark,
+                        horizontalPadding: horizontalPadding,
+                        onTapPeer: (peer) {
+                          if (isExpanded) {
+                            setState(() => _selectedPeerId = peer.peerId);
+                          } else {
+                            final isVideo =
+                                peer.latestLog.callType.toLowerCase() == 'video';
+                            _makeCall(
+                              peer.latestLog,
+                              conversations,
+                              isVideo ? CallType.video : CallType.voice,
                             );
                           }
-                          return const CallHistoryShimmerTile();
                         },
-                        childCount: filteredLogs.length + (_isLoadingMore ? 2 : 0),
+                      ),
+                    ),
+
+                  if (_isLoading)
+                    SliverToBoxAdapter(
+                      child: Padding(
+                        padding: const EdgeInsets.only(top: 6, bottom: 120),
+                        child: CallHistorySkeletonList(
+                          horizontalMargin: horizontalPadding,
+                        ),
+                      ),
+                    )
+                  else if (filteredLogs.isEmpty)
+                    SliverFillRemaining(
+                      hasScrollBody: false,
+                      child: _buildEmptyState(query, isDark),
+                    )
+                  else
+                    SliverPadding(
+                      padding: EdgeInsets.only(bottom: listBottomPadding),
+                      sliver: SliverList(
+                        delegate: SliverChildBuilderDelegate(
+                          (context, index) {
+                            if (index < listEntries.length) {
+                              final entry = listEntries[index];
+                              if (entry.isHeader) {
+                                return CallHistorySectionHeader(
+                                  title: entry.sectionTitle,
+                                  count: entry.sectionCount,
+                                  isDark: isDark,
+                                  horizontalPadding: horizontalPadding,
+                                );
+                              }
+                              return _buildCallLogTile(
+                                log: entry.log!,
+                                conversations: conversations,
+                                sectionTitle: entry.sectionTitle,
+                                isDark: isDark,
+                                isFirst: entry.isFirst,
+                                isLast: entry.isLast,
+                                horizontalMargin: horizontalPadding,
+                                showDualActions: showDualActions,
+                                isExpandedLayout: isExpanded,
+                                activePeerId: activeSummary?.peerId,
+                              );
+                            }
+                            return Padding(
+                              padding: const EdgeInsets.only(top: 10),
+                              child: CallHistorySkeletonList(
+                                itemCount: 2,
+                                horizontalMargin: horizontalPadding,
+                              ),
+                            );
+                          },
+                          childCount:
+                              listEntries.length + (_isLoadingMore ? 1 : 0),
+                        ),
+                      ),
+                    ),
+                ],
+              );
+
+              final content = isIos
+                  ? scrollView
+                  : RefreshIndicator(
+                      onRefresh: loadCallHistory,
+                      edgeOffset: topPadding + 104,
+                      color: AppTheme.primaryColor,
+                      child: scrollView,
+                    );
+
+              if (!inSplitPane && isMedium) {
+                return Align(
+                  alignment: Alignment.topCenter,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 680),
+                    child: content,
+                  ),
+                );
+              }
+              return content;
+            }
+
+            final dividerColor = isDark
+                ? Colors.white.withValues(alpha: 0.08)
+                : Colors.black.withValues(alpha: 0.07);
+
+            return Stack(
+              children: [
+                if (isExpanded)
+                  Row(
+                    children: [
+                      SizedBox(
+                        width: (width * 0.42).clamp(380.0, 440.0),
+                        child: buildScrollBody(inSplitPane: true),
+                      ),
+                      VerticalDivider(
+                        width: 1,
+                        thickness: 0.8,
+                        color: dividerColor,
+                      ),
+                      Expanded(
+                        child: Padding(
+                          padding: EdgeInsets.only(
+                            top: isIos ? topPadding + 56 : topPadding,
+                          ),
+                          child: CallHistoryPeerDetailPane(
+                            summary: activeSummary,
+                            currentUserId:
+                                _currentUserId ?? ServerApiService.instance.currentUserId,
+                            isDark: isDark,
+                            onVoiceCall: activeSummary == null
+                                ? () {}
+                                : () => _makeCall(
+                                      activeSummary!.latestLog,
+                                      conversations,
+                                      CallType.voice,
+                                    ),
+                            onVideoCall: activeSummary == null
+                                ? () {}
+                                : () => _makeCall(
+                                      activeSummary!.latestLog,
+                                      conversations,
+                                      CallType.video,
+                                    ),
+                            onMessage: activeSummary == null
+                                ? () {}
+                                : () => _openMessageThread(
+                                      activeSummary!.latestLog,
+                                      conversations,
+                                    ),
+                            onDeleteLog: _confirmDeleteSingle,
+                          ),
+                        ),
+                      ),
+                    ],
+                  )
+                else
+                  buildScrollBody(inSplitPane: false),
+
+                // Floating Native iOS 26 Liquid Glass Call History Header (Edit | All/Missed | Filter)
+                if (isIos)
+                  Positioned(
+                    top: 0,
+                    left: 0,
+                    right: isExpanded
+                        ? null
+                        : 0,
+                    width: isExpanded
+                        ? (width * 0.42).clamp(380.0, 440.0)
+                        : null,
+                    child: IosLiquidGlassCallHistoryHeader(
+                      filter:
+                          _filter == CallHistoryFilter.missed ? 'missed' : 'all',
+                      isDark: isDark,
+                      isSelectionMode: _isSelectionMode,
+                      selectedCount: _selectedIds.length,
+                      totalCount: _callLogs.length,
+                      missedCount: missedCount,
+                      allFilteredSelected: allFilteredSelected,
+                      userName: rawUserName,
+                      avatarPath: cachedOrResolvedAvatar,
+                      authToken: ServerApiService.instance.authToken,
+                      topInset: topPadding,
+                      onFilterChanged: (next) {
+                        setState(() {
+                          _filter = next == 'missed'
+                              ? CallHistoryFilter.missed
+                              : CallHistoryFilter.all;
+                        });
+                      },
+                      onSelectModeRequested: () {
+                        if (!_isSelectionMode && _callLogs.isNotEmpty) {
+                          setState(() {
+                            _isSelectionMode = true;
+                            _selectedIds.clear();
+                          });
+                        }
+                      },
+                      onClearAllRequested: _confirmClearAll,
+                      onSelectAllToggle: () => _selectAll(filteredLogs),
+                      onDoneSelection: _toggleSelectionMode,
+                    ),
+                  ),
+
+                // Adaptive Selection Mode Bottom Floating Delete Action Bar
+                if (_isSelectionMode)
+                  Positioned(
+                    left: 16,
+                    right: 16,
+                    bottom: (bottomPadding > 0 ? bottomPadding : 10) + 84,
+                    child: Center(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 480),
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(24),
+                          child: BackdropFilter(
+                            filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                                vertical: 10,
+                              ),
+                              decoration: BoxDecoration(
+                                color: isDark
+                                    ? const Color(0xEE1C1C1E)
+                                    : Colors.white.withValues(alpha: 0.94),
+                                borderRadius: BorderRadius.circular(24),
+                                border: Border.all(
+                                  color: AppTheme.glassBorder(isDark),
+                                  width: 0.6,
+                                ),
+                                boxShadow: [
+                                  BoxShadow(
+                                    color: Colors.black.withValues(alpha: 0.25),
+                                    blurRadius: 18,
+                                    offset: const Offset(0, 6),
+                                  ),
+                                ],
+                              ),
+                              child: Row(
+                                children: [
+                                  TextButton(
+                                    onPressed: () => _selectAll(filteredLogs),
+                                    style: TextButton.styleFrom(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 10,
+                                        vertical: 8,
+                                      ),
+                                      minimumSize: Size.zero,
+                                    ),
+                                    child: Text(
+                                      allFilteredSelected ? 'Clear' : 'All',
+                                      style: const TextStyle(
+                                        fontSize: 14,
+                                        fontWeight: FontWeight.w700,
+                                        color: AppTheme.primaryColor,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 4),
+                                  Expanded(
+                                    child: Text(
+                                      '${_selectedIds.length} Selected',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 14.5,
+                                        fontWeight: FontWeight.w700,
+                                        color: AppTheme.primaryText(isDark),
+                                        fontFeatures: const [
+                                          FontFeature.tabularFigures(),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                  CupertinoButton(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 18,
+                                      vertical: 10,
+                                    ),
+                                    color: const Color(0xFFFF3B30),
+                                    disabledColor: const Color(0xFFFF3B30)
+                                        .withValues(alpha: 0.38),
+                                    borderRadius: BorderRadius.circular(16),
+                                    onPressed:
+                                        (_selectedIds.isNotEmpty && !_isDeleting)
+                                            ? _deleteSelectedLogs
+                                            : null,
+                                    child: _isDeleting
+                                        ? const CupertinoActivityIndicator(
+                                            color: Colors.white,
+                                          )
+                                        : Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              const Icon(
+                                                CupertinoIcons.trash,
+                                                size: 16,
+                                                color: Colors.white,
+                                              ),
+                                              const SizedBox(width: 6),
+                                              Text(
+                                                'Delete (${_selectedIds.length})',
+                                                style: const TextStyle(
+                                                  fontSize: 14,
+                                                  fontWeight: FontWeight.w700,
+                                                  color: Colors.white,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
                       ),
                     ),
                   ),
               ],
-            ),
-
-            // Floating Native iOS 26 Liquid Glass Call History Header (Edit | All/Missed | Filter)
-            if (isIos)
-              Positioned(
-                top: 0,
-                left: 0,
-                right: 0,
-                child: IosLiquidGlassCallHistoryHeader(
-                  filter: _filter == CallHistoryFilter.missed ? 'missed' : 'all',
-                  isDark: isDark,
-                  isSelectionMode: _isSelectionMode,
-                  selectedCount: _selectedIds.length,
-                  totalCount: _callLogs.length,
-                  missedCount: missedCount,
-                  allFilteredSelected: allFilteredSelected,
-                  userName: rawUserName,
-                  avatarPath: cachedOrResolvedAvatar,
-                  authToken: ServerApiService.instance.authToken,
-                  topInset: topPadding,
-                  onFilterChanged: (next) {
-                    setState(() {
-                      _filter = next == 'missed'
-                          ? CallHistoryFilter.missed
-                          : CallHistoryFilter.all;
-                    });
-                  },
-                  onSelectModeRequested: () {
-                    if (!_isSelectionMode && _callLogs.isNotEmpty) {
-                      setState(() {
-                        _isSelectionMode = true;
-                        _selectedIds.clear();
-                      });
-                    }
-                  },
-                  onClearAllRequested: _confirmClearAll,
-                  onSelectAllToggle: () => _selectAll(filteredLogs),
-                  onDoneSelection: _toggleSelectionMode,
-                ),
-              ),
-
-            // Selection Mode Bottom Floating Delete Action Bar
-            if (_isSelectionMode)
-              Positioned(
-                left: 16,
-                right: 16,
-                bottom: (MediaQuery.paddingOf(context).bottom > 0
-                        ? MediaQuery.paddingOf(context).bottom
-                        : 10) +
-                    84,
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(24),
-                  child: BackdropFilter(
-                    filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                      decoration: BoxDecoration(
-                        color: isDark
-                            ? const Color(0xEE1C1C1E)
-                            : Colors.white.withValues(alpha: 0.92),
-                        borderRadius: BorderRadius.circular(24),
-                        border: Border.all(
-                          color: AppTheme.glassBorder(isDark),
-                          width: 0.6,
-                        ),
-                        boxShadow: [
-                          BoxShadow(
-                            color: Colors.black.withValues(alpha: 0.3),
-                            blurRadius: 16,
-                            offset: const Offset(0, 4),
-                          ),
-                        ],
-                      ),
-                      child: Row(
-                        children: [
-                          Text(
-                            '${_selectedIds.length} Selected',
-                            style: TextStyle(
-                              fontSize: 14.5,
-                              fontWeight: FontWeight.w700,
-                              color: AppTheme.primaryText(isDark),
-                            ),
-                          ),
-                          const Spacer(),
-                          CupertinoButton(
-                            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
-                            color: const Color(0xFFFF3B30),
-                            disabledColor: const Color(0xFFFF3B30).withValues(alpha: 0.4),
-                            borderRadius: BorderRadius.circular(16),
-                            onPressed: (_selectedIds.isNotEmpty && !_isDeleting)
-                                ? _deleteSelectedLogs
-                                : null,
-                            child: _isDeleting
-                                ? const CupertinoActivityIndicator(color: Colors.white)
-                                : Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      const Icon(
-                                        CupertinoIcons.trash,
-                                        size: 16,
-                                        color: Colors.white,
-                                      ),
-                                      const SizedBox(width: 6),
-                                      Text(
-                                        'Delete (${_selectedIds.length})',
-                                        style: const TextStyle(
-                                          fontSize: 14,
-                                          fontWeight: FontWeight.w700,
-                                          color: Colors.white,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-          ],
+            );
+          },
         );
       },
     );
   }
+
+  Widget _buildEmptyState(String query, bool isDark) {
+    if (query.isNotEmpty) {
+      return CallHistoryEmptyState(
+        icon: CupertinoIcons.search,
+        title: 'No Matching Calls',
+        message: 'No calls matched "$query". Try another name.',
+        actionLabel: 'Clear Search',
+        onAction: () => _searchController.clear(),
+        isDark: isDark,
+      );
+    }
+    if (_mediaFilter != CallHistoryMediaFilter.all) {
+      final isVideo = _mediaFilter == CallHistoryMediaFilter.video;
+      return CallHistoryEmptyState(
+        icon: isVideo
+            ? CupertinoIcons.video_camera
+            : CupertinoIcons.phone,
+        title: isVideo ? 'No Video Calls' : 'No Voice Calls',
+        message: isVideo
+            ? 'Video calls matching your current filter will appear here.'
+            : 'Voice calls matching your current filter will appear here.',
+        actionLabel: 'Show All Calls',
+        onAction: () => setState(() => _mediaFilter = CallHistoryMediaFilter.all),
+        isDark: isDark,
+      );
+    }
+    if (_filter == CallHistoryFilter.missed) {
+      return CallHistoryEmptyState(
+        icon: Icons.phone_missed_rounded,
+        title: 'No Missed Calls',
+        message: 'You are all caught up on voice and video calls.',
+        actionLabel: 'View All Calls',
+        onAction: () => setState(() => _filter = CallHistoryFilter.all),
+        isDark: isDark,
+      );
+    }
+    return CallHistoryEmptyState(
+      icon: CupertinoIcons.phone_fill,
+      title: 'No Call History',
+      message: 'Voice and video calls you make or receive will appear here.',
+      isDark: isDark,
+    );
+  }
+}
+
+class _CallListEntry {
+  final String sectionTitle;
+  final int sectionCount;
+  final CallHistoryModel? log;
+  final bool isFirst;
+  final bool isLast;
+
+  const _CallListEntry._({
+    required this.sectionTitle,
+    required this.sectionCount,
+    this.log,
+    this.isFirst = false,
+    this.isLast = false,
+  });
+
+  bool get isHeader => log == null;
+
+  factory _CallListEntry.header(String title, int count) =>
+      _CallListEntry._(sectionTitle: title, sectionCount: count);
+
+  factory _CallListEntry.row({
+    required String sectionTitle,
+    required CallHistoryModel log,
+    required bool isFirst,
+    required bool isLast,
+  }) =>
+      _CallListEntry._(
+        sectionTitle: sectionTitle,
+        sectionCount: 0,
+        log: log,
+        isFirst: isFirst,
+        isLast: isLast,
+      );
 }
 
 class _CallHistoryHeaderDelegate extends SliverPersistentHeaderDelegate {
   final double topPadding;
+  final double horizontalPadding;
   final bool isDark;
   final CallHistoryFilter filter;
-  final TextEditingController searchController;
   final bool isSelectionMode;
   final int selectedCount;
   final int totalCount;
   final int missedCount;
   final bool allFilteredSelected;
   final ValueChanged<CallHistoryFilter> onFilterChanged;
-  final Future<void> Function() onRefresh;
   final VoidCallback onToggleSelectionMode;
   final VoidCallback onSelectAllToggle;
   final VoidCallback onClearAllTap;
 
   _CallHistoryHeaderDelegate({
     required this.topPadding,
+    this.horizontalPadding = 16,
     required this.isDark,
     required this.filter,
-    required this.searchController,
     required this.isSelectionMode,
     required this.selectedCount,
     required this.totalCount,
     required this.missedCount,
     required this.allFilteredSelected,
     required this.onFilterChanged,
-    required this.onRefresh,
     required this.onToggleSelectionMode,
     required this.onSelectAllToggle,
     required this.onClearAllTap,
@@ -1435,7 +1523,12 @@ class _CallHistoryHeaderDelegate extends SliverPersistentHeaderDelegate {
       child: BackdropFilter(
         filter: ImageFilter.blur(sigmaX: 20, sigmaY: 20),
         child: Container(
-          padding: EdgeInsets.only(top: topPadding, left: 16, right: 16, bottom: 8),
+          padding: EdgeInsets.only(
+            top: topPadding,
+            left: horizontalPadding,
+            right: horizontalPadding,
+            bottom: 8,
+          ),
           decoration: BoxDecoration(
             color: AppTheme.glassSurface(isDark),
             border: Border(
@@ -1657,6 +1750,7 @@ class _CallHistoryHeaderDelegate extends SliverPersistentHeaderDelegate {
   @override
   bool shouldRebuild(covariant _CallHistoryHeaderDelegate oldDelegate) {
     return oldDelegate.filter != filter ||
+        oldDelegate.horizontalPadding != horizontalPadding ||
         oldDelegate.isDark != isDark ||
         oldDelegate.isSelectionMode != isSelectionMode ||
         oldDelegate.selectedCount != selectedCount ||
@@ -1830,6 +1924,7 @@ class AppleSlideToDelete extends StatefulWidget {
   final Future<bool?> Function() onConfirmDelete;
   final VoidCallback onDelete;
   final bool enabled;
+  final double horizontalMargin;
 
   const AppleSlideToDelete({
     super.key,
@@ -1840,6 +1935,7 @@ class AppleSlideToDelete extends StatefulWidget {
     required this.onConfirmDelete,
     required this.onDelete,
     this.enabled = true,
+    this.horizontalMargin = 16,
   });
 
   @override
@@ -1855,6 +1951,7 @@ class _AppleSlideToDeleteState extends State<AppleSlideToDelete>
   late final AnimationController _c; // value = how far the row is dragged (px)
   bool _isDeleting = false;
   bool _pastFull = false;
+  double _lastRowWidth = 360.0;
 
   @override
   void initState() {
@@ -1899,8 +1996,7 @@ class _AppleSlideToDeleteState extends State<AppleSlideToDelete>
     if (!mounted) return;
 
     if (confirm == true) {
-      final w = MediaQuery.sizeOf(context).width;
-      await _springTo(w);
+      await _springTo(_lastRowWidth);
       if (mounted) widget.onDelete();
     } else {
       _isDeleting = false;
@@ -1912,87 +2008,96 @@ class _AppleSlideToDeleteState extends State<AppleSlideToDelete>
   Widget build(BuildContext context) {
     if (!widget.enabled) return widget.child;
 
-    final w = MediaQuery.sizeOf(context).width;
-    final fullThreshold = w * 0.5;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final w = constraints.hasBoundedWidth && constraints.maxWidth > 0
+            ? constraints.maxWidth
+            : MediaQuery.sizeOf(context).width;
+        _lastRowWidth = w;
+        final fullThreshold = w * 0.5;
+        final maxBubble = math.max(_bubble, w - (widget.horizontalMargin * 2));
 
-    return GestureDetector(
-      behavior: HitTestBehavior.translucent,
-      onHorizontalDragStart: (_) => _c.stop(),
-      onHorizontalDragUpdate: (d) {
-        if (_isDeleting) return;
-        if (_c.value <= 0 && d.delta.dx < 0) widget.onSwipeStarted();
+        return GestureDetector(
+          behavior: HitTestBehavior.translucent,
+          onHorizontalDragStart: (_) => _c.stop(),
+          onHorizontalDragUpdate: (d) {
+            if (_isDeleting) return;
+            if (_c.value <= 0 && d.delta.dx < 0) widget.onSwipeStarted();
 
-        final v = math.max(0.0, _c.value - d.delta.dx);
-        _c.value = v;
+            final v = math.max(0.0, _c.value - d.delta.dx);
+            _c.value = v;
 
-        final past = v >= fullThreshold;
-        if (past != _pastFull) {
-          _pastFull = past;
-          HapticFeedback.mediumImpact();
-        }
-      },
-      onHorizontalDragEnd: (d) {
-        if (_isDeleting) return;
-        final vel = -(d.primaryVelocity ?? 0); // + = moving left (opening)
+            final past = v >= fullThreshold;
+            if (past != _pastFull) {
+              _pastFull = past;
+              HapticFeedback.mediumImpact();
+            }
+          },
+          onHorizontalDragEnd: (d) {
+            if (_isDeleting) return;
+            final vel = -(d.primaryVelocity ?? 0); // + = moving left (opening)
 
-        if (_c.value >= fullThreshold || vel > 1400) {
-          _pastFull = false;
-          _triggerDelete();
-        } else if (_c.value > _openOffset / 2 || vel > 300) {
-          _springTo(_openOffset, velocity: vel);
-        } else {
-          _springTo(0, velocity: vel);
-        }
-      },
-      child: AnimatedBuilder(
-        animation: _c,
-        child: widget.child,
-        builder: (context, child) {
-          final o = math.max(0.0, _c.value);
-          final progress = (o / _openOffset).clamp(0.0, 1.0);
-          // Circle at rest, smoothly stretches into a capsule pill on deeper swipe
-          final bubbleWidth = o <= _openOffset
-              ? _bubble
-              : (o - _gap).clamp(_bubble, w - 32);
-          final isOpen = o > 1;
+            if (_c.value >= fullThreshold || vel > 1400) {
+              _pastFull = false;
+              _triggerDelete();
+            } else if (_c.value > _openOffset / 2 || vel > 300) {
+              _springTo(_openOffset, velocity: vel);
+            } else {
+              _springTo(0, velocity: vel);
+            }
+          },
+          child: ClipRect(
+            child: AnimatedBuilder(
+              animation: _c,
+              child: widget.child,
+              builder: (context, child) {
+                final o = math.max(0.0, _c.value);
+                final progress = (o / _openOffset).clamp(0.0, 1.0);
+                final bubbleWidth = o <= _openOffset
+                    ? _bubble
+                    : (o - _gap).clamp(_bubble, maxBubble);
+                final isOpen = o > 1;
 
-          return Stack(
-            clipBehavior: Clip.none,
-            children: [
-              if (o > 0)
-                Positioned(
-                  right: 16, // same as tile's horizontal margin
-                  top: 0,
-                  bottom: 0,
-                  child: Center(
-                    child: Opacity(
-                      opacity: progress,
-                      child: Transform.scale(
-                        scale: 0.45 + 0.55 * progress,
-                        alignment: Alignment.centerRight,
-                        child: _GlassDeleteBubble(
-                          width: bubbleWidth,
-                          height: _bubble,
-                          onTap: _triggerDelete,
+                return Stack(
+                  clipBehavior: Clip.none,
+                  children: [
+                    if (o > 0)
+                      Positioned(
+                        right: widget.horizontalMargin,
+                        top: 0,
+                        bottom: 0,
+                        child: Center(
+                          child: Opacity(
+                            opacity: progress,
+                            child: Transform.scale(
+                              scale: 0.45 + 0.55 * progress,
+                              alignment: Alignment.centerRight,
+                              child: _GlassDeleteBubble(
+                                width: bubbleWidth,
+                                height: _bubble,
+                                onTap: _triggerDelete,
+                              ),
+                            ),
+                          ),
                         ),
                       ),
+                    Transform.translate(
+                      offset: Offset(-o, 0),
+                      child: isOpen
+                          ? GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              onTap: () => _springTo(0),
+                              child: AbsorbPointer(child: child),
+                            )
+                          : child,
                     ),
-                  ),
-                ),
-              Transform.translate(
-                offset: Offset(-o, 0),
-                child: isOpen
-                    ? GestureDetector(
-                        behavior: HitTestBehavior.opaque,
-                        onTap: () => _springTo(0), // tap row = close, no call
-                        child: AbsorbPointer(child: child),
-                      )
-                    : child,
-              ),
-            ],
-          );
-        },
-      ),
+                  ],
+                );
+              },
+            ),
+          ),
+        );
+      },
     );
   }
 }

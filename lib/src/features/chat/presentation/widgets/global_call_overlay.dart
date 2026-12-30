@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:securecalc/src/app.dart';
 import 'package:securecalc/src/core/widgets/ios_avatar.dart';
 import '../../../subscription/domain/services/ad_manager_service.dart';
+import '../../../subscription/presentation/pages/pro_paywall_sheet.dart';
 import '../../../subscription/presentation/widgets/call_limit_dialog.dart';
 import '../../../subscription/presentation/widgets/vault_banner_ad.dart';
 import '../../domain/services/call_island_manager.dart';
@@ -52,7 +53,16 @@ class _GlobalCallOverlayState extends State<GlobalCallOverlay> {
       final dialogCtx = navigatorKey.currentContext ?? context;
       if (!dialogCtx.mounted) return;
       unawaited(
-        CallLimitDialog.show(dialogCtx, serverMessage: event.message),
+        CallLimitDialog.show(
+          dialogCtx,
+          serverMessage: event.message,
+          onUpgradeTap: () {
+            final paywallCtx = navigatorKey.currentContext;
+            if (paywallCtx != null && paywallCtx.mounted) {
+              unawaited(ProPaywallSheet.show(paywallCtx));
+            }
+          },
+        ),
       );
     });
   }

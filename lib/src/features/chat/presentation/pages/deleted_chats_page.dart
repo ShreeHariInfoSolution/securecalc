@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:securecalc/src/core/theme/app_theme.dart';
 import 'package:securecalc/src/core/utils/app_toast.dart';
+import 'package:securecalc/src/core/widgets/app_bottom_sheet.dart';
 import 'package:securecalc/src/core/widgets/ios_avatar.dart';
 
 import '../../domain/entities/chat_conversation.dart';
@@ -374,37 +375,20 @@ class _DeletedChatsPageState extends State<DeletedChatsPage> {
     );
   }
 
-  void _confirmPermanentDeleteChat(ServerChatModel chat) {
+  Future<void> _confirmPermanentDeleteChat(ServerChatModel chat) async {
     final displayName = _getDisplayName(chat);
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-
-    showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: isDark ? const Color(0xFF1C1C1E) : Colors.white,
-        title: const Text('Delete Permanently?'),
-        content: Text(
+    final confirm = await AppBottomSheet.showConfirm(
+      context,
+      title: 'Delete Permanently?',
+      message:
           'Are you sure you want to permanently delete chat with $displayName? This action cannot be undone.',
-          style: TextStyle(color: AppTheme.primaryText(isDark)),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () {
-              Navigator.of(ctx).pop();
-              _deleteChatPermanently(chat);
-            },
-            style: TextButton.styleFrom(
-              foregroundColor: Colors.redAccent,
-            ),
-            child: const Text('Delete Permanently'),
-          ),
-        ],
-      ),
+      confirmLabel: 'Delete Permanently',
+      icon: CupertinoIcons.trash_fill,
+      tone: AppSheetTone.destructive,
     );
+    if (confirm == true && mounted) {
+      await _deleteChatPermanently(chat);
+    }
   }
 
   Future<void> _deleteChatPermanently(ServerChatModel chat) async {
@@ -1188,25 +1172,13 @@ class _DeletedChatDetailPageState extends State<DeletedChatDetailPage> {
   }
 
   Future<void> _confirmPermanentDeleteMessage(ServerMessageModel message) async {
-    final confirm = await showCupertinoDialog<bool>(
-      context: context,
-      builder: (ctx) => CupertinoAlertDialog(
-        title: const Text('Delete Permanently?'),
-        content: const Text(
-          'Are you sure you want to permanently delete this message?',
-        ),
-        actions: [
-          CupertinoDialogAction(
-            child: const Text('Cancel'),
-            onPressed: () => Navigator.of(ctx).pop(false),
-          ),
-          CupertinoDialogAction(
-            isDestructiveAction: true,
-            child: const Text('Delete'),
-            onPressed: () => Navigator.of(ctx).pop(true),
-          ),
-        ],
-      ),
+    final confirm = await AppBottomSheet.showConfirm(
+      context,
+      title: 'Delete Permanently?',
+      message: 'Are you sure you want to permanently delete this message?',
+      confirmLabel: 'Delete',
+      icon: CupertinoIcons.trash_fill,
+      tone: AppSheetTone.destructive,
     );
 
     if (confirm == true && mounted) {
@@ -1246,25 +1218,14 @@ class _DeletedChatDetailPageState extends State<DeletedChatDetailPage> {
     final idsToDelete = List<int>.from(_selectedMessageIds);
     final count = idsToDelete.length;
 
-    final confirm = await showCupertinoDialog<bool>(
-      context: context,
-      builder: (ctx) => CupertinoAlertDialog(
-        title: Text('Delete $count ${count == 1 ? "Message" : "Messages"} Permanently?'),
-        content: const Text(
+    final confirm = await AppBottomSheet.showConfirm(
+      context,
+      title: 'Delete $count ${count == 1 ? "Message" : "Messages"} Permanently?',
+      message:
           'Are you sure you want to permanently delete the selected message(s)? This action cannot be undone.',
-        ),
-        actions: [
-          CupertinoDialogAction(
-            child: const Text('Cancel'),
-            onPressed: () => Navigator.of(ctx).pop(false),
-          ),
-          CupertinoDialogAction(
-            isDestructiveAction: true,
-            child: const Text('Delete'),
-            onPressed: () => Navigator.of(ctx).pop(true),
-          ),
-        ],
-      ),
+      confirmLabel: 'Delete',
+      icon: CupertinoIcons.trash_fill,
+      tone: AppSheetTone.destructive,
     );
 
     if (confirm == true && mounted) {

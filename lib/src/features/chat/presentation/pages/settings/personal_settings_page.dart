@@ -10,6 +10,7 @@ import 'package:securecalc/src/core/config/app_preferences.dart';
 import 'package:securecalc/src/core/theme/app_theme.dart';
 import 'package:securecalc/src/core/utils/app_toast.dart';
 import 'package:securecalc/src/core/utils/media_compression_service.dart';
+import 'package:securecalc/src/core/widgets/app_bottom_sheet.dart';
 import 'package:securecalc/src/core/widgets/compact_settings_header.dart';
 import 'package:securecalc/src/core/widgets/ios_avatar.dart';
 import 'package:securecalc/src/core/widgets/shake_panic_wrapper.dart';
@@ -33,6 +34,7 @@ class _PersonalSettingsPageState extends State<PersonalSettingsPage> {
   late TextEditingController _currentPasscodeController;
   late TextEditingController _newPasscodeController;
   late TextEditingController _reenterDuressForPinChangeController;
+  bool _editingFakePin = false;
   late TextEditingController _currentDuressController;
   late TextEditingController _newDuressController;
   String? _profileImagePath;
@@ -60,7 +62,7 @@ class _PersonalSettingsPageState extends State<PersonalSettingsPage> {
   Future<void> _refreshLockPinStatus() async {
     if (mounted) setState(() => _loadingLockPinStatus = true);
     try {
-      final status = await ServerApiService.instance.getLockPinStatus();
+      final status = await ServerApiService.instance.getLockPinStatus(refresh: true);
       if (mounted) {
         setState(() {
           _lockPinStatus = status;
@@ -281,35 +283,19 @@ class _PersonalSettingsPageState extends State<PersonalSettingsPage> {
           status = await Permission.camera.request();
           if (!status.isGranted && !status.isLimited) {
             if (mounted) {
-              showCupertinoDialog(
-                context: context,
-                builder: (ctx) => CupertinoAlertDialog(
-                  title: const Text('Camera Access Required'),
-                  content: const Text(
+              await AppBottomSheet.showPermission(
+                context,
+                title: 'Camera Access Required',
+                message:
                     'Calnox Vault needs camera access to update your profile avatar. Please enable Camera in Settings.',
-                  ),
-                  actions: [
-                    CupertinoDialogAction(
-                      child: const Text('Cancel'),
-                      onPressed: () => Navigator.pop(ctx),
-                    ),
-                    CupertinoDialogAction(
-                      isDefaultAction: true,
-                      child: const Text('Settings'),
-                      onPressed: () {
-                        Navigator.pop(ctx);
-                        openAppSettings();
-                      },
-                    ),
-                  ],
-                ),
+                icon: CupertinoIcons.camera_fill,
+                openSettingsLabel: 'Settings',
+                onOpenSettings: openAppSettings,
               );
             }
             return;
           }
         }
-      } else if (Platform.isAndroid) {
-        await [Permission.photos, Permission.storage].request();
       }
 
       final picked = await _picker.pickImage(
@@ -477,74 +463,39 @@ class _PersonalSettingsPageState extends State<PersonalSettingsPage> {
     );
   }
 
-  void _confirmAccountDeletion(BuildContext context) {
-    showDialog(
-      context: context,
-      builder: (dialogContext) {
-        return AlertDialog(
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(20),
-          ),
-          title: const Row(
-            children: [
-              Icon(Icons.delete_forever_rounded, color: Colors.red, size: 28),
-              SizedBox(width: 8),
-              Text('Delete Account & Data'),
-            ],
-          ),
-          content: const Text(
-            'This action permanently deletes your account profile, local credentials, and server session data. This action cannot be undone.',
-            style: TextStyle(fontSize: 14),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext),
-              child: const Text('Cancel'),
-            ),
-            ElevatedButton(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: Colors.red,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(12),
-                ),
-              ),
-              onPressed: () async {
-                Navigator.pop(dialogContext);
-                final error = await _pinController.deleteAccount();
-                if (!mounted) return;
-                if (error != null) {
-                  _showToast(error, isError: true);
-                  return;
-                }
-                ScaffoldMessenger.of(this.context).showSnackBar(
-                  const SnackBar(
-                    content: Text('Account profile and server data cleared.'),
-                    backgroundColor: Colors.red,
-                  ),
-                );
-                Navigator.of(this.context, rootNavigator: true)
-                    .pushAndRemoveUntil(
-                  PageRouteBuilder(
-                    transitionDuration: Duration.zero,
-                    reverseTransitionDuration: Duration.zero,
-                    pageBuilder: (_, _, _) {
-                      return const DeviceBootstrapPage();
-                    },
-                  ),
-                  (route) => false,
-                );
-              },
-              child: const Text(
-                'Delete Account',
-                style: TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-            ),
-          ],
-        );
-      },
+  Future<void> _confirmAccountDeletion(BuildContext context) async {
+    final confirmed = await AppBottomSheet.showConfirm(
+      context,
+      title: 'Delete Account & Data',
+      message:
+          'This action permanently deletes your account profile, local credentials, and server session data. This action cannot be undone.',
+      confirmLabel: 'Delete Account',
+      icon: CupertinoIcons.delete_solid,
+      tone: AppSheetTone.destructive,
+      showWarningBanner: true,
+    );
+    if (confirmed != true || !mounted) return;
+    final error = await _pinController.deleteAccount();
+    if (!mounted) return;
+    if (error != null) {
+      _showToast(error, isError: true);
+      return;
+    }
+    ScaffoldMessenger.of(this.context).showSnackBar(
+      const SnackBar(
+        content: Text('Account profile and server data cleared.'),
+        backgroundColor: Colors.red,
+      ),
+    );
+    Navigator.of(this.context, rootNavigator: true).pushAndRemoveUntil(
+      PageRouteBuilder(
+        transitionDuration: Duration.zero,
+        reverseTransitionDuration: Duration.zero,
+        pageBuilder: (_, _, _) {
+          return const DeviceBootstrapPage();
+        },
+      ),
+      (route) => false,
     );
   }
 
@@ -602,7 +553,8 @@ class _PersonalSettingsPageState extends State<PersonalSettingsPage> {
 
     _currentDuressController.clear();
     _newDuressController.clear();
-    _showToast('Decoy passcode updated successfully!');
+    setState(() => _editingFakePin = false);
+    _showToast('Fake PIN updated.');
   }
 
   @override
@@ -801,16 +753,16 @@ class _PersonalSettingsPageState extends State<PersonalSettingsPage> {
                                 isNumber: true,
                                 isObscured: true,
                               ),
-                              if (_pinController.hasDuressPin) ...[
+                              if (_pinController.hasDuressPin && !AppPreferences.verifyDuressPin('4321')) ...[
                                 const SizedBox(height: 12),
                                 _buildCustomTextField(
                                   isDark: isDark,
                                   controller:
                                       _reenterDuressForPinChangeController,
                                   label:
-                                      'Current Decoy Passcode (Optional to keep synced)',
+                                      'Current Fake PIN',
                                   hint:
-                                      'Re-enter decoy passcode to re-sync with new salt',
+                                      'Enter your current fake PIN',
                                   icon: Icons.shield_outlined,
                                   iconBgColor: const Color(0xFFF59E0B)
                                       .withValues(alpha: 0.15),
@@ -998,8 +950,7 @@ class _PersonalSettingsPageState extends State<PersonalSettingsPage> {
 
                     const SizedBox(height: 24),
 
-                    // Section 3: Fake / Decoy Passcode
-                    _buildSectionHeader('FAKE / DECOY PASSCODE (EMERGENCY)'),
+                    _buildSectionHeader('FAKE PIN FOR AN EMPTY CHAT LIST'),
                     AnimatedBuilder(
                       animation: _pinController,
                       builder: (context, _) {
@@ -1008,80 +959,115 @@ class _PersonalSettingsPageState extends State<PersonalSettingsPage> {
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              const Text(
-                                'If forced to unlock the app, enter your decoy passcode into the calculator to open an empty decoy vault.',
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  color: AppTheme.subtitleGrey,
-                                  height: 1.35,
-                                ),
-                              ),
-                              const SizedBox(height: 14),
-                              _buildCustomTextField(
-                                isDark: isDark,
-                                controller: _currentDuressController,
-                                label: 'Current Real Passcode',
-                                hint: 'Enter current real passcode',
-                                icon: Icons.shield_outlined,
-                                iconBgColor: const Color(0xFFF59E0B)
-                                    .withValues(alpha: 0.15),
-                                iconColor: const Color(0xFFF59E0B),
-                                isNumber: true,
-                                isObscured: true,
-                              ),
-                              const SizedBox(height: 12),
-                              _buildCustomTextField(
-                                isDark: isDark,
-                                controller: _newDuressController,
-                                label: 'New Decoy Passcode (4–8 digits)',
-                                hint: 'Enter new decoy passcode',
-                                icon: Icons.shield_rounded,
-                                iconBgColor: const Color(0xFFF59E0B)
-                                    .withValues(alpha: 0.15),
-                                iconColor: const Color(0xFFF59E0B),
-                                isNumber: true,
-                                isObscured: true,
-                              ),
-                              const SizedBox(height: 14),
-                              SizedBox(
-                                width: double.infinity,
-                                height: 44,
-                                child: ElevatedButton.icon(
-                                  style: ElevatedButton.styleFrom(
-                                    backgroundColor: const Color(0xFF6B7280),
-                                    foregroundColor: Colors.white,
-                                    elevation: 0,
-                                    shape: RoundedRectangleBorder(
-                                      borderRadius: BorderRadius.circular(12),
-                                    ),
-                                  ),
-                                  onPressed: _pinController.isUpdatingDuress
-                                      ? null
-                                      : _saveDuressCode,
-                                  icon: _pinController.isUpdatingDuress
-                                      ? const SizedBox(
-                                          width: 18,
-                                          height: 18,
-                                          child: CircularProgressIndicator(
-                                            strokeWidth: 2,
-                                            valueColor:
-                                                AlwaysStoppedAnimation<Color>(
-                                                    Colors.white),
-                                          ),
-                                        )
-                                      : const Icon(Icons.shield_rounded,
-                                          size: 18),
-                                  label: Text(
-                                    _pinController.isUpdatingDuress
-                                        ? 'Updating...'
-                                        : 'Change Fake Passcode',
-                                    style: const TextStyle(
-                                      fontWeight: FontWeight.bold,
-                                      fontSize: 14,
-                                    ),
+                              if (AppPreferences.verifyDuressPin('4321')) ...[
+                                const Text(
+                                  'Your default fake PIN is 4321',
+                                  style: TextStyle(
+                                    fontSize: 16,
+                                    fontWeight: FontWeight.w600,
                                   ),
                                 ),
-                              ),
+                                const SizedBox(height: 6),
+                                const Text(
+                                  'Enter 4321 in the calculator and tap = to open an empty chat list. Your real chats stay hidden.',
+                                  style: TextStyle(
+                                    fontSize: 13,
+                                    color: AppTheme.subtitleGrey,
+                                    height: 1.4,
+                                  ),
+                                ),
+                                const SizedBox(height: 10),
+                              ],
+                              if (!_editingFakePin)
+                                ListTile(
+                                  contentPadding: EdgeInsets.zero,
+                                  leading: const Icon(Icons.shield_outlined),
+                                  title: Text(_pinController.hasDuressPin
+                                      ? 'Change Fake PIN'
+                                      : 'Set Fake PIN'),
+                                  trailing: const Icon(Icons.chevron_right),
+                                  onTap: () => setState(() => _editingFakePin = true),
+                                )
+                              else ...[
+                                _buildCustomTextField(
+                                  isDark: isDark,
+                                  controller: _currentDuressController,
+                                  label: 'Current Real Passcode',
+                                  hint: 'Enter current real passcode',
+                                  icon: Icons.shield_outlined,
+                                  iconBgColor: const Color(0xFFF59E0B)
+                                      .withValues(alpha: 0.15),
+                                  iconColor: const Color(0xFFF59E0B),
+                                  isNumber: true,
+                                  isObscured: true,
+                                ),
+                                const SizedBox(height: 12),
+                                _buildCustomTextField(
+                                  isDark: isDark,
+                                  controller: _newDuressController,
+                                  label: 'New Fake PIN (4–8 digits)',
+                                  hint: 'Enter your new fake PIN',
+                                  icon: Icons.shield_rounded,
+                                  iconBgColor: const Color(0xFFF59E0B)
+                                      .withValues(alpha: 0.15),
+                                  iconColor: const Color(0xFFF59E0B),
+                                  isNumber: true,
+                                  isObscured: true,
+                                ),
+                                const SizedBox(height: 14),
+                                SizedBox(
+                                  width: double.infinity,
+                                  height: 44,
+                                  child: ElevatedButton.icon(
+                                    style: ElevatedButton.styleFrom(
+                                      backgroundColor: const Color(0xFF6B7280),
+                                      foregroundColor: Colors.white,
+                                      elevation: 0,
+                                      shape: RoundedRectangleBorder(
+                                        borderRadius: BorderRadius.circular(12),
+                                      ),
+                                    ),
+                                    onPressed: _pinController.isUpdatingDuress
+                                        ? null
+                                        : _saveDuressCode,
+                                    icon: _pinController.isUpdatingDuress
+                                        ? const SizedBox(
+                                            width: 18,
+                                            height: 18,
+                                            child: CircularProgressIndicator(
+                                              strokeWidth: 2,
+                                              valueColor:
+                                                  AlwaysStoppedAnimation<Color>(
+                                                      Colors.white),
+                                            ),
+                                          )
+                                        : const Icon(Icons.shield_rounded,
+                                            size: 18),
+                                    label: Text(
+                                      _pinController.isUpdatingDuress
+                                          ? 'Updating...'
+                                          : 'Save Fake PIN',
+                                      style: const TextStyle(
+                                        fontWeight: FontWeight.bold,
+                                        fontSize: 14,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                                Align(
+                                  alignment: Alignment.center,
+                                  child: TextButton(
+                                    onPressed: _pinController.isUpdatingDuress
+                                        ? null
+                                        : () {
+                                            _currentDuressController.clear();
+                                            _newDuressController.clear();
+                                            setState(() => _editingFakePin = false);
+                                          },
+                                    child: const Text('Cancel'),
+                                  ),
+                                ),
+                              ],
                             ],
                           ),
                         );

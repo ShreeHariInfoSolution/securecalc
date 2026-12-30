@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
+import '../../../../core/config/shared_chat_theme.dart';
 import 'package:securecalc/src/core/config/app_preferences.dart';
 import 'package:securecalc/src/core/theme/app_theme.dart';
 import 'package:securecalc/src/core/ui/vault_page_route.dart';
@@ -244,7 +245,7 @@ class _MessageInfoPageState extends State<MessageInfoPage> {
       ),
       child: Container(
         constraints: BoxConstraints(
-          maxWidth: MediaQuery.of(context).size.width * 0.72,
+          maxWidth: MediaQuery.sizeOf(context).width * 0.72,
         ),
         padding: const EdgeInsets.fromLTRB(11, 7, 16, 6),
         child: Column(
@@ -363,7 +364,7 @@ class _MessageInfoPageState extends State<MessageInfoPage> {
       ),
       child: Container(
         constraints: BoxConstraints(
-          maxWidth: MediaQuery.of(context).size.width * 0.72,
+          maxWidth: MediaQuery.sizeOf(context).width * 0.72,
         ),
         padding: const EdgeInsets.fromLTRB(4, 4, 10, 4),
         child: Column(
@@ -440,7 +441,7 @@ class _MessageInfoPageState extends State<MessageInfoPage> {
       ),
       child: Container(
         constraints: BoxConstraints(
-          maxWidth: MediaQuery.of(context).size.width * 0.72,
+          maxWidth: MediaQuery.sizeOf(context).width * 0.72,
         ),
         padding: const EdgeInsets.fromLTRB(4, 4, 10, 4),
         child: Column(
@@ -639,6 +640,23 @@ class _MessageInfoPageState extends State<MessageInfoPage> {
     final readTime = _controller.readAt;
     final deliveredTime = _controller.deliveredAt;
     final isLoading = _controller.isLoading && !_controller.hasLoadedFromServer;
+    final isGroup = widget.conversation.isGroup;
+    final total = _controller.groupTotalRecipients;
+    final readCount = _controller.readBy.length;
+    final deliveredCount = _controller.groupDeliveredReceipts.length;
+
+    String? readSubtitle;
+    String? deliveredSubtitle;
+    if (isGroup && total > 0) {
+      readSubtitle = readCount == 0
+          ? 'Not read yet'
+          : (readCount >= total ? 'Read by all ($total)' : '$readCount of $total');
+      deliveredSubtitle = deliveredCount == 0
+          ? 'Not delivered yet'
+          : (deliveredCount >= total
+              ? 'Delivered to all ($total)'
+              : '$deliveredCount of $total');
+    }
 
     return _buildReceiptCard(
       isDark: isDark,
@@ -669,6 +687,15 @@ class _MessageInfoPageState extends State<MessageInfoPage> {
               color: primaryTextColor,
             ),
           ),
+          subtitle: readSubtitle != null
+              ? Text(
+                  readSubtitle,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    color: secondaryTextColor,
+                  ),
+                )
+              : null,
           trailing: isLoading && readTime == null
               ? const SizedBox(
                   width: 16,
@@ -716,6 +743,15 @@ class _MessageInfoPageState extends State<MessageInfoPage> {
               color: primaryTextColor,
             ),
           ),
+          subtitle: deliveredSubtitle != null
+              ? Text(
+                  deliveredSubtitle,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    color: secondaryTextColor,
+                  ),
+                )
+              : null,
           trailing: isLoading && deliveredTime == null
               ? const SizedBox(
                   width: 16,
@@ -744,134 +780,135 @@ class _MessageInfoPageState extends State<MessageInfoPage> {
     required Color secondaryTextColor,
     required Color dividerColor,
   }) {
+    if (!widget.conversation.isGroup) return const [];
+
     final readBy = _controller.readBy;
-    final deliveredTo = _controller.deliveredTo;
+    final deliveredTo = _controller.groupDeliveredReceipts;
     final remaining = _controller.remaining;
     final sections = <Widget>[];
 
     // Read by section
-    if (readBy.isNotEmpty || widget.conversation.isGroup) {
+    sections.add(
+      _buildSectionLabel(
+        title: 'Read by',
+        icon: Icons.done_all_rounded,
+        iconColor: const Color(0xFF53BDEB),
+        secondaryTextColor: secondaryTextColor,
+        count: readBy.length,
+      ),
+    );
+    if (readBy.isEmpty) {
       sections.add(
-        _buildSectionLabel(
-          title: 'Read by',
-          icon: Icons.done_all_rounded,
-          iconColor: const Color(0xFF53BDEB),
-          secondaryTextColor: secondaryTextColor,
-          count: readBy.length,
-        ),
-      );
-      if (readBy.isEmpty) {
-        sections.add(
-          _buildReceiptCard(
-            isDark: isDark,
-            cardSurface: cardSurface,
-            children: [
-              Padding(
-                padding: const EdgeInsets.all(16),
-                child: Align(
-                  alignment: Alignment.centerLeft,
-                  child: Text(
-                    _controller.isLoading
-                        ? 'Checking read receipts...'
-                        : 'Not read yet',
-                    style: TextStyle(fontSize: 14, color: secondaryTextColor),
-                  ),
+        _buildReceiptCard(
+          isDark: isDark,
+          cardSurface: cardSurface,
+          children: [
+            Padding(
+              padding: const EdgeInsets.all(16),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  _controller.isLoading
+                      ? 'Checking read receipts...'
+                      : 'Not read yet',
+                  style: TextStyle(fontSize: 14, color: secondaryTextColor),
                 ),
               ),
-            ],
-          ),
-        );
-      } else {
-        sections.add(
-          _buildReceiptCard(
-            isDark: isDark,
-            cardSurface: cardSurface,
-            children: [
-              for (int i = 0; i < readBy.length; i++) ...[
-                _buildUserReceiptTile(
-                  user: readBy[i].user,
-                  timestamp: readBy[i].readAt,
-                  subtitleLabel: readBy[i].deliveredAt != null
-                      ? 'Delivered ${_formatDateAndTime(readBy[i].deliveredAt!)}'
-                      : null,
-                  primaryTextColor: primaryTextColor,
-                  secondaryTextColor: secondaryTextColor,
+            ),
+          ],
+        ),
+      );
+    } else {
+      sections.add(
+        _buildReceiptCard(
+          isDark: isDark,
+          cardSurface: cardSurface,
+          children: [
+            for (int i = 0; i < readBy.length; i++) ...[
+              _buildUserReceiptTile(
+                user: readBy[i].user,
+                timestamp: readBy[i].readAt,
+                subtitleLabel: readBy[i].deliveredAt != null
+                    ? 'Delivered ${_formatDateAndTime(readBy[i].deliveredAt!)}'
+                    : null,
+                primaryTextColor: primaryTextColor,
+                secondaryTextColor: secondaryTextColor,
+              ),
+              if (i < readBy.length - 1)
+                Divider(
+                  height: 0.5,
+                  indent: 68,
+                  endIndent: 16,
+                  color: dividerColor,
                 ),
-                if (i < readBy.length - 1)
-                  Divider(
-                    height: 0.5,
-                    indent: 68,
-                    endIndent: 16,
-                    color: dividerColor,
-                  ),
-              ],
             ],
-          ),
-        );
-      }
-      sections.add(const SizedBox(height: 18));
+          ],
+        ),
+      );
     }
+    sections.add(const SizedBox(height: 18));
 
     // Delivered to section
-    if (deliveredTo.isNotEmpty || widget.conversation.isGroup) {
+    sections.add(
+      _buildSectionLabel(
+        title: 'Delivered to',
+        icon: Icons.done_all_rounded,
+        iconColor: isDark ? Colors.white60 : Colors.black45,
+        secondaryTextColor: secondaryTextColor,
+        count: deliveredTo.length,
+      ),
+    );
+    if (deliveredTo.isEmpty) {
       sections.add(
-        _buildSectionLabel(
-          title: 'Delivered to',
-          icon: Icons.done_all_rounded,
-          iconColor: isDark ? Colors.white60 : Colors.black45,
-          secondaryTextColor: secondaryTextColor,
-          count: deliveredTo.length,
-        ),
-      );
-      if (deliveredTo.isEmpty) {
-        sections.add(
-          _buildReceiptCard(
-            isDark: isDark,
-            cardSurface: cardSurface,
-            children: [
-              Padding(
-                padding: const EdgeInsets.all(16),
-                child: Align(
-                  alignment: Alignment.centerLeft,
-                  child: Text(
-                    _controller.isLoading
-                        ? 'Checking delivery status...'
-                        : '—',
-                    style: TextStyle(fontSize: 14, color: secondaryTextColor),
-                  ),
+        _buildReceiptCard(
+          isDark: isDark,
+          cardSurface: cardSurface,
+          children: [
+            Padding(
+              padding: const EdgeInsets.all(16),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  _controller.isLoading
+                      ? 'Checking delivery status...'
+                      : 'Not delivered yet',
+                  style: TextStyle(fontSize: 14, color: secondaryTextColor),
                 ),
               ),
-            ],
-          ),
-        );
-      } else {
-        sections.add(
-          _buildReceiptCard(
-            isDark: isDark,
-            cardSurface: cardSurface,
-            children: [
-              for (int i = 0; i < deliveredTo.length; i++) ...[
-                _buildUserReceiptTile(
-                  user: deliveredTo[i].user,
-                  timestamp: deliveredTo[i].deliveredAt,
-                  subtitleLabel: null,
-                  primaryTextColor: primaryTextColor,
-                  secondaryTextColor: secondaryTextColor,
+            ),
+          ],
+        ),
+      );
+    } else {
+      sections.add(
+        _buildReceiptCard(
+          isDark: isDark,
+          cardSurface: cardSurface,
+          children: [
+            for (int i = 0; i < deliveredTo.length; i++) ...[
+              _buildUserReceiptTile(
+                user: deliveredTo[i].user,
+                timestamp:
+                    deliveredTo[i].deliveredAt ?? deliveredTo[i].readAt,
+                subtitleLabel: deliveredTo[i].readAt != null
+                    ? 'Read ${_formatDateAndTime(deliveredTo[i].readAt!)}'
+                    : 'Not read yet',
+                primaryTextColor: primaryTextColor,
+                secondaryTextColor: secondaryTextColor,
+              ),
+              if (i < deliveredTo.length - 1)
+                Divider(
+                  height: 0.5,
+                  indent: 68,
+                  endIndent: 16,
+                  color: dividerColor,
                 ),
-                if (i < deliveredTo.length - 1)
-                  Divider(
-                    height: 0.5,
-                    indent: 68,
-                    endIndent: 16,
-                    color: dividerColor,
-                  ),
-              ],
             ],
-          ),
-        );
-      }
-      sections.add(const SizedBox(height: 18));
+          ],
+        ),
+      );
     }
+    sections.add(const SizedBox(height: 18));
 
     // Remaining recipients section
     if (remaining.isNotEmpty) {
@@ -915,7 +952,12 @@ class _MessageInfoPageState extends State<MessageInfoPage> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: SharedChatThemes.active.listen(widget.conversation.id),
+    builder: (context, _) => _buildPage(context),
+  );
+
+  Widget _buildPage(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final backgroundColor =
         isDark ? AppTheme.darkBackground : const Color(0xFFF2F2F7);

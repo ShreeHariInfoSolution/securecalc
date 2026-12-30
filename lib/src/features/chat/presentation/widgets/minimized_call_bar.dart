@@ -25,6 +25,7 @@ class _TopAppBarCallBannerState extends State<TopAppBarCallBanner> {
   String _getStatusText(CallService callService, CallState state, Duration duration) {
     if (callService.isOnHold) return 'On Hold';
     if (callService.isRemoteOnHold) return 'Peer On Hold';
+    if (callService.isReconnecting) return 'Reconnecting...';
     switch (state) {
       case CallState.outgoingRinging:
         return 'Ringing';
@@ -52,10 +53,13 @@ class _TopAppBarCallBannerState extends State<TopAppBarCallBanner> {
     final state = callService.state;
     final isIncoming = state == CallState.incomingRinging;
     final isOnHold = callService.isOnHold;
+    final isReconnecting = callService.isReconnecting;
     final statusText = _getStatusText(callService, state, callService.duration);
     final peerName = callService.peerName.isNotEmpty ? callService.peerName : 'Contact';
     final displayText = statusText.isNotEmpty ? '$peerName - $statusText' : peerName;
-    final accentColor = isOnHold ? const Color(0xFFFF9F0A) : const Color(0xFF34C759);
+    final accentColor = (isOnHold || isReconnecting)
+        ? const Color(0xFFFF9F0A)
+        : const Color(0xFF34C759);
 
     return Material(
       color: Colors.transparent,

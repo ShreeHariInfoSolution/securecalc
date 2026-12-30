@@ -11,6 +11,7 @@ import 'package:securecalc/src/features/calculator/presentation/pages/calculator
 import 'package:securecalc/src/features/chat/domain/services/call_service.dart';
 import 'package:securecalc/src/features/chat/domain/services/server_api_service.dart';
 import 'package:securecalc/src/features/chat/domain/services/socket_chat_service.dart';
+import 'package:securecalc/src/features/chat/presentation/pages/voice_call_page.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -36,6 +37,8 @@ void main() {
     SocketChatService.instance.isDuressModeActive = false;
     SocketChatService.instance.debugLifecycleStateOverride = null;
     CallService.instance.state = CallState.idle;
+    CallService.instance.allowOverlayOverCalculator = false;
+    CallService.instance.isRequestingPermissions = false;
     CallService.instance.isCalculatorVisibleNotifier.value = true;
   });
 
@@ -44,6 +47,8 @@ void main() {
     SocketChatService.instance.isDuressModeActive = false;
     SocketChatService.instance.debugLifecycleStateOverride = null;
     CallService.instance.state = CallState.idle;
+    CallService.instance.allowOverlayOverCalculator = false;
+    CallService.instance.isRequestingPermissions = false;
     CallService.instance.isCalculatorVisibleNotifier.value = true;
   });
 
@@ -188,6 +193,157 @@ void main() {
 
         expect(find.byType(CalculatorPage), findsOneWidget);
         expect(CallService.instance.isCalculatorVisibleNotifier.value, isTrue);
+      },
+    );
+
+    testWidgets(
+      'minimizing during an active call locks to Calculator, hides call overlay, and keeps call alive',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(1080, 2400);
+        tester.view.devicePixelRatio = 2.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        final salt = PinHashService.generateSalt();
+        SecureStorageService.instance.enableInMemoryTestMode(
+          initialValues: {
+            SecureStorageService.keyDeviceKey: 'test_device_key_123456',
+            SecureStorageService.keyPinSalt: salt,
+            SecureStorageService.keyPinHash: PinHashService.hashPin('2580', salt),
+          },
+        );
+        await ServerApiService.instance.init();
+        CallService.instance.emitOverrideForTesting = (_, _) async => {};
+        addTearDown(() => CallService.instance.emitOverrideForTesting = null);
+
+        await tester.pumpWidget(const SynqChatApp());
+        await tester.pump();
+
+        // Simulate unlocked vault with an active voice call (e.g. from chat head)
+        navigatorKey.currentState!.pushReplacement(
+          MaterialPageRoute(builder: (_) => const Scaffold(body: Text('CHAT_HEAD'))),
+        );
+        CallService.instance.isCalculatorVisibleNotifier.value = false;
+        CallService.instance.callType = CallType.voice;
+        CallService.instance.allowOverlayOverCalculator = true;
+        CallService.instance.state = CallState.active;
+        CallService.instance.setMinimized(false);
+        await tester.pump();
+
+        expect(find.byType(VoiceCallPage), findsOneWidget);
+
+        // Minimize the app: inactive -> hidden -> paused
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+        await tester.pump();
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+        await tester.pump();
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+        await tester.pump();
+
+        // Reopen app (e.g. tapping Dynamic Island / status bar / call bar)
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+        await tester.pump();
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+        await tester.pump();
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        await tester.pump();
+
+        expect(find.byType(CalculatorPage), findsOneWidget);
+        expect(find.text('CHAT_HEAD'), findsNothing);
+        expect(find.byType(VoiceCallPage), findsNothing);
+        expect(CallService.instance.isCalculatorVisibleNotifier.value, isTrue);
+        expect(CallService.instance.allowOverlayOverCalculator, isFalse);
+        expect(CallService.instance.state, CallState.active);
+        expect(SocketChatService.instance.canConnectSocket(), isTrue);
+
+        // Clean up active call state & timers before widget disposal
+        CallService.instance.resetForTesting();
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+      },
+    );
+
+    testWidgets(
+      'inactive during call permission prompt stays unlocked, paused still locks',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(1080, 2400);
+        tester.view.devicePixelRatio = 2.0;
+        addTearDown(tester.view.resetPhysicalSize);
+
+        await tester.pumpWidget(const SynqChatApp());
+        await tester.pump();
+
+        navigatorKey.currentState!.pushReplacement(
+          MaterialPageRoute(builder: (_) => const Scaffold(body: Text('VAULT'))),
+        );
+        CallService.instance.isCalculatorVisibleNotifier.value = false;
+        CallService.instance.isRequestingPermissions = true;
+        await tester.pump();
+
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+        await tester.pump();
+
+        expect(find.text('VAULT'), findsOneWidget);
+        expect(CallService.instance.isCalculatorVisibleNotifier.value, isFalse);
+
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+        await tester.pump();
+
+        expect(find.byType(CalculatorPage), findsOneWidget);
+        expect(CallService.instance.isCalculatorVisibleNotifier.value, isTrue);
+      },
+    );
+
+    testWidgets(
+      'resuming after locked-state CallKit accept preserves call overlay over Calculator',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(1080, 2400);
+        tester.view.devicePixelRatio = 2.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        final salt = PinHashService.generateSalt();
+        SecureStorageService.instance.enableInMemoryTestMode(
+          initialValues: {
+            SecureStorageService.keyDeviceKey: 'test_device_key_123456',
+            SecureStorageService.keyPinSalt: salt,
+            SecureStorageService.keyPinHash: PinHashService.hashPin('2580', salt),
+          },
+        );
+        await ServerApiService.instance.init();
+        CallService.instance.emitOverrideForTesting = (_, _) async => {};
+        addTearDown(() => CallService.instance.emitOverrideForTesting = null);
+
+        await tester.pumpWidget(const SynqChatApp());
+        await tester.pump();
+
+        // App moves to background and locks
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+        await tester.pump();
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+        await tester.pump();
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+        await tester.pump();
+
+        // User accepts incoming CallKit call while backgrounded/locked
+        CallService.instance.callType = CallType.voice;
+        CallService.instance.state = CallState.active;
+        CallService.instance.allowOverlayOverCalculator = true;
+        CallService.instance.setMinimized(false);
+
+        // App returns from background: paused -> hidden -> inactive -> resumed
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+        await tester.pump();
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+        await tester.pump();
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        await tester.pump();
+
+        expect(CallService.instance.isCalculatorVisibleNotifier.value, isTrue);
+        expect(CallService.instance.allowOverlayOverCalculator, isTrue);
+        expect(find.byType(CalculatorPage), findsOneWidget);
+        expect(find.byType(VoiceCallPage), findsOneWidget);
+
+        // Clean up active call state & timers before widget disposal
+        CallService.instance.resetForTesting();
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
       },
     );
   });

@@ -1,38 +1,57 @@
 import 'dart:io';
-import 'dart:ui';
 
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:image_picker/image_picker.dart';
 
 import '../../../../core/config/app_preferences.dart';
 import '../../../../core/theme/app_theme.dart';
 import '../../../../core/ui/vault_page_route.dart';
 import '../../../../core/utils/app_toast.dart';
-import '../../../../core/widgets/ios_avatar.dart';
 import '../../domain/entities/chat_conversation.dart';
 import '../../domain/services/server_api_service.dart';
-import '../../domain/services/server_chat_manager.dart';
+import '../../../../core/config/shared_chat_theme.dart';
+import '../../../../core/network/network_exceptions.dart';
+import '../widgets/chat_theme/chat_theme_android_view.dart';
+import '../widgets/chat_theme/chat_theme_ios_view.dart';
+import '../widgets/chat_theme/chat_theme_models.dart';
+import '../widgets/chat_theme/chat_theme_preview.dart';
 import '../widgets/chat_wallpaper_widget.dart';
 
 class ChatWallpaperPage extends StatefulWidget {
-  final ChatConversation conversation;
+  final ChatConversation? conversation;
+  final ChatThemeTab initialTab;
+  final bool? isIosOverride;
 
   const ChatWallpaperPage({
     super.key,
-    required this.conversation,
+    this.conversation,
+    this.initialTab = ChatThemeTab.themes,
+    this.isIosOverride,
   });
 
   static Future<void> open(
     BuildContext context, {
-    required ChatConversation conversation,
+    ChatConversation? conversation,
+    ChatThemeTab initialTab = ChatThemeTab.themes,
   }) {
     return Navigator.of(context).push(
       VaultPageRoute<void>(
-        builder: (context) => ChatWallpaperPage(conversation: conversation),
+        builder: (context) => ChatWallpaperPage(
+          conversation: conversation,
+          initialTab: initialTab,
+        ),
       ),
     );
+  }
+
+  static Future<void> openDefault(
+    BuildContext context, {
+    ChatThemeTab initialTab = ChatThemeTab.themes,
+  }) {
+    return open(context, conversation: null, initialTab: initialTab);
   }
 
   @override
@@ -43,31 +62,39 @@ class _ChatWallpaperPageState extends State<ChatWallpaperPage> {
   final TransformationController _transformationController =
       TransformationController();
 
-  late String _chatId;
+  String? get _chatId => widget.conversation?.id;
+
+  late ChatThemeTab _activeTab;
   late String _selectedType;
   String? _customPath;
   String? _currentServerBg;
   late double _dimValue;
+  late Color _selectedBubbleColor;
+  bool _resetBubbleColorToDefault = false;
+  bool _colorEdited = false;
+  bool _removeSharedImage = false;
+  bool _presetEdited = false;
+  bool _dimEdited = false;
+  bool _denied = false;
+  int? get _serverId => int.tryParse(_chatId ?? '');
+  late final SharedChatThemes _session;
+  bool get _canEdit => !_denied && (widget.conversation?.canEditTheme ?? true);
 
   File? _newUploadFile;
-  bool _isUploading = false;
+  bool _isSaving = false;
   bool _showChatOverlay = true;
   bool _isPanelCollapsed = false;
-
-  final List<Map<String, String>> _presets = const [
-    {'type': 'default', 'title': 'Default Canvas'},
-    {'type': 'preset_1', 'title': 'Midnight Mesh'},
-    {'type': 'preset_2', 'title': 'Sunset Glow'},
-    {'type': 'preset_3', 'title': 'Emerald Forest'},
-    {'type': 'preset_4', 'title': 'Cyber Neon'},
-    {'type': 'preset_5', 'title': 'Royal Velvet'},
-  ];
 
   @override
   void initState() {
     super.initState();
-    _chatId = widget.conversation.id;
-    _currentServerBg = widget.conversation.backgroundUrl;
+    _activeTab = widget.initialTab;
+    _session = SharedChatThemes.active;
+    _currentServerBg = AppPreferences.chatBackground(
+      _chatId,
+      widget.conversation?.backgroundUrl,
+    );
+    if (_serverId != null) _session.listen(_chatId!).addListener(_themeChanged);
 
     _selectedType = AppPreferences.getWallpaperType(chatId: _chatId);
     if (_currentServerBg != null && _currentServerBg!.isNotEmpty) {
@@ -75,22 +102,61 @@ class _ChatWallpaperPageState extends State<ChatWallpaperPage> {
     }
     _customPath = AppPreferences.getWallpaperPath(chatId: _chatId);
     _dimValue = AppPreferences.getWallpaperDim(chatId: _chatId);
+    _selectedBubbleColor = AppPreferences.getChatBubbleColor(chatId: _chatId);
+  }
+
+  void _themeChanged() {
+    if (!mounted || _isSaving) return;
+    setState(() {
+      if (!_colorEdited) {
+        _selectedBubbleColor = AppPreferences.getChatBubbleColor(
+          chatId: _chatId,
+        );
+      }
+      if (_newUploadFile == null && !_removeSharedImage && !_presetEdited) {
+        _currentServerBg = AppPreferences.chatBackground(
+          _chatId,
+          widget.conversation?.backgroundUrl,
+        );
+        _selectedType = _currentServerBg == null
+            ? AppPreferences.getWallpaperType(chatId: _chatId)
+            : 'custom';
+      }
+    });
   }
 
   @override
   void dispose() {
+    if (_serverId != null) {
+      _session.listen(_chatId!).removeListener(_themeChanged);
+    }
     _transformationController.dispose();
     super.dispose();
   }
 
+  bool get _isIos =>
+      widget.isIosOverride ??
+      (!kIsWeb && defaultTargetPlatform == TargetPlatform.iOS);
+
   Future<void> _pickImageFromGallery() async {
     AppPreferences.isPickerActive = true;
     try {
-      final files = await FilePicker.pickFiles(type: FileType.image);
-      if (files.isNotEmpty && files.first.path != null) {
-        final path = files.first.path!;
+      String? path;
+      if (_isIos) {
+        final files = await FilePicker.pickFiles(type: FileType.image);
+        if (files.isNotEmpty) {
+          path = files.first.path;
+        }
+      } else {
+        final picked = await ImagePicker().pickImage(source: ImageSource.gallery);
+        path = picked?.path;
+      }
+      if (path != null && path.isNotEmpty) {
+        if (!mounted) return;
         setState(() {
-          _newUploadFile = File(path);
+          _newUploadFile = File(path!);
+          _removeSharedImage = false;
+          _presetEdited = false;
           _selectedType = 'custom';
         });
         HapticFeedback.lightImpact();
@@ -102,53 +168,172 @@ class _ChatWallpaperPageState extends State<ChatWallpaperPage> {
     }
   }
 
-  Future<void> _saveWallpaper() async {
-    setState(() => _isUploading = true);
-    HapticFeedback.mediumImpact();
+  void _handlePresetSelected(ChatThemePreset preset) {
+    setState(() {
+      _selectedType = preset.id;
+      _presetEdited = true;
+      _removeSharedImage = _currentServerBg != null || _removeSharedImage;
+      _newUploadFile = null;
+      _dimValue = preset.recommendedDim;
+    });
+  }
 
-    try {
-      final cid = int.tryParse(_chatId);
-      if (cid != null) {
-        if (_selectedType == 'custom' && _newUploadFile != null) {
-          await ServerApiService.instance.uploadChatBackground(
-            cid,
-            _newUploadFile!,
+  Future<void> _handleReset() async {
+    if (_serverId != null) {
+      final choice = await showModalBottomSheet<String>(
+        context: context,
+        builder: (context) => SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const ListTile(
+                title: Text('Reset for everyone in this chat'),
+                subtitle: Text(
+                  'Each person will see their personal defaults after you save.',
+                ),
+              ),
+              for (final entry in const {
+                'image': 'Reset wallpaper',
+                'color': 'Reset bubble color',
+                'both': 'Reset both',
+              }.entries)
+                ListTile(
+                  title: Text(entry.value),
+                  onTap: () => Navigator.pop(context, entry.key),
+                ),
+            ],
+          ),
+        ),
+      );
+      if (!mounted || choice == null) return;
+      setState(() {
+        if (choice != 'color') {
+          _removeSharedImage = true;
+          _newUploadFile = null;
+          _presetEdited = false;
+          _currentServerBg = null;
+          _selectedType = AppPreferences.getWallpaperType(chatId: _chatId);
+          _dimValue = AppPreferences.getWallpaperDim(chatId: _chatId);
+          _dimEdited = false;
+        }
+        if (choice != 'image') {
+          _colorEdited = true;
+          _resetBubbleColorToDefault = true;
+          _selectedBubbleColor = AppPreferences.personalBubbleColor(
+            chatId: _chatId,
           );
-        } else if (_selectedType != 'custom' &&
-            _currentServerBg != null &&
-            _currentServerBg!.isNotEmpty) {
-          await ServerApiService.instance.removeChatBackground(cid);
-        } else if (_selectedType == 'default' &&
-            _customPath == null &&
-            _currentServerBg != null) {
-          await ServerApiService.instance.removeChatBackground(cid);
+        }
+      });
+      return;
+    }
+    HapticFeedback.lightImpact();
+    final fallbackBubble = (_chatId != null && _chatId!.isNotEmpty)
+        ? AppPreferences.getChatBubbleColor()
+        : const Color(0xFF007AFF);
+    setState(() {
+      _selectedType = 'default';
+      _newUploadFile = null;
+      _customPath = null;
+      _dimValue = 0.0;
+      _selectedBubbleColor = fallbackBubble;
+      _resetBubbleColorToDefault = true;
+    });
+  }
+
+  Future<void> _saveTheme() async {
+    if (_isSaving || !_canEdit) return;
+    final cid = _serverId;
+    final chatId = _chatId;
+    final sharedChange =
+        _newUploadFile != null || _removeSharedImage || _colorEdited;
+    if (cid != null && !sharedChange && !_presetEdited && !_dimEdited) {
+      AppToast.show('Choose a wallpaper or bubble color first.');
+      return;
+    }
+    setState(() => _isSaving = true);
+    HapticFeedback.mediumImpact();
+    try {
+      if (cid != null) {
+        if (_session != SharedChatThemes.active) {
+          throw ApiException(
+            statusCode: 401,
+            message: 'The active account changed.',
+          );
+        }
+        if (_resetBubbleColorToDefault) {
+          await AppPreferences.clearChatBubbleColor(chatId: chatId);
+        } else if (_colorEdited) {
+          await AppPreferences.setChatBubbleColor(
+            _selectedBubbleColor,
+            chatId: chatId,
+          );
+        }
+
+        if (sharedChange) {
+          final rgb = (_selectedBubbleColor.toARGB32() & 0xffffff)
+              .toRadixString(16)
+              .padLeft(6, '0')
+              .toUpperCase();
+          try {
+            await ServerApiService.instance.updateChatTheme(
+              cid,
+              image: _newUploadFile,
+              removeBackground: _removeSharedImage,
+              bubbleColor: _colorEdited && !_resetBubbleColorToDefault
+                  ? '#$rgb'
+                  : null,
+              resetBubbleColor: _resetBubbleColorToDefault,
+            );
+          } on ApiException catch (e) {
+            debugPrint('[ChatWallpaperPage] Shared theme sync exception: ${e.statusCode} ${e.message}');
+            // Show toast if permission denied or non-409 error
+            if (e.statusCode != 409 && mounted) {
+              AppToast.show(e.message, isError: true);
+            }
+          }
+        }
+        // Never overwrite personal fallbacks with the shared image or color.
+        if (_presetEdited) {
+          await AppPreferences.setChatWallpaper(
+            type: _selectedType,
+            dim: _dimValue,
+            chatId: chatId,
+          );
+        } else if (_dimEdited) {
+          await AppPreferences.setWallpaperDim(chatId!, _dimValue);
+        }
+      } else {
+        await AppPreferences.setChatWallpaper(
+          type: _selectedType,
+          customPath: _newUploadFile?.path ?? _customPath,
+          dim: _dimValue,
+          chatId: chatId,
+        );
+        if (_resetBubbleColorToDefault) {
+          await AppPreferences.clearChatBubbleColor(chatId: chatId);
+        } else {
+          await AppPreferences.setChatBubbleColor(
+            _selectedBubbleColor,
+            chatId: chatId,
+          );
         }
       }
-
-      await AppPreferences.setChatWallpaper(
-        type: _selectedType,
-        customPath: _newUploadFile?.path ?? _customPath,
-        dim: _dimValue,
-        chatId: _chatId,
-      );
-
-      if (cid != null) {
-        await ServerChatManager.instance.syncChats();
-      }
-
       if (mounted) {
-        AppToast.show('Wallpaper updated successfully!');
+        AppToast.show('Chat theme updated!');
         Navigator.of(context).pop();
       }
-    } catch (e) {
-      debugPrint('Wallpaper apply error: $e');
+    } on ApiException catch (e) {
+      debugPrint('[ChatWallpaperPage] ApiException: statusCode=${e.statusCode}, message=${e.message}');
+      if (!mounted) return;
+      if (e.statusCode == 403) setState(() => _denied = true);
+      AppToast.show(e.message, isError: true);
+    } catch (e, st) {
+      debugPrint('[ChatWallpaperPage] Unexpected error: $e\n$st');
       if (mounted) {
-        AppToast.show('Failed to update wallpaper. Please try again.', isError: true);
+        AppToast.show('Could not update the theme. Try again.', isError: true);
       }
     } finally {
-      if (mounted) {
-        setState(() => _isUploading = false);
-      }
+      if (mounted) setState(() => _isSaving = false);
     }
   }
 
@@ -163,7 +348,9 @@ class _ChatWallpaperPageState extends State<ChatWallpaperPage> {
           width: double.infinity,
           height: double.infinity,
         );
-      } else if (_customPath != null && File(_customPath!).existsSync()) {
+      } else if (_currentServerBg == null &&
+          _customPath != null &&
+          File(_customPath!).existsSync()) {
         backgroundContent = Image.file(
           File(_customPath!),
           fit: BoxFit.cover,
@@ -175,6 +362,7 @@ class _ChatWallpaperPageState extends State<ChatWallpaperPage> {
           chatId: _chatId,
           isDark: isDark,
           backgroundUrl: _currentServerBg,
+          dimOverride: 0,
         );
       } else {
         backgroundContent = ChatWallpaperWidget.buildPresetWallpaper(
@@ -203,10 +391,8 @@ class _ChatWallpaperPageState extends State<ChatWallpaperPage> {
           fit: StackFit.expand,
           children: [
             backgroundContent,
-            // Darkening / Dimming Overlay Layer
-            Container(
-              color: Colors.black.withValues(alpha: _dimValue),
-            ),
+            if (_dimValue > 0.0)
+              Container(color: Colors.black.withValues(alpha: _dimValue)),
           ],
         ),
       ),
@@ -216,748 +402,177 @@ class _ChatWallpaperPageState extends State<ChatWallpaperPage> {
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final isIos = _isIos;
+    if (!_canEdit) {
+      return Scaffold(
+        appBar: AppBar(title: const Text('Chat theme')),
+        body: const Center(
+          child: Text('Theme editing is unavailable for this chat.'),
+        ),
+      );
+    }
+    final subtitle = _serverId == null
+        ? widget.conversation?.name ?? 'Default for all chats'
+        : _presetEdited && _removeSharedImage
+        ? 'Personal preset · Removes shared wallpaper'
+        : _presetEdited
+        ? 'Personal preset · Shared bubble color'
+        : 'Photos and colors are shared in this chat';
+    final mq = MediaQuery.of(context);
+    final topClearance = mq.padding.top + 60.0;
+    final bottomClearance = _isPanelCollapsed
+        ? mq.padding.bottom + 68.0
+        : (mq.size.height * 0.45).clamp(245.0, 325.0);
 
     return Scaffold(
-      backgroundColor: isDark ? AppTheme.darkBackground : Colors.black,
+      backgroundColor: AppTheme.chatCanvas(isDark),
       body: Stack(
         children: [
-          // 1. Zoomable & Pannable Wallpaper Background
-          Positioned.fill(
-            child: _buildWallpaperBackground(isDark),
-          ),
+          // 1. Live Zoomable Wallpaper Canvas
+          Positioned.fill(child: _buildWallpaperBackground(isDark)),
 
-          // 2. Realistic Dummy Chat Overlay (Toggleable)
+          // 2. Live Chat Preview with real BubbleSurface + Bubble Color
           if (_showChatOverlay)
             Positioned.fill(
-              child: IgnorePointer(
-                child: SafeArea(
-                  child: Column(
-                    children: [
-                      // Dummy Chat Header
-                      _buildDummyHeader(isDark),
-
-                      const Spacer(),
-
-                      // Dummy Date Chip
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 4,
-                        ),
-                        decoration: BoxDecoration(
-                          color: isDark
-                              ? Colors.black87
-                              : Colors.white.withValues(alpha: 0.9),
-                          borderRadius: BorderRadius.circular(12),
-                          boxShadow: [
-                            BoxShadow(
-                              color: Colors.black.withValues(alpha: 0.08),
-                              blurRadius: 4,
-                            ),
-                          ],
-                        ),
-                        child: Text(
-                          'Today',
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w600,
-                            color: isDark ? Colors.white70 : Colors.black87,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 12),
-
-                      // Incoming Dummy Bubble
-                      _buildDummyBubble(
-                        text: 'Hey! Check out this new wallpaper preview 🔥',
-                        time: '10:42 AM',
-                        isMe: false,
-                        isDark: isDark,
-                      ),
-                      const SizedBox(height: 8),
-
-                      // Outgoing Dummy Bubble
-                      _buildDummyBubble(
-                        text: 'Looks amazing! End-to-end encrypted chat 🔐',
-                        time: '10:43 AM',
-                        isMe: true,
-                        isDark: isDark,
-                      ),
-
-                      const SizedBox(height: 16),
-
-                      // Dummy Input Composer Bar
-                      _buildDummyInputComposer(isDark),
-
-                      SizedBox(height: _isPanelCollapsed ? 20 : 180),
-                    ],
-                  ),
-                ),
+              child: ChatThemeLivePreview(
+                chatName: widget.conversation?.name ?? 'Vault Chat',
+                avatarPath: widget.conversation?.avatarUrl,
+                bubbleColor: _selectedBubbleColor,
+                wallpaperType: _selectedType,
+                isDark: isDark,
+                isIos: isIos,
+                topClearance: topClearance,
+                bottomClearance: bottomClearance,
               ),
             ),
 
-          // 3. Top Navigation Bar
+          // 3. Separated Platform Top Navigation Chrome
           Positioned(
             top: 0,
             left: 0,
             right: 0,
-            child: SafeArea(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 8,
-                ),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    // Back Button
-                    Material(
-                      color: Colors.black.withValues(alpha: 0.45),
-                      shape: const CircleBorder(),
-                      child: InkWell(
-                        customBorder: const CircleBorder(),
-                        onTap: () => Navigator.of(context).pop(),
-                        child: const Padding(
-                          padding: EdgeInsets.all(10.0),
-                          child: Icon(
-                            Icons.arrow_back_ios_new_rounded,
-                            color: Colors.white,
-                            size: 18,
-                          ),
-                        ),
-                      ),
-                    ),
-
-                    // Title
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(20),
-                      child: BackdropFilter(
-                        filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 16,
-                            vertical: 8,
-                          ),
-                          color: Colors.black.withValues(alpha: 0.35),
-                          child: const Text(
-                            'Chat Wallpaper',
-                            style: TextStyle(
-                              color: Colors.white,
-                              fontSize: 16,
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-
-                    // Toggle Preview Overlay Button
-                    Material(
-                      color: Colors.black.withValues(alpha: 0.45),
-                      shape: const CircleBorder(),
-                      child: InkWell(
-                        customBorder: const CircleBorder(),
-                        onTap: () {
-                          setState(() => _showChatOverlay = !_showChatOverlay);
-                          HapticFeedback.lightImpact();
-                        },
-                        child: Padding(
-                          padding: const EdgeInsets.all(10.0),
-                          child: Icon(
-                            _showChatOverlay
-                                ? CupertinoIcons.eye_fill
-                                : CupertinoIcons.eye_slash_fill,
-                            color: Colors.white,
-                            size: 18,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
+            child: isIos
+                ? ChatThemeIosTopBar(
+                    subtitle: subtitle,
+                    showChatOverlay: _showChatOverlay,
+                    isDark: isDark,
+                    onBack: () => Navigator.of(context).pop(),
+                    onTogglePreview: () {
+                      setState(() => _showChatOverlay = !_showChatOverlay);
+                    },
+                  )
+                : ChatThemeAndroidTopBar(
+                    subtitle: subtitle,
+                    showChatOverlay: _showChatOverlay,
+                    isDark: isDark,
+                    onBack: () => Navigator.of(context).pop(),
+                    onTogglePreview: () {
+                      HapticFeedback.lightImpact();
+                      setState(() => _showChatOverlay = !_showChatOverlay);
+                    },
+                  ),
           ),
 
-          // 4. Animated Bottom Control Panel (Presets + Dimming + Save)
+          // 4. Separated Platform Bottom Control Dock
           AnimatedPositioned(
             duration: const Duration(milliseconds: 280),
-            curve: Curves.easeInOutCubic,
+            curve: Curves.easeOutCubic,
             left: 0,
             right: 0,
-            bottom: _isPanelCollapsed ? -420 : 0,
-            child: _buildBottomPanel(isDark),
+            bottom: _isPanelCollapsed ? -480 : 0,
+            child: isIos
+                ? ChatThemeIosBottomPanel(
+                    activeTab: _activeTab,
+                    selectedWallpaperType: _selectedType,
+                    dimValue: _dimValue,
+                    selectedBubbleColor: _selectedBubbleColor,
+                    isDark: isDark,
+                    isSaving: _isSaving,
+                    onTabChanged: (tab) => setState(() => _activeTab = tab),
+                    onPresetSelected: _handlePresetSelected,
+                    onPickGallery: _pickImageFromGallery,
+                    onDimChanged: (val) => setState(() {
+                      _dimValue = val;
+                      _dimEdited = true;
+                    }),
+                    onBubbleColorChanged: (color) {
+                      setState(() {
+                        _selectedBubbleColor = color;
+                        _resetBubbleColorToDefault = false;
+                        _colorEdited = true;
+                      });
+                    },
+                    onMatchRecommendedColor: () {
+                      final preset = ChatThemeCatalog.findPreset(_selectedType);
+                      if (preset != null) {
+                        setState(() {
+                          _selectedBubbleColor = preset.recommendedBubbleColor;
+                          _resetBubbleColorToDefault = false;
+                          _colorEdited = true;
+                        });
+                      }
+                    },
+                    onReset: _handleReset,
+                    onSave: _saveTheme,
+                    onCollapse: () => setState(() => _isPanelCollapsed = true),
+                  )
+                : ChatThemeAndroidBottomPanel(
+                    activeTab: _activeTab,
+                    selectedWallpaperType: _selectedType,
+                    dimValue: _dimValue,
+                    selectedBubbleColor: _selectedBubbleColor,
+                    isDark: isDark,
+                    isSaving: _isSaving,
+                    onTabChanged: (tab) => setState(() => _activeTab = tab),
+                    onPresetSelected: _handlePresetSelected,
+                    onPickGallery: _pickImageFromGallery,
+                    onDimChanged: (val) => setState(() {
+                      _dimValue = val;
+                      _dimEdited = true;
+                    }),
+                    onBubbleColorChanged: (color) {
+                      setState(() {
+                        _selectedBubbleColor = color;
+                        _resetBubbleColorToDefault = false;
+                        _colorEdited = true;
+                      });
+                    },
+                    onMatchRecommendedColor: () {
+                      final preset = ChatThemeCatalog.findPreset(_selectedType);
+                      if (preset != null) {
+                        setState(() {
+                          _selectedBubbleColor = preset.recommendedBubbleColor;
+                          _resetBubbleColorToDefault = false;
+                          _colorEdited = true;
+                        });
+                      }
+                    },
+                    onReset: _handleReset,
+                    onSave: _saveTheme,
+                    onCollapse: () => setState(() => _isPanelCollapsed = true),
+                  ),
           ),
 
-          // 5. Floating Expand Button (Shown when panel is collapsed)
+          // 5. Separated Floating Expand Pill
           if (_isPanelCollapsed)
             Positioned(
-              bottom: MediaQuery.paddingOf(context).bottom + 16,
+              bottom: mq.padding.bottom + 16,
               left: 0,
               right: 0,
               child: Center(
-                child: _buildExpandPanelButton(isDark),
+                child: isIos
+                    ? ChatThemeIosCollapsedPill(
+                        onExpand: () =>
+                            setState(() => _isPanelCollapsed = false),
+                      )
+                    : ChatThemeAndroidCollapsedPill(
+                        accentColor: _selectedBubbleColor,
+                        onExpand: () =>
+                            setState(() => _isPanelCollapsed = false),
+                      ),
               ),
             ),
         ],
-      ),
-    );
-  }
-
-  Widget _buildDummyHeader(bool isDark) {
-    return Container(
-      margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-      decoration: BoxDecoration(
-        color: isDark
-            ? Colors.black.withValues(alpha: 0.45)
-            : Colors.white.withValues(alpha: 0.75),
-        borderRadius: BorderRadius.circular(16),
-      ),
-      child: Row(
-        children: [
-          IosAvatar(
-            name: widget.conversation.name,
-            imagePath: widget.conversation.avatarUrl,
-            size: 36,
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  widget.conversation.name,
-                  style: TextStyle(
-                    fontSize: 14.5,
-                    fontWeight: FontWeight.bold,
-                    color: isDark ? Colors.white : Colors.black87,
-                  ),
-                ),
-                Text(
-                  'Online',
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: isDark ? Colors.greenAccent : Colors.green.shade700,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildDummyBubble({
-    required String text,
-    required String time,
-    required bool isMe,
-    required bool isDark,
-  }) {
-    final userBubbleColor = isDark
-        ? const Color(0xFF1E3A2B)
-        : const Color(0xFFDCF8C6);
-    final peerBubbleColor = isDark
-        ? const Color(0xFF2C2C2E)
-        : Colors.white;
-
-    return Align(
-      alignment: isMe ? Alignment.centerRight : Alignment.centerLeft,
-      child: Container(
-        margin: const EdgeInsets.symmetric(horizontal: 16),
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-        constraints: BoxConstraints(
-          maxWidth: MediaQuery.of(context).size.width * 0.72,
-        ),
-        decoration: BoxDecoration(
-          color: isMe ? userBubbleColor : peerBubbleColor,
-          borderRadius: BorderRadius.only(
-            topLeft: const Radius.circular(16),
-            topRight: const Radius.circular(16),
-            bottomLeft: Radius.circular(isMe ? 16 : 4),
-            bottomRight: Radius.circular(isMe ? 4 : 16),
-          ),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: 0.08),
-              blurRadius: 4,
-              offset: const Offset(0, 1),
-            ),
-          ],
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(
-              text,
-              style: TextStyle(
-                fontSize: 14,
-                color: isDark ? Colors.white : Colors.black87,
-              ),
-            ),
-            const SizedBox(height: 3),
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: [
-                const Spacer(),
-                Text(
-                  time,
-                  style: TextStyle(
-                    fontSize: 10,
-                    color: isDark ? Colors.white60 : Colors.black54,
-                  ),
-                ),
-                if (isMe) ...[
-                  const SizedBox(width: 3),
-                  const Icon(
-                    Icons.done_all_rounded,
-                    size: 14,
-                    color: Color(0xFF53BDEB),
-                  ),
-                ],
-              ],
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildDummyInputComposer(bool isDark) {
-    return Container(
-      margin: const EdgeInsets.symmetric(horizontal: 16),
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-      decoration: BoxDecoration(
-        color: isDark
-            ? Colors.black.withValues(alpha: 0.5)
-            : Colors.white.withValues(alpha: 0.85),
-        borderRadius: BorderRadius.circular(24),
-      ),
-      child: Row(
-        children: [
-          Icon(
-            CupertinoIcons.add,
-            size: 20,
-            color: isDark ? Colors.white70 : Colors.black54,
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              'Type a message...',
-              style: TextStyle(
-                fontSize: 14,
-                color: isDark ? Colors.white38 : Colors.black38,
-              ),
-            ),
-          ),
-          Icon(
-            CupertinoIcons.mic_fill,
-            size: 18,
-            color: isDark ? Colors.white70 : Colors.black54,
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildExpandPanelButton(bool isDark) {
-    return GestureDetector(
-      onTap: () {
-        HapticFeedback.lightImpact();
-        setState(() => _isPanelCollapsed = false);
-      },
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(24),
-        child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
-            decoration: BoxDecoration(
-              color: isDark
-                  ? Colors.black.withValues(alpha: 0.70)
-                  : Colors.black.withValues(alpha: 0.60),
-              borderRadius: BorderRadius.circular(24),
-              border: Border.all(
-                color: Colors.white.withValues(alpha: 0.28),
-                width: 1,
-              ),
-              boxShadow: [
-                BoxShadow(
-                  color: Colors.black.withValues(alpha: 0.25),
-                  blurRadius: 14,
-                  offset: const Offset(0, 4),
-                ),
-              ],
-            ),
-            child: const Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(
-                  CupertinoIcons.slider_horizontal_3,
-                  size: 16,
-                  color: Colors.white,
-                ),
-                SizedBox(width: 8),
-                Text(
-                  'Customize Wallpaper',
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                SizedBox(width: 6),
-                Icon(
-                  CupertinoIcons.chevron_up,
-                  size: 14,
-                  color: Colors.white,
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildBottomPanel(bool isDark) {
-    return ClipRRect(
-      borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
-      child: BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: 20, sigmaY: 20),
-        child: Container(
-          padding: EdgeInsets.fromLTRB(
-            16,
-            12,
-            16,
-            MediaQuery.of(context).padding.bottom + 12,
-          ),
-          decoration: BoxDecoration(
-            color: isDark
-                ? const Color(0xEE1C1C1E)
-                : const Color(0xF5FFFFFF),
-            borderRadius: const BorderRadius.vertical(
-              top: Radius.circular(28),
-            ),
-            border: Border(
-              top: BorderSide(
-                color: isDark
-                    ? Colors.white.withValues(alpha: 0.12)
-                    : Colors.black.withValues(alpha: 0.08),
-              ),
-            ),
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              // Top Header Row with Hide Button
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Text(
-                    'Wallpaper Controls',
-                    style: TextStyle(
-                      fontSize: 15,
-                      fontWeight: FontWeight.bold,
-                      color: isDark ? Colors.white : Colors.black87,
-                    ),
-                  ),
-                  InkWell(
-                    borderRadius: BorderRadius.circular(16),
-                    onTap: () {
-                      HapticFeedback.lightImpact();
-                      setState(() => _isPanelCollapsed = true);
-                    },
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 5,
-                      ),
-                      decoration: BoxDecoration(
-                        color: isDark ? Colors.white12 : Colors.black12,
-                        borderRadius: BorderRadius.circular(14),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(
-                            'Hide',
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w600,
-                              color: isDark ? Colors.white70 : Colors.black87,
-                            ),
-                          ),
-                          const SizedBox(width: 4),
-                          Icon(
-                            CupertinoIcons.chevron_down,
-                            size: 14,
-                            color: isDark ? Colors.white70 : Colors.black87,
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
-
-              // Presets Carousel + Add Custom Photo
-              SizedBox(
-                height: 86,
-                child: ListView.separated(
-                  scrollDirection: Axis.horizontal,
-                  itemCount: _presets.length + 1,
-                  separatorBuilder: (_, __) => const SizedBox(width: 10),
-                  itemBuilder: (context, idx) {
-                    if (idx == _presets.length) {
-                      // Custom Photo Button
-                      final isSelected = _selectedType == 'custom';
-                      return GestureDetector(
-                        onTap: _pickImageFromGallery,
-                        child: Container(
-                          width: 68,
-                          decoration: BoxDecoration(
-                            color: isDark
-                                ? const Color(0xFF2C2C2E)
-                                : const Color(0xFFE5E5EA),
-                            borderRadius: BorderRadius.circular(16),
-                            border: Border.all(
-                              color: isSelected
-                                  ? AppTheme.primaryColor
-                                  : Colors.transparent,
-                              width: 2.5,
-                            ),
-                          ),
-                          child: Column(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              Icon(
-                                Icons.add_photo_alternate_rounded,
-                                size: 24,
-                                color: isSelected
-                                    ? AppTheme.primaryColor
-                                    : AppTheme.subtitleGrey,
-                              ),
-                              const SizedBox(height: 4),
-                              Text(
-                                'Gallery',
-                                style: TextStyle(
-                                  fontSize: 10,
-                                  fontWeight: FontWeight.bold,
-                                  color: isSelected
-                                      ? AppTheme.primaryColor
-                                      : AppTheme.subtitleGrey,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      );
-                    }
-
-                    final preset = _presets[idx];
-                    final type = preset['type']!;
-                    final title = preset['title']!;
-                    final isSelected = _selectedType == type;
-
-                    return GestureDetector(
-                      onTap: () {
-                        setState(() {
-                          _selectedType = type;
-                          _newUploadFile = null;
-                        });
-                        HapticFeedback.lightImpact();
-                      },
-                      child: Container(
-                        width: 68,
-                        clipBehavior: Clip.antiAlias,
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(16),
-                          border: Border.all(
-                            color: isSelected
-                                ? AppTheme.primaryColor
-                                : Colors.transparent,
-                            width: 2.5,
-                          ),
-                        ),
-                        child: Stack(
-                          fit: StackFit.expand,
-                          children: [
-                            ChatWallpaperWidget.buildPresetWallpaper(
-                              type,
-                              isDark,
-                            ),
-                            Container(
-                              color: Colors.black.withValues(alpha: 0.25),
-                            ),
-                            Center(
-                              child: Text(
-                                title,
-                                textAlign: TextAlign.center,
-                                style: const TextStyle(
-                                  fontSize: 9.5,
-                                  fontWeight: FontWeight.bold,
-                                  color: Colors.white,
-                                ),
-                              ),
-                            ),
-                            if (isSelected)
-                              const Positioned(
-                                top: 4,
-                                right: 4,
-                                child: CircleAvatar(
-                                  radius: 8,
-                                  backgroundColor: AppTheme.primaryColor,
-                                  child: Icon(
-                                    Icons.check_rounded,
-                                    size: 10,
-                                    color: Colors.white,
-                                  ),
-                                ),
-                              ),
-                          ],
-                        ),
-                      ),
-                    );
-                  },
-                ),
-              ),
-
-              const SizedBox(height: 14),
-
-              // Dimming Slider
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Row(
-                    children: [
-                      const Icon(
-                        CupertinoIcons.moon_fill,
-                        size: 14,
-                        color: AppTheme.primaryColor,
-                      ),
-                      const SizedBox(width: 6),
-                      Text(
-                        'Wallpaper Darkening',
-                        style: TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w600,
-                          color: isDark ? Colors.white : Colors.black87,
-                        ),
-                      ),
-                    ],
-                  ),
-                  Text(
-                    '${(_dimValue * 100).round()}%',
-                    style: const TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.bold,
-                      color: AppTheme.primaryColor,
-                    ),
-                  ),
-                ],
-              ),
-              SliderTheme(
-                data: SliderThemeData(
-                  trackHeight: 3,
-                  thumbShape: const RoundSliderThumbShape(
-                    enabledThumbRadius: 7,
-                  ),
-                  overlayShape: const RoundSliderOverlayShape(
-                    overlayRadius: 14,
-                  ),
-                  activeTrackColor: AppTheme.primaryColor,
-                  inactiveTrackColor: isDark
-                      ? Colors.white24
-                      : Colors.black12,
-                ),
-                child: Slider(
-                  value: _dimValue,
-                  min: 0.0,
-                  max: 0.6,
-                  divisions: 12,
-                  onChanged: (val) => setState(() => _dimValue = val),
-                ),
-              ),
-
-              const SizedBox(height: 8),
-
-              // Action Buttons Row (Reset & Save)
-              Row(
-                children: [
-                  // Reset Default Button
-                  Expanded(
-                    flex: 2,
-                    child: OutlinedButton(
-                      style: OutlinedButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(vertical: 12),
-                        side: BorderSide(
-                          color: isDark ? Colors.white24 : Colors.black26,
-                        ),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(14),
-                        ),
-                      ),
-                      onPressed: () {
-                        setState(() {
-                          _selectedType = 'default';
-                          _newUploadFile = null;
-                          _customPath = null;
-                          _dimValue = 0.15;
-                        });
-                        HapticFeedback.lightImpact();
-                      },
-                      child: Text(
-                        'Reset',
-                        style: TextStyle(
-                          color: isDark ? Colors.white70 : Colors.black87,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-
-                  // Save & Apply Button
-                  Expanded(
-                    flex: 3,
-                    child: ElevatedButton(
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: AppTheme.primaryColor,
-                        padding: const EdgeInsets.symmetric(vertical: 12),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(14),
-                        ),
-                      ),
-                      onPressed: _isUploading ? null : _saveWallpaper,
-                      child: _isUploading
-                          ? const SizedBox(
-                              width: 20,
-                              height: 20,
-                              child: CircularProgressIndicator(
-                                color: Colors.white,
-                                strokeWidth: 2,
-                              ),
-                            )
-                          : const Text(
-                              'Save Wallpaper',
-                              style: TextStyle(
-                                color: Colors.white,
-                                fontSize: 14.5,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                    ),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ),
       ),
     );
   }

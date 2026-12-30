@@ -5,12 +5,15 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../../../core/config/app_preferences.dart';
+import '../../../../core/config/shared_chat_theme.dart';
 import '../../../../core/widgets/ios_avatar.dart';
 import '../../domain/entities/chat_conversation.dart';
 import '../../domain/services/attachment_cache_service.dart';
 import '../../domain/services/local_chat_storage.dart';
 import '../../domain/services/presence_store.dart';
 import '../../domain/services/server_api_service.dart';
+import 'chat_theme/chat_theme_models.dart';
 import 'ios_liquid_glass_chat_header.dart';
 
 class GlassMenuItem {
@@ -208,6 +211,17 @@ class ChatDetailHeader extends StatelessWidget {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final topPadding = MediaQuery.paddingOf(context).top;
 
+    return AnimatedBuilder(
+      animation: Listenable.merge([
+        AppPreferences.chatWallpaperNotifier,
+        AppPreferences.chatBubbleColorNotifier,
+        SharedChatThemes.active.listen(conversation.id),
+      ]),
+      builder: (context, _) => _buildThemed(context, isDark, topPadding),
+    );
+  }
+
+  Widget _buildThemed(BuildContext context, bool isDark, double topPadding) {
     if (!kIsWeb && defaultTargetPlatform == TargetPlatform.iOS) {
       return ValueListenableBuilder<List<ChatConversation>>(
         valueListenable: LocalChatStorage.instance.conversationsNotifier,
@@ -216,6 +230,12 @@ class ChatDetailHeader extends StatelessWidget {
                 (c) => c?.id == conversation.id,
                 orElse: () => null,
               );
+
+          final chrome = ChatThemeChromeColors.resolve(
+            chatId: conversation.id,
+            backgroundUrl: liveConv?.backgroundUrl ?? conversation.backgroundUrl,
+            isDark: isDark,
+          );
 
           final displayChatName =
               (liveConv != null &&
@@ -370,6 +390,7 @@ class ChatDetailHeader extends StatelessWidget {
                         statusKind: statusKind,
                         unreadCount: unreadOtherChats,
                         isDark: isDark,
+                        themeChrome: chrome,
                         showVideoCall: showVideo,
                         showVoiceCall: showVoice,
                         topInset: topPadding,
@@ -454,10 +475,19 @@ class ChatDetailHeader extends StatelessWidget {
                 .where((c) => !c.isLocked)
                 .fold<int>(0, (sum, c) => sum + c.unreadCount);
 
+        final chrome = ChatThemeChromeColors.resolve(
+          chatId: conversation.id,
+          backgroundUrl: liveConv?.backgroundUrl ?? conversation.backgroundUrl,
+          isDark: isDark,
+        );
+        final useDark = chrome.useDarkChrome;
+
         return ClipRect(
           child: BackdropFilter(
-            filter: ImageFilter.blur(sigmaX: 25, sigmaY: 25),
-            child: Container(
+            filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 220),
+              curve: Curves.easeOutCubic,
               padding: EdgeInsets.only(
                 top: topPadding + 6,
                 bottom: 8,
@@ -470,29 +500,17 @@ class ChatDetailHeader extends StatelessWidget {
                   begin: Alignment.topCenter,
                   end: Alignment.bottomCenter,
                   stops: const [0.0, 0.50, 1.0],
-                  colors: isDark
-                      ? [
-                          const Color(0xF21C1C1E),
-                          const Color(0x881C1C1E),
-                          const Color(0x1A1C1C1E),
-                        ]
-                      : [
-                          Colors.white.withValues(alpha: 0.92),
-                          Colors.white.withValues(alpha: 0.52),
-                          Colors.white.withValues(alpha: 0.12),
-                        ],
+                  colors: chrome.androidHeaderGradient,
                 ),
                 border: Border(
                   bottom: BorderSide(
-                    color: isDark
-                        ? Colors.white.withValues(alpha: 0.15)
-                        : Colors.black.withValues(alpha: 0.08),
+                    color: chrome.headerBorderColor,
                     width: 0.8,
                   ),
                 ),
                 boxShadow: [
                   BoxShadow(
-                    color: isDark
+                    color: useDark
                         ? Colors.black.withValues(alpha: 0.25)
                         : Colors.black.withValues(alpha: 0.04),
                     blurRadius: 12,
@@ -506,7 +524,9 @@ class ChatDetailHeader extends StatelessWidget {
                   GlassButton(
                     height: 40,
                     radius: 20,
-                    isDark: isDark,
+                    isDark: useDark,
+                    tintColor: chrome.glassButtonTint,
+                    borderColor: chrome.glassButtonBorder,
                     onTap: () {
                       HapticFeedback.lightImpact();
                       Navigator.pop(context);
@@ -521,7 +541,7 @@ class ChatDetailHeader extends StatelessWidget {
                           Icon(
                             Icons.chevron_left_rounded,
                             size: 28,
-                            color: isDark ? Colors.white : Colors.black,
+                            color: chrome.headerForeground,
                           ),
                           if (unreadTotal > 0) ...[
                             const SizedBox(width: 2),
@@ -531,13 +551,13 @@ class ChatDetailHeader extends StatelessWidget {
                                 vertical: 2,
                               ),
                               decoration: BoxDecoration(
-                                color: isDark ? Colors.white : Colors.black,
+                                color: chrome.bubbleColor,
                                 shape: BoxShape.circle,
                               ),
                               child: Text(
                                 '$unreadTotal',
                                 style: TextStyle(
-                                  color: isDark ? Colors.black : Colors.white,
+                                  color: chrome.bubbleForeground,
                                   fontSize: 11,
                                   fontWeight: FontWeight.w700,
                                 ),
@@ -606,7 +626,7 @@ class ChatDetailHeader extends StatelessWidget {
                                     fontSize: 16,
                                     height: 1.15,
                                     fontWeight: FontWeight.w700,
-                                    color: isDark ? Colors.white : Colors.black,
+                                    color: chrome.headerForeground,
                                   ),
                                 ),
                                 const SizedBox(height: 3),
@@ -633,8 +653,8 @@ class ChatDetailHeader extends StatelessWidget {
 
                                             if (typing) {
                                               statusText = 'typing...';
-                                              textColor = const Color(0xFF007AFF);
-                                              dotColor = const Color(0xFF007AFF);
+                                              textColor = chrome.readableAccent;
+                                              dotColor = chrome.readableAccent;
                                             } else if (isOnline) {
                                               statusText = presence?.lastSeenText?.trim().isNotEmpty == true
                                                   ? presence!.lastSeenText!.trim()
@@ -648,10 +668,8 @@ class ChatDetailHeader extends StatelessWidget {
                                                 final savedLastSeenAt = liveConv?.lastSeenAt ?? conversation.lastSeenAt;
                                                 statusText = formatLastSeenTime(savedLastSeenAt);
                                               }
-                                              textColor = isDark
-                                                  ? const Color(0xFFEBEBF5)
-                                                  : const Color(0xFF3C3C43);
-                                              dotColor = isDark
+                                              textColor = chrome.headerSecondaryForeground;
+                                              dotColor = useDark
                                                   ? Colors.grey.shade400
                                                   : Colors.grey.shade600;
                                             }
@@ -705,7 +723,9 @@ class ChatDetailHeader extends StatelessWidget {
                           width: 38,
                           height: 38,
                           radius: 19,
-                          isDark: isDark,
+                          isDark: useDark,
+                          tintColor: chrome.glassButtonTint,
+                          borderColor: chrome.glassButtonBorder,
                           onTap: () {
                             final box = btnContext.findRenderObject() as RenderBox?;
                             final pos = box?.localToGlobal(Offset.zero) ?? const Offset(200, 100);
@@ -713,7 +733,7 @@ class ChatDetailHeader extends StatelessWidget {
                             showGlassDropdownMenu(
                               context: context,
                               offset: Offset(pos.dx + size.width / 2, pos.dy + size.height),
-                              isDark: isDark,
+                              isDark: useDark,
                               items: [
                                 GlassMenuItem(
                                   icon: CupertinoIcons.phone_fill,
@@ -724,7 +744,7 @@ class ChatDetailHeader extends StatelessWidget {
                                 GlassMenuItem(
                                   icon: CupertinoIcons.videocam_fill,
                                   title: 'Video Call',
-                                  iconColor: const Color(0xFF007AFF),
+                                  iconColor: chrome.readableAccent,
                                   onTap: () => onVideoCallTap?.call(),
                                 ),
                               ],
@@ -734,7 +754,7 @@ class ChatDetailHeader extends StatelessWidget {
                             child: Icon(
                               CupertinoIcons.phone_fill,
                               size: 18,
-                              color: isDark ? Colors.white : Colors.black,
+                              color: chrome.headerForeground,
                             ),
                           ),
                         );
@@ -749,7 +769,9 @@ class ChatDetailHeader extends StatelessWidget {
                         width: 38,
                         height: 38,
                         radius: 19,
-                        isDark: isDark,
+                        isDark: useDark,
+                        tintColor: chrome.glassButtonTint,
+                        borderColor: chrome.glassButtonBorder,
                         onTap: () {
                           final box = btnContext.findRenderObject() as RenderBox?;
                           final pos = box?.localToGlobal(Offset.zero) ?? const Offset(300, 100);
@@ -757,7 +779,7 @@ class ChatDetailHeader extends StatelessWidget {
                           showGlassDropdownMenu(
                             context: context,
                             offset: Offset(pos.dx + size.width / 2, pos.dy + size.height),
-                            isDark: isDark,
+                            isDark: useDark,
                             items: [
                               if (onSearchMessages != null)
                                 GlassMenuItem(
@@ -770,6 +792,13 @@ class ChatDetailHeader extends StatelessWidget {
                                 title: 'Chat Details',
                                 onTap: () => onOpenChatInfo(),
                               ),
+                              if (onOpenChatTheme != null)
+                                GlassMenuItem(
+                                  icon: CupertinoIcons.paintbrush_fill,
+                                  title: 'Chat Theme',
+                                  iconColor: chrome.readableAccent,
+                                  onTap: () => onOpenChatTheme?.call(),
+                                ),
                               if (!conversation.isGroup)
                                 GlassMenuItem(
                                   icon: (liveConv?.isBlocked ?? isBlocked)
@@ -779,7 +808,7 @@ class ChatDetailHeader extends StatelessWidget {
                                       ? 'Unblock User'
                                       : 'Block User',
                                   iconColor: (liveConv?.isBlocked ?? isBlocked)
-                                      ? const Color(0xFF007AFF)
+                                      ? chrome.readableAccent
                                       : const Color(0xFFFF3B30),
                                   onTap: () => ((liveConv?.isBlocked ?? isBlocked)
                                           ? onUnblockTap
@@ -800,7 +829,7 @@ class ChatDetailHeader extends StatelessWidget {
                           child: Icon(
                             CupertinoIcons.ellipsis,
                             size: 19,
-                            color: isDark ? Colors.white : Colors.black,
+                            color: chrome.headerForeground,
                           ),
                         ),
                       );
@@ -820,12 +849,16 @@ class GlassSurface extends StatelessWidget {
   final double radius;
   final Widget? child;
   final bool isDark;
+  final Color? tintColor;
+  final Color? borderColor;
 
   const GlassSurface({
     super.key,
     required this.radius,
     this.child,
     this.isDark = false,
+    this.tintColor,
+    this.borderColor,
   });
 
   @override
@@ -836,14 +869,16 @@ class GlassSurface extends StatelessWidget {
         filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
         child: Container(
           decoration: BoxDecoration(
-            color: isDark
-                ? Colors.white.withValues(alpha: 0.12)
-                : Colors.white.withValues(alpha: 0.62),
+            color: tintColor ??
+                (isDark
+                    ? Colors.white.withValues(alpha: 0.12)
+                    : Colors.white.withValues(alpha: 0.62)),
             borderRadius: BorderRadius.circular(radius),
             border: Border.all(
-              color: isDark
-                  ? Colors.white.withValues(alpha: 0.22)
-                  : Colors.white.withValues(alpha: 0.85),
+              color: borderColor ??
+                  (isDark
+                      ? Colors.white.withValues(alpha: 0.22)
+                      : Colors.white.withValues(alpha: 0.85)),
               width: 0.8,
             ),
             boxShadow: [
@@ -869,6 +904,8 @@ class GlassButton extends StatelessWidget {
   final double radius;
   final Widget child;
   final bool isDark;
+  final Color? tintColor;
+  final Color? borderColor;
   final VoidCallback? onTap;
 
   const GlassButton({
@@ -878,6 +915,8 @@ class GlassButton extends StatelessWidget {
     required this.radius,
     required this.child,
     this.isDark = false,
+    this.tintColor,
+    this.borderColor,
     this.onTap,
   });
 
@@ -888,7 +927,13 @@ class GlassButton extends StatelessWidget {
       child: SizedBox(
         width: width,
         height: height,
-        child: GlassSurface(radius: radius, isDark: isDark, child: child),
+        child: GlassSurface(
+          radius: radius,
+          isDark: isDark,
+          tintColor: tintColor,
+          borderColor: borderColor,
+          child: child,
+        ),
       ),
     );
   }

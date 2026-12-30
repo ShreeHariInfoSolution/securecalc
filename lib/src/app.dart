@@ -1,6 +1,8 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
 import 'core/config/app_preferences.dart';
@@ -12,6 +14,8 @@ import 'features/auth/presentation/pages/device_bootstrap_page.dart';
 import 'features/calculator/presentation/pages/calculator_page.dart';
 import 'features/chat/domain/services/call_kit_service.dart';
 import 'features/chat/domain/services/call_service.dart';
+import 'features/chat/domain/services/chat_audio_playback.dart';
+import 'features/chat/domain/services/deeplink/deep_link_handler.dart';
 import 'features/chat/domain/services/notification_readiness_service.dart';
 import 'features/chat/domain/services/outgoing_message_queue_service.dart';
 import 'features/chat/domain/services/push_service.dart';
@@ -19,6 +23,7 @@ import 'features/chat/domain/services/server_api_service.dart';
 import 'features/chat/domain/services/server_chat_manager.dart';
 import 'features/chat/domain/services/socket_chat_service.dart';
 import 'features/chat/presentation/widgets/global_call_overlay.dart';
+import 'features/subscription/domain/services/iap_purchase_service.dart';
 
 /// Global key to access root navigator state from lifecycle events.
 final GlobalKey<NavigatorState> navigatorKey = GlobalKey<NavigatorState>();
@@ -38,6 +43,8 @@ class SynqChatApp extends StatefulWidget {
 class _SynqChatAppState extends State<SynqChatApp> with WidgetsBindingObserver {
   static const _securityChannel = MethodChannel('com.shis.securecalc/security');
   Timer? _lockedDeliveryPollTimer;
+  AppLifecycleState _lastLifecycleState = AppLifecycleState.resumed;
+  bool _didLockForCurrentBackground = false;
 
   @override
   void initState() {
@@ -83,16 +90,19 @@ class _SynqChatAppState extends State<SynqChatApp> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    final previousState = _lastLifecycleState;
+    _lastLifecycleState = state;
+
     if (state == AppLifecycleState.resumed) {
+      _didLockForCurrentBackground = false;
       unawaited(PushService.instance.clearBadge());
       unawaited(NotificationReadinessService.instance.refresh(force: true));
       unawaited(PushService.instance.ensureVoipTokenRegisteredOnResume());
+      IapPurchaseService.instance.onAppResumed();
       if (CallService.instance.state == CallState.active ||
-          CallService.instance.state == CallState.connecting) {
-        unawaited(CallService.instance.retryVideoTrackIfNeeded());
-        if (!CallService.instance.isOnHold) {
-          unawaited(CallService.instance.reapplyRoute());
-        }
+          CallService.instance.state == CallState.connecting ||
+          CallService.instance.state == CallState.outgoingRinging) {
+        unawaited(CallService.instance.handleAppResumed());
       }
       if (ServerApiService.instance.authToken != null) {
         if (SocketChatService.instance.canConnectSocket()) {
@@ -127,40 +137,76 @@ class _SynqChatAppState extends State<SynqChatApp> with WidgetsBindingObserver {
     }
 
     // Lock back to Calculator on inactive (Recents App Switcher / Swipe Up / Screen Lock), paused, or hidden.
-    // ALWAYS reset picker flags and lock to Calculator immediately to protect Recents snapshot buffer,
-    // UNLESS a call is currently active or ringing.
+    // On Android only, keep the current route alive while a media/file picker is open.
+    // iOS behavior remains unchanged.
+    final isAndroidPickerOpen = !kIsWeb &&
+        defaultTargetPlatform == TargetPlatform.android &&
+        AppPreferences.isPickerActive;
+    final isReturningFromBackground =
+        (state == AppLifecycleState.hidden &&
+            previousState == AppLifecycleState.paused) ||
+        (state == AppLifecycleState.inactive &&
+            previousState == AppLifecycleState.hidden);
+
     if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
-      AppPreferences.isPickerActive = false;
-      if (CallService.instance.state != CallState.idle ||
-          AppPreferences.isPresentingExternalOverlay) {
+      if (!isAndroidPickerOpen) {
+        AppPreferences.isPickerActive = false;
+      }
+      if (AppPreferences.isPresentingExternalOverlay || isAndroidPickerOpen) {
         return;
       }
-      SocketChatService.instance.disconnect();
+      if (isReturningFromBackground &&
+          _didLockForCurrentBackground &&
+          CallService.instance.isCalculatorVisibleNotifier.value) {
+        return;
+      }
+      if (_didLockForCurrentBackground &&
+          CallService.instance.isCalculatorVisibleNotifier.value &&
+          !CallService.instance.allowOverlayOverCalculator) {
+        return;
+      }
       _lockToCalculator();
       return;
     }
 
     if (state == AppLifecycleState.inactive) {
-      if (CallService.instance.state != CallState.idle ||
-          AppPreferences.isPresentingExternalOverlay) {
+      if (AppPreferences.isPresentingExternalOverlay ||
+          isAndroidPickerOpen ||
+          CallService.instance.isRequestingPermissions) {
+        return;
+      }
+      if (isReturningFromBackground &&
+          _didLockForCurrentBackground &&
+          CallService.instance.isCalculatorVisibleNotifier.value) {
         return;
       }
       if (!AppPreferences.isChangingSettings) {
-        SocketChatService.instance.disconnect();
+        if (_didLockForCurrentBackground &&
+            CallService.instance.isCalculatorVisibleNotifier.value &&
+            !CallService.instance.allowOverlayOverCalculator) {
+          return;
+        }
         _lockToCalculator();
       }
     }
   }
 
   void _lockToCalculator() {
+    _didLockForCurrentBackground = true;
     hideKeyboardNow();
+    unawaited(ChatAudioPlayback.instance.stop());
     SocketChatService.instance.isDuressModeActive = false;
+    CallService.instance.allowOverlayOverCalculator = false;
     CallService.instance.isCalculatorVisibleNotifier.value = true;
+    DeepLinkHandler.instance.dispose();
+    PushService.instance.disposeVault();
     if (CallService.instance.state == CallState.idle) {
       SocketChatService.instance.disconnect();
     }
-    WidgetsBinding.instance.addPostFrameCallback((_) {
+
+    void replaceWithCalculator() {
       CallService.instance.isCalculatorVisibleNotifier.value = true;
+      CallService.instance.allowOverlayOverCalculator = false;
       final nav = navigatorKey.currentState;
       if (nav != null) {
         nav.pushAndRemoveUntil(
@@ -176,7 +222,17 @@ class _SynqChatAppState extends State<SynqChatApp> with WidgetsBindingObserver {
           (route) => false,
         );
       }
-    });
+    }
+
+    if (SchedulerBinding.instance.schedulerPhase == SchedulerPhase.idle) {
+      replaceWithCalculator();
+    } else {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (CallService.instance.isCalculatorVisibleNotifier.value) {
+          replaceWithCalculator();
+        }
+      });
+    }
   }
 
   void _syncLockedDeliveryPollState() {

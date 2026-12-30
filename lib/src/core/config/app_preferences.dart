@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 
+import 'shared_chat_theme.dart';
 import '../storage/secure_storage_service.dart';
 import '../theme/font_size_controller.dart';
 import '../theme/theme_controller.dart';
@@ -55,7 +56,7 @@ class AppPreferences {
       'PREF_PENDING_FIRST_TIME_CONNECT_GUIDE';
 
   static final ValueNotifier<bool> edgePanelEnabledNotifier =
-      ValueNotifier<bool>(true);
+      ValueNotifier<bool>(false);
   static final ValueNotifier<double> edgePanelYNotifier = ValueNotifier<double>(
     0.28,
   );
@@ -101,7 +102,7 @@ class AppPreferences {
     FontSizeController.instance.value = savedFontScale;
 
     // 3. Restore Edge Panel Settings
-    edgePanelEnabledNotifier.value = p.getBool(_keyEdgePanelEnabled) ?? true;
+    edgePanelEnabledNotifier.value = p.getBool(_keyEdgePanelEnabled) ?? false;
     edgePanelYNotifier.value = p.getDouble(_keyEdgePanelY) ?? 0.28;
 
     // 4. Restore/Initialize Device Identity in Secure Storage (>= 16 chars)
@@ -317,7 +318,7 @@ class AppPreferences {
   }
 
   static bool getEdgePanelEnabled() =>
-      _prefs?.getBool(_keyEdgePanelEnabled) ?? true;
+      _prefs?.getBool(_keyEdgePanelEnabled) ?? false;
 
   static Future<void> setEdgePanelY(double relativeY) async {
     final p = await _getPrefs();
@@ -559,7 +560,15 @@ class AppPreferences {
   }
 
   // --- Chat Customizations: Bubble Color & Wallpaper ---
-  static Color getChatBubbleColor({String? chatId}) {
+  static String? chatBackground(String? chatId, String? legacyUrl) {
+    final theme = SharedChatThemes.active.read(chatId);
+    return theme.fields.containsKey('background_url') ? theme.backgroundUrl : legacyUrl;
+  }
+
+  static Color getChatBubbleColor({String? chatId}) =>
+      SharedChatThemes.active.read(chatId).color ?? personalBubbleColor(chatId: chatId);
+
+  static Color personalBubbleColor({String? chatId}) {
     if (chatId != null && chatId.isNotEmpty) {
       final perChat = _prefs?.getInt('${_keyChatBubbleColor}_$chatId');
       if (perChat != null) return Color(perChat);
@@ -577,6 +586,23 @@ class AppPreferences {
       await p.setInt(_keyChatBubbleColor, val);
     }
     chatBubbleColorNotifier.value = val;
+  }
+
+  static bool hasPerChatBubbleColor(String chatId) {
+    if (chatId.isEmpty) return false;
+    return _prefs?.containsKey('${_keyChatBubbleColor}_$chatId') ?? false;
+  }
+
+  static Future<void> clearChatBubbleColor({String? chatId}) async {
+    final p = await _getPrefs();
+    if (chatId != null && chatId.isNotEmpty) {
+      await p.remove('${_keyChatBubbleColor}_$chatId');
+      chatBubbleColorNotifier.value =
+          p.getInt(_keyChatBubbleColor) ?? 0xFF007AFF;
+    } else {
+      await p.remove(_keyChatBubbleColor);
+      chatBubbleColorNotifier.value = 0xFF007AFF;
+    }
   }
 
   static String getWallpaperType({String? chatId}) {
@@ -601,6 +627,12 @@ class AppPreferences {
       if (perChat != null) return perChat;
     }
     return _prefs?.getDouble(_keyChatWallpaperDim) ?? 0.15;
+  }
+
+  static Future<void> setWallpaperDim(String chatId, double value) async {
+    final prefs = await _getPrefs();
+    await prefs.setDouble('${_keyChatWallpaperDim}_$chatId', value);
+    chatWallpaperNotifier.value = 'dim:$chatId:$value';
   }
 
   static Future<void> setChatWallpaper({

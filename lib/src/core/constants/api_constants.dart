@@ -28,6 +28,9 @@ class ApiConstants {
   static const String profile = '/auth/profile';
   static const String notificationSound = '/auth/notification-sound';
   static const String subscriptionStatus = '/subscription/status';
+  static const String subscriptionPlans = '/subscription/plans';
+  static const String subscriptionVerify = '/subscription/verify';
+  static const String subscriptionRestore = '/subscription/restore';
 
   // Chat Endpoints
   static const String rooms = '/chat/rooms';

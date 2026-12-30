@@ -1,12 +1,17 @@
 import 'dart:async';
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:securecalc/src/core/config/app_preferences.dart';
 import 'package:securecalc/src/core/theme/app_theme.dart';
+import 'package:securecalc/src/core/widgets/app_bottom_sheet.dart';
 import 'package:securecalc/src/core/widgets/compact_settings_header.dart';
 import 'package:securecalc/src/core/widgets/ios_avatar.dart';
 import 'package:securecalc/src/core/widgets/shake_panic_wrapper.dart';
 import 'package:securecalc/src/features/calculator/presentation/pages/calculator_page.dart';
+import 'package:securecalc/src/core/utils/app_toast.dart';
+import 'package:securecalc/src/features/subscription/domain/services/iap_purchase_service.dart';
 import 'package:securecalc/src/features/subscription/domain/services/subscription_service.dart';
+import 'package:securecalc/src/features/subscription/presentation/pages/pro_paywall_sheet.dart';
 import 'package:securecalc/src/features/subscription/presentation/widgets/plan_status_card.dart';
 
 import '../../domain/services/call_service.dart';
@@ -37,6 +42,16 @@ class _SecretSettingsPageState extends State<SecretSettingsPage> {
   void initState() {
     super.initState();
     unawaited(SubscriptionService.instance.refreshStatus());
+  }
+
+  Future<void> _restorePurchases() async {
+    await IapPurchaseService.instance.restorePurchases();
+    if (!mounted) return;
+    final state = IapPurchaseService.instance.state;
+    final msg = state.message;
+    if (msg != null && msg.isNotEmpty) {
+      AppToast.show(msg, isError: state.status.name == 'error');
+    }
   }
 
   @override
@@ -73,7 +88,10 @@ class _SecretSettingsPageState extends State<SecretSettingsPage> {
                     const SizedBox(height: 14),
 
                     // Plan & Call Quota Card (Pro vs Free)
-                    const PlanStatusCard(),
+                    PlanStatusCard(
+                      onUpgradeTap: () => ProPaywallSheet.show(context),
+                      onRestoreTap: _restorePurchases,
+                    ),
 
                     const SizedBox(height: 16),
 
@@ -345,55 +363,39 @@ class _SecretSettingsPageState extends State<SecretSettingsPage> {
   }
 
   void _showPrivacyPolicyDialog(BuildContext context) {
-    showDialog(
-      context: context,
-      builder: (context) {
-        return AlertDialog(
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(20),
-          ),
-          title: const Row(
-            children: [
-              Icon(Icons.privacy_tip_outlined, color: AppTheme.primaryColor),
-              SizedBox(width: 8),
-              Text('Privacy & Data Safety', style: TextStyle(fontSize: 18)),
-            ],
-          ),
-          content: SingleChildScrollView(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: const [
-                Text(
-                  'Calculator Vault Privacy Policy',
-                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
-                ),
-                SizedBox(height: 8),
-                Text(
-                  '1. End-to-End Encryption:\nAll chat messages, photos, videos, and documents exchanged in the vault are encrypted client-side using AES-256 before transmission.\n\n'
-                  '2. User Data & Storage:\nVault content is stored securely on device. Account credentials are managed via secure token authentication.\n\n'
-                  '3. App Disguise & Security:\nThe calculator interface functions as a disguise. Entering your secret passcode unlocks the vault. Panic gestures (shake device) instantly lock the vault.\n\n'
-                  '4. Permissions Disclosure:\n- Camera: Capturing media inside vault.\n- Microphone: Recording voice notes.\n- Media & Files: Attaching photos/files via system photo picker.',
-                  style: TextStyle(
-                    fontSize: 12,
-                    height: 1.4,
-                    color: AppTheme.subtitleGrey,
-                  ),
-                ),
-              ],
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    AppBottomSheet.showInfo(
+      context,
+      title: 'Privacy & Data Safety',
+      icon: CupertinoIcons.shield_lefthalf_fill,
+      tone: AppSheetTone.primary,
+      closeLabel: 'Close',
+      content: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            'Calculator Vault Privacy Policy',
+            style: TextStyle(
+              fontWeight: FontWeight.w700,
+              fontSize: 15,
+              color: AppTheme.primaryText(isDark),
             ),
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text(
-                'Close',
-                style: TextStyle(fontWeight: FontWeight.bold),
-              ),
+          const SizedBox(height: 10),
+          Text(
+            '1. End-to-End Encryption:\nAll chat messages, photos, videos, and documents exchanged in the vault are encrypted client-side using AES-256 before transmission.\n\n'
+            '2. User Data & Storage:\nVault content is stored securely on device. Account credentials are managed via secure token authentication.\n\n'
+            '3. App Disguise & Security:\nThe calculator interface functions as a disguise. Entering your secret passcode unlocks the vault. Panic gestures (shake device) instantly lock the vault.\n\n'
+            '4. Permissions Disclosure:\n- Camera: Capturing media inside vault.\n- Microphone: Recording voice notes.\n- Media & Files: Attaching photos/files via system photo picker.',
+            style: TextStyle(
+              fontSize: 13.5,
+              height: 1.5,
+              color: isDark ? Colors.white70 : Colors.black87,
             ),
-          ],
-        );
-      },
+          ),
+        ],
+      ),
     );
   }
 

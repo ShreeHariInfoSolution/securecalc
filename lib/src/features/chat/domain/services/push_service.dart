@@ -749,14 +749,20 @@ class PushService {
     _isVaultReady = true;
     _vaultContext = context;
 
-    if (_pendingChatId != null) {
+    if (_pendingChatId != null &&
+        !CallService.instance.isCalculatorVisibleNotifier.value) {
       final chatId = _pendingChatId!;
       final pushData = _pendingPushData;
       _pendingChatId = null;
       _pendingPushData = null;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (context.mounted) {
+        if (_isVaultReady &&
+            !CallService.instance.isCalculatorVisibleNotifier.value &&
+            context.mounted) {
           _navigateToChat(context, chatId, pushData: pushData);
+        } else {
+          _pendingChatId = chatId;
+          _pendingPushData = pushData;
         }
       });
     }
@@ -1333,7 +1339,10 @@ class PushService {
       _pendingPushData = Map<String, dynamic>.from(data);
     }
 
-    if (_isVaultReady && _vaultContext != null && _vaultContext!.mounted) {
+    if (_isVaultReady &&
+        !CallService.instance.isCalculatorVisibleNotifier.value &&
+        _vaultContext != null &&
+        _vaultContext!.mounted) {
       if (_pendingChatId != null) {
         final chatId = _pendingChatId!;
         final pushData = _pendingPushData;
@@ -1355,6 +1364,12 @@ class PushService {
   }) async {
     try {
       if (!context.mounted) return;
+      if (!_isVaultReady ||
+          CallService.instance.isCalculatorVisibleNotifier.value) {
+        _pendingChatId = chatId;
+        _pendingPushData = pushData;
+        return;
+      }
       if (ServerApiService.instance.authToken == null) return;
 
       final type = pushData?['type']?.toString().toLowerCase();
@@ -1442,6 +1457,12 @@ class PushService {
       }
 
       if (targetConv != null && context.mounted) {
+        if (!_isVaultReady ||
+            CallService.instance.isCalculatorVisibleNotifier.value) {
+          _pendingChatId = chatId;
+          _pendingPushData = pushData;
+          return;
+        }
         if (targetConv.id == 'assistant' || targetConv.id == 'bot') {
           BotChatDetailPage.open(context, conversation: targetConv);
         } else {

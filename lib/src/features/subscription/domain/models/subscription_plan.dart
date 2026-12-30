@@ -199,6 +199,119 @@ class AdConfig {
   );
 }
 
+/// Authoritative store subscription metadata returned by `GET /subscription/status`
+/// and Socket `subscription_updated` (when backed by Apple/Google IAP).
+class ActiveSubscription {
+  final String platform; // 'apple' | 'google'
+  final String productId;
+  final String status; // 'active' | 'in_grace_period' | 'canceled' | 'on_hold' | 'paused' | 'expired' | 'revoked'
+  final bool autoRenewEnabled;
+  final bool isTrial;
+  final DateTime? expiresAt;
+  final DateTime? graceExpiresAt;
+
+  const ActiveSubscription({
+    required this.platform,
+    required this.productId,
+    required this.status,
+    this.autoRenewEnabled = true,
+    this.isTrial = false,
+    this.expiresAt,
+    this.graceExpiresAt,
+  });
+
+  bool get isYearly => productId.toLowerCase().contains('year');
+  bool get isMonthly => productId.toLowerCase().contains('month');
+  bool get isInGracePeriod => status == 'in_grace_period';
+  bool get isCanceled => status == 'canceled' || !autoRenewEnabled;
+
+  String get tierLabel {
+    if (isYearly) return 'Yearly';
+    if (isMonthly) return 'Monthly';
+    return 'Pro';
+  }
+
+  String get platformLabel {
+    final normalized = platform.toLowerCase();
+    if (normalized.contains('apple') || normalized.contains('ios')) {
+      return 'App Store';
+    }
+    if (normalized.contains('google') || normalized.contains('android')) {
+      return 'Google Play';
+    }
+    return platform;
+  }
+
+  factory ActiveSubscription.fromJson(Map<String, dynamic> json) {
+    bool parseBool(dynamic v, bool fallback) {
+      if (v is bool) return v;
+      if (v == 1 || v == '1' || v.toString().toLowerCase() == 'true') {
+        return true;
+      }
+      if (v == 0 || v == '0' || v.toString().toLowerCase() == 'false') {
+        return false;
+      }
+      return fallback;
+    }
+
+    DateTime? parseDate(dynamic v) {
+      if (v == null) return null;
+      final str = v.toString();
+      if (str.isEmpty || str == 'null') return null;
+      return DateTime.tryParse(str);
+    }
+
+    return ActiveSubscription(
+      platform: (json['platform'] ?? '').toString(),
+      productId: (json['product_id'] ?? json['productId'] ?? '').toString(),
+      status: (json['status'] ?? 'active').toString(),
+      autoRenewEnabled: parseBool(
+        json['auto_renew_enabled'] ?? json['autoRenewEnabled'],
+        true,
+      ),
+      isTrial: parseBool(json['is_trial'] ?? json['isTrial'], false),
+      expiresAt: parseDate(json['expires_at'] ?? json['expiresAt']),
+      graceExpiresAt: parseDate(
+        json['grace_expires_at'] ?? json['graceExpiresAt'],
+      ),
+    );
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'platform': platform,
+    'product_id': productId,
+    'status': status,
+    'auto_renew_enabled': autoRenewEnabled,
+    'is_trial': isTrial,
+    'expires_at': expiresAt?.toIso8601String(),
+    'grace_expires_at': graceExpiresAt?.toIso8601String(),
+  };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ActiveSubscription &&
+          runtimeType == other.runtimeType &&
+          platform == other.platform &&
+          productId == other.productId &&
+          status == other.status &&
+          autoRenewEnabled == other.autoRenewEnabled &&
+          isTrial == other.isTrial &&
+          expiresAt == other.expiresAt &&
+          graceExpiresAt == other.graceExpiresAt;
+
+  @override
+  int get hashCode => Object.hash(
+    platform,
+    productId,
+    status,
+    autoRenewEnabled,
+    isTrial,
+    expiresAt,
+    graceExpiresAt,
+  );
+}
+
 /// Complete subscription & entitlement snapshot for the signed-in user.
 class SubscriptionPlan {
   final int subscription; // 1 = Pro, 0 = Free
@@ -206,6 +319,7 @@ class SubscriptionPlan {
   final bool adsEnabled;
   final String subscriptionSource;
   final DateTime? subscriptionExpiresAt;
+  final ActiveSubscription? activeSubscription;
   final CallQuota callQuota;
   final AdConfig adConfig;
 
@@ -215,6 +329,7 @@ class SubscriptionPlan {
     required this.adsEnabled,
     this.subscriptionSource = 'default_pro',
     this.subscriptionExpiresAt,
+    this.activeSubscription,
     required this.callQuota,
     this.adConfig = const AdConfig(),
   });
@@ -226,11 +341,33 @@ class SubscriptionPlan {
     adsEnabled: false,
     subscriptionSource: 'default_pro',
     subscriptionExpiresAt: null,
+    activeSubscription: null,
     callQuota: CallQuota.unlimited(),
     adConfig: AdConfig(),
   );
 
   bool get isFree => !isPro;
+
+  bool get isStoreManaged {
+    final src = subscriptionSource.toLowerCase();
+    return activeSubscription != null ||
+        src == 'apple_iap' ||
+        src == 'google_iap';
+  }
+
+  String get sourceDisplayLabel {
+    if (activeSubscription != null &&
+        activeSubscription!.platform.trim().isNotEmpty) {
+      return activeSubscription!.platformLabel;
+    }
+    return switch (subscriptionSource.toLowerCase()) {
+      'apple_iap' => 'App Store',
+      'google_iap' => 'Google Play',
+      'manual' => 'Complimentary',
+      'default_pro' => 'Included',
+      _ => 'Active',
+    };
+  }
 
   static bool containsPlanFields(Map<String, dynamic> json) {
     return json.containsKey('subscription') ||
@@ -239,7 +376,9 @@ class SubscriptionPlan {
         json.containsKey('ads_enabled') ||
         json.containsKey('adsEnabled') ||
         json.containsKey('call_quota') ||
-        json.containsKey('callQuota');
+        json.containsKey('callQuota') ||
+        json.containsKey('active_subscription') ||
+        json.containsKey('activeSubscription');
   }
 
   SubscriptionPlan copyWith({
@@ -248,6 +387,8 @@ class SubscriptionPlan {
     bool? adsEnabled,
     String? subscriptionSource,
     DateTime? subscriptionExpiresAt,
+    ActiveSubscription? activeSubscription,
+    bool clearActiveSubscription = false,
     CallQuota? callQuota,
     AdConfig? adConfig,
   }) {
@@ -258,6 +399,9 @@ class SubscriptionPlan {
       subscriptionSource: subscriptionSource ?? this.subscriptionSource,
       subscriptionExpiresAt:
           subscriptionExpiresAt ?? this.subscriptionExpiresAt,
+      activeSubscription: clearActiveSubscription
+          ? null
+          : (activeSubscription ?? this.activeSubscription),
       callQuota: callQuota ?? this.callQuota,
       adConfig: adConfig ?? this.adConfig,
     );
@@ -268,6 +412,7 @@ class SubscriptionPlan {
     AdConfig? fallbackAdConfig,
     String? fallbackSource,
     CallQuota? fallbackFreeQuota,
+    ActiveSubscription? fallbackActiveSubscription,
   }) {
     final json = rawJson['data'] is Map<String, dynamic> &&
             !rawJson.containsKey('subscription') &&
@@ -314,6 +459,22 @@ class SubscriptionPlan {
       expiresAt = DateTime.tryParse(rawExp.toString());
     }
 
+    final hasActiveSubKey =
+        json.containsKey('active_subscription') ||
+        json.containsKey('activeSubscription');
+    final rawActiveSub =
+        json['active_subscription'] ?? json['activeSubscription'];
+    ActiveSubscription? activeSubscription;
+    if (rawActiveSub is Map) {
+      activeSubscription = ActiveSubscription.fromJson(
+        Map<String, dynamic>.from(rawActiveSub),
+      );
+    } else if (!hasActiveSubKey && isPro) {
+      activeSubscription = fallbackActiveSubscription;
+    } else {
+      activeSubscription = null;
+    }
+
     final rawQuota = json['call_quota'] ?? json['callQuota'];
     final CallQuota quota = rawQuota is Map
         ? CallQuota.fromJson(
@@ -342,7 +503,8 @@ class SubscriptionPlan {
       subscriptionSource: (source != null && source.isNotEmpty && source != 'null')
           ? source
           : (fallbackSource ?? (isPro ? 'default_pro' : 'manual')),
-      subscriptionExpiresAt: expiresAt,
+      subscriptionExpiresAt: expiresAt ?? activeSubscription?.expiresAt,
+      activeSubscription: activeSubscription,
       callQuota: quota,
       adConfig: adConfig,
     );
@@ -354,6 +516,7 @@ class SubscriptionPlan {
     'ads_enabled': adsEnabled,
     'subscription_source': subscriptionSource,
     'subscription_expires_at': subscriptionExpiresAt?.toIso8601String(),
+    'active_subscription': activeSubscription?.toJson(),
     'call_quota': callQuota.toJson(),
     'ad_config': adConfig.toJson(),
   };
@@ -368,6 +531,7 @@ class SubscriptionPlan {
           adsEnabled == other.adsEnabled &&
           subscriptionSource == other.subscriptionSource &&
           subscriptionExpiresAt == other.subscriptionExpiresAt &&
+          activeSubscription == other.activeSubscription &&
           callQuota == other.callQuota &&
           adConfig == other.adConfig;
 
@@ -378,6 +542,7 @@ class SubscriptionPlan {
     adsEnabled,
     subscriptionSource,
     subscriptionExpiresAt,
+    activeSubscription,
     callQuota,
     adConfig,
   );

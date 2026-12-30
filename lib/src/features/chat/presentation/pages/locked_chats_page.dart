@@ -704,6 +704,10 @@ class _LockedChatsPageState extends State<LockedChatsPage> {
     final conv = list.firstWhere(
       (c) => c.id == chat.id.toString(),
       orElse: () => ChatConversation(
+        backgroundUrl: chat.backgroundUrl,
+        isBlocked: chat.isBlocked,
+        myRole: chat.myRole,
+        isCreator: chat.isCreator,
         id: chat.id.toString(),
         name: _getDisplayName(chat),
         avatarUrl: _getDisplayAvatar(chat) ?? '',

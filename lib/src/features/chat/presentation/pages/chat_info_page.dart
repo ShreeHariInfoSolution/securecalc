@@ -3,11 +3,13 @@ import 'dart:io';
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
+import '../../../../core/config/shared_chat_theme.dart';
 import 'package:flutter/services.dart';
 import 'package:securecalc/src/core/config/app_preferences.dart';
 import 'package:securecalc/src/core/network/network_exceptions.dart';
 import 'package:securecalc/src/core/theme/app_theme.dart';
 import 'package:securecalc/src/core/utils/app_toast.dart';
+import 'package:securecalc/src/core/widgets/app_bottom_sheet.dart';
 import 'package:securecalc/src/core/widgets/ios_avatar.dart';
 
 import '../../domain/entities/chat_conversation.dart';
@@ -20,6 +22,7 @@ import '../../domain/services/server_chat_manager.dart';
 import '../../domain/services/socket_chat_service.dart';
 import '../utils/group_avatar_picker.dart';
 import '../widgets/app_video_player.dart';
+import '../widgets/chat_theme/chat_theme_models.dart';
 import '../widgets/locked_chat_pin_sheets.dart';
 import '../widgets/photo_gallery_viewer.dart';
 import 'chat_media_gallery_page.dart';
@@ -362,6 +365,14 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
               ? m.fileName
               : _basename(targetUrl);
 
+          if (ChatMediaDownloader.isGif(
+            type: m.fileType,
+            name: filename,
+            url: targetUrl,
+          )) {
+            continue;
+          }
+
           final inferred =
               inferAttachmentType(
                 fileType: m.fileType,
@@ -405,6 +416,14 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
           final filename = m.fileName?.isNotEmpty == true
               ? m.fileName!
               : _basename(url);
+
+          if (ChatMediaDownloader.isGif(
+            type: m.type,
+            name: filename,
+            url: url,
+          )) {
+            continue;
+          }
 
           String folder = 'doc';
           if (typeLower.startsWith('image') || _isImageExt(filename)) {
@@ -528,7 +547,17 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
     }
 
     if (selectedItem.folder == 'image') {
-      final imageItems = _mediaItems.where((x) => x.folder == 'image').toList();
+      final imageItems = _mediaItems
+          .where(
+            (x) =>
+                x.folder == 'image' &&
+                !ChatMediaDownloader.isGif(
+                  type: x.fileType,
+                  name: x.fileName,
+                  url: x.rawUrl,
+                ),
+          )
+          .toList();
       final initialIdx = imageItems
           .indexWhere((x) => x.id == selectedItem.id)
           .clamp(0, imageItems.length - 1);
@@ -600,23 +629,13 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
 
   Future<void> _resetQrWithConfirm() async {
     if (_resettingInvite || !_isMyAdmin) return;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogCtx) => AlertDialog(
-        title: const Text('Reset QR Link?'),
-        content: const Text('Old QR codes and links stop working.'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogCtx, false),
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(dialogCtx, true),
-            style: TextButton.styleFrom(foregroundColor: Colors.redAccent),
-            child: const Text('Reset'),
-          ),
-        ],
-      ),
+    final confirmed = await AppBottomSheet.showConfirm(
+      context,
+      title: 'Reset QR Link?',
+      message: 'Old QR codes and links stop working.',
+      confirmLabel: 'Reset',
+      icon: CupertinoIcons.qrcode,
+      tone: AppSheetTone.destructive,
     );
     if (confirmed != true || !mounted) return;
 
@@ -866,23 +885,13 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
   Future<void> _removeMember(UserModel member) async {
     final chatId = _chatId;
     if (chatId == null) return;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Remove member?'),
-        content: Text('Remove ${member.name} from this group?'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, true),
-            style: TextButton.styleFrom(foregroundColor: Colors.red),
-            child: const Text('Remove'),
-          ),
-        ],
-      ),
+    final confirmed = await AppBottomSheet.showConfirm(
+      context,
+      title: 'Remove member?',
+      message: 'Remove ${member.name} from this group?',
+      confirmLabel: 'Remove',
+      icon: CupertinoIcons.person_badge_minus_fill,
+      tone: AppSheetTone.destructive,
     );
     if (confirmed != true || !mounted) return;
     try {
@@ -905,25 +914,13 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
   Future<void> _leaveGroup() async {
     final chatId = _chatId;
     if (chatId == null || _leavingGroup) return;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogCtx) => AlertDialog(
-        title: const Text('Leave group?'),
-        content: const Text(
-          'You will stop receiving messages from this group.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogCtx, false),
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(dialogCtx, true),
-            style: TextButton.styleFrom(foregroundColor: Colors.redAccent),
-            child: const Text('Leave'),
-          ),
-        ],
-      ),
+    final confirmed = await AppBottomSheet.showConfirm(
+      context,
+      title: 'Leave group?',
+      message: 'You will stop receiving messages from this group.',
+      confirmLabel: 'Leave',
+      icon: CupertinoIcons.square_arrow_right_fill,
+      tone: AppSheetTone.destructive,
     );
     if (confirmed != true || !mounted) return;
 
@@ -948,25 +945,13 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
   Future<void> _deleteGroup() async {
     final chatId = _chatId;
     if (chatId == null || _deletingGroup || !_isMyAdmin) return;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogCtx) => AlertDialog(
-        title: const Text('Delete group?'),
-        content: const Text(
-          'This will permanently delete the group for all members.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogCtx, false),
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(dialogCtx, true),
-            style: TextButton.styleFrom(foregroundColor: Colors.redAccent),
-            child: const Text('Delete'),
-          ),
-        ],
-      ),
+    final confirmed = await AppBottomSheet.showConfirm(
+      context,
+      title: 'Delete group?',
+      message: 'This will permanently delete the group for all members.',
+      confirmLabel: 'Delete',
+      icon: CupertinoIcons.trash_fill,
+      tone: AppSheetTone.destructive,
     );
     if (confirmed != true || !mounted) return;
 
@@ -1116,325 +1101,21 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
     );
   }
 
-  String _getBubbleColorName(Color color) {
-    final val = color.toARGB32();
-    switch (val) {
-      case 0xFF007AFF:
-        return 'iOS Blue (Default)';
-      case 0xFF34C759:
-        return 'Emerald Green';
-      case 0xFFAF52DE:
-        return 'Vibrant Purple';
-      case 0xFFFF9500:
-        return 'Sunset Orange';
-      case 0xFF30B0C7:
-        return 'Ocean Teal';
-      case 0xFFFF2D55:
-        return 'Neon Pink';
-      case 0xFFFF3B30:
-        return 'Crimson Red';
-      case 0xFF3A3A3C:
-        return 'Dark Charcoal';
-      case 0xFF5856D6:
-        return 'Royal Indigo';
-      case 0xFFFFCC00:
-        return 'Electric Gold';
-      default:
-        return 'Custom Color';
-    }
-  }
+  String _getBubbleColorName(Color color) =>
+      ChatThemeCatalog.describeBubbleColor(color);
 
-  String _getWallpaperTypeName(String type) {
-    if (type == 'custom') return 'Custom Gallery Photo';
-    switch (type) {
-      case 'preset_1':
-        return 'Midnight Mesh';
-      case 'preset_2':
-        return 'Sunset Glow';
-      case 'preset_3':
-        return 'Emerald Forest';
-      case 'preset_4':
-        return 'Cyberpunk Neon';
-      case 'preset_5':
-        return 'Royal Velvet';
-      default:
-        return 'Default Canvas';
-    }
-  }
-
-  void _showBubbleColorPicker() {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final chatId = widget.conversation.id;
-    final currentColor = AppPreferences.getChatBubbleColor(chatId: chatId);
-
-    final colors = <Map<String, dynamic>>[
-      {'name': 'iOS Blue', 'color': const Color(0xFF007AFF)},
-      {'name': 'Emerald Green', 'color': const Color(0xFF34C759)},
-      {'name': 'Vibrant Purple', 'color': const Color(0xFFAF52DE)},
-      {'name': 'Sunset Orange', 'color': const Color(0xFFFF9500)},
-      {'name': 'Ocean Teal', 'color': const Color(0xFF30B0C7)},
-      {'name': 'Neon Pink', 'color': const Color(0xFFFF2D55)},
-      {'name': 'Crimson Red', 'color': const Color(0xFFFF3B30)},
-      {'name': 'Dark Charcoal', 'color': const Color(0xFF3A3A3C)},
-      {'name': 'Royal Indigo', 'color': const Color(0xFF5856D6)},
-      {'name': 'Electric Gold', 'color': const Color(0xFFFFCC00)},
-    ];
-
-    showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: isDark ? AppTheme.darkSurface : Colors.white,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-      ),
-      builder: (ctx) {
-        Color selectedColor = currentColor;
-        return StatefulBuilder(
-          builder: (context, setSheetState) {
-            return SafeArea(
-              child: Container(
-                constraints: BoxConstraints(
-                  maxHeight: MediaQuery.of(context).size.height * 0.85,
-                ),
-                child: SingleChildScrollView(
-                  padding: const EdgeInsets.fromLTRB(20, 20, 20, 16),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Container(
-                        width: 36,
-                        height: 4,
-                        decoration: BoxDecoration(
-                          color: AppTheme.subtitleGrey.withValues(alpha: 0.3),
-                          borderRadius: BorderRadius.circular(2),
-                        ),
-                      ),
-                      const SizedBox(height: 16),
-                      const Text(
-                        'Choose Bubble Color',
-                        style: TextStyle(
-                          fontSize: 18,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                      const SizedBox(height: 6),
-                      const Text(
-                        'Select color for sent chat messages',
-                        style: TextStyle(
-                          fontSize: 13,
-                          color: AppTheme.subtitleGrey,
-                        ),
-                      ),
-                      const SizedBox(height: 20),
-                      Container(
-                        padding: const EdgeInsets.all(14),
-                        decoration: BoxDecoration(
-                          color: AppTheme.chatCanvas(isDark),
-                          borderRadius: BorderRadius.circular(16),
-                          border: Border.all(
-                            color: isDark ? Colors.white12 : Colors.black12,
-                          ),
-                        ),
-                        child: Column(
-                          children: [
-                            Align(
-                              alignment: Alignment.centerLeft,
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 14,
-                                  vertical: 8,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: AppTheme.receivedBubble(isDark),
-                                  borderRadius: const BorderRadius.only(
-                                    topLeft: Radius.circular(16),
-                                    topRight: Radius.circular(16),
-                                    bottomRight: Radius.circular(16),
-                                    bottomLeft: Radius.circular(4),
-                                  ),
-                                ),
-                                child: Text(
-                                  'Hey! How does this look?',
-                                  style: TextStyle(
-                                    fontSize: 13,
-                                    color: isDark ? Colors.white : Colors.black,
-                                  ),
-                                ),
-                              ),
-                            ),
-                            const SizedBox(height: 8),
-                            Align(
-                              alignment: Alignment.centerRight,
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 14,
-                                  vertical: 8,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: selectedColor,
-                                  borderRadius: const BorderRadius.only(
-                                    topLeft: Radius.circular(16),
-                                    topRight: Radius.circular(16),
-                                    bottomLeft: Radius.circular(16),
-                                    bottomRight: Radius.circular(4),
-                                  ),
-                                ),
-                                child: const Text(
-                                  'Looks awesome!',
-                                  style: TextStyle(
-                                    fontSize: 13,
-                                    color: Colors.white,
-                                    fontWeight: FontWeight.w500,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(height: 20),
-                      Wrap(
-                        spacing: 14,
-                        runSpacing: 14,
-                        children: colors.map((c) {
-                          final Color col = c['color'] as Color;
-                          final bool isSelected =
-                              (selectedColor.toARGB32() & 0x00FFFFFF) ==
-                              (col.toARGB32() & 0x00FFFFFF);
-                          return GestureDetector(
-                            onTap: () {
-                              setSheetState(() => selectedColor = col);
-                            },
-                            child: Container(
-                              width: 44,
-                              height: 44,
-                              decoration: BoxDecoration(
-                                color: col,
-                                shape: BoxShape.circle,
-                                border: Border.all(
-                                  color: isSelected
-                                      ? Colors.white
-                                      : Colors.transparent,
-                                  width: 3,
-                                ),
-                                boxShadow: [
-                                  BoxShadow(
-                                    color: col.withValues(alpha: 0.4),
-                                    blurRadius: isSelected ? 8 : 2,
-                                    spreadRadius: isSelected ? 2 : 0,
-                                  ),
-                                ],
-                              ),
-                              child: isSelected
-                                  ? const Icon(
-                                      Icons.check_rounded,
-                                      color: Colors.white,
-                                      size: 22,
-                                    )
-                                  : null,
-                            ),
-                          );
-                        }).toList(),
-                      ),
-                      const SizedBox(height: 18),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          const Text(
-                            'Color Shade / Brightness',
-                            style: TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                          Text(
-                            '${(HSLColor.fromColor(selectedColor).lightness * 100).round()}%',
-                            style: const TextStyle(
-                              fontSize: 12,
-                              color: AppTheme.subtitleGrey,
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                        ],
-                      ),
-                      Slider(
-                        value: HSLColor.fromColor(selectedColor).lightness
-                            .clamp(0.25, 0.75),
-                        min: 0.25,
-                        max: 0.75,
-                        divisions: 20,
-                        activeColor: selectedColor,
-                        onChanged: (val) {
-                          setSheetState(() {
-                            selectedColor = HSLColor.fromColor(selectedColor)
-                                .withLightness(val)
-                                .toColor();
-                          });
-                        },
-                      ),
-                      const SizedBox(height: 24),
-                      SizedBox(
-                        width: double.infinity,
-                        height: 48,
-                        child: ElevatedButton(
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: selectedColor,
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(14),
-                            ),
-                          ),
-                          onPressed: () async {
-                            await AppPreferences.setChatBubbleColor(
-                              selectedColor,
-                              chatId: chatId,
-                            );
-                            if (mounted) {
-                              setState(() {});
-                              Navigator.of(context).pop();
-                              AppToast.show('Bubble color updated!');
-                            }
-                          },
-                          child: const Text(
-                            'Apply Bubble Color',
-                            style: TextStyle(
-                              color: Colors.white,
-                              fontSize: 15,
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            );
-          },
-        );
-      },
-    );
-  }
+  String _getWallpaperTypeName(String type) =>
+      ChatThemeCatalog.describeWallpaperType(type);
 
   Future<void> _clearChat() async {
-    final shouldClear = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Clear chat?'),
-        content: const Text(
+    final shouldClear = await AppBottomSheet.showConfirm(
+      context,
+      title: 'Clear chat?',
+      message:
           'Are you sure you want to delete all messages in this chat? This action cannot be undone.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, true),
-            style: TextButton.styleFrom(foregroundColor: Colors.red),
-            child: const Text('Clear chat'),
-          ),
-        ],
-      ),
+      confirmLabel: 'Clear chat',
+      icon: CupertinoIcons.trash_fill,
+      tone: AppSheetTone.destructive,
     );
     if (shouldClear != true || !mounted) return;
     final chatId = _chatId;
@@ -1465,27 +1146,14 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
         widget.conversation.peerUserId ?? int.tryParse(widget.conversation.id);
     if (peerUserId == null || peerUserId <= 0) return;
 
-    final confirm = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Block User'),
-        content: Text(
+    final confirm = await AppBottomSheet.showConfirm(
+      context,
+      title: 'Block User',
+      message:
           'Are you sure you want to block ${widget.conversation.name}? They will not be able to send you messages.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text(
-              'Block',
-              style: TextStyle(color: Colors.redAccent),
-            ),
-          ),
-        ],
-      ),
+      confirmLabel: 'Block',
+      icon: CupertinoIcons.hand_raised_fill,
+      tone: AppSheetTone.destructive,
     );
 
     if (confirm != true) return;
@@ -1518,7 +1186,12 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: SharedChatThemes.active.listen(widget.conversation.id),
+    builder: (context, _) => _buildPage(context),
+  );
+
+  Widget _buildPage(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final background = isDark
         ? AppTheme.darkBackground
@@ -1935,6 +1608,7 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
                   const SizedBox(height: 16),
 
                   // Chat Customization Section (Bubble Color & Wallpaper)
+                  if (!_isBlocked && _details?.isBlocked != true && (!_isGroup || _isMyAdmin))
                   _InfoCard(
                     surface: surface,
                     children: [
@@ -1968,7 +1642,17 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
                           Icons.chevron_right_rounded,
                           color: AppTheme.subtitleGrey,
                         ),
-                        onTap: _showBubbleColorPicker,
+                        onTap: () {
+                          ChatWallpaperPage.open(
+                            context,
+                            conversation: widget.conversation.copyWith(
+                              isBlocked: _isBlocked, myRole: _isMyAdmin ? 'admin' : widget.conversation.myRole,
+                            ),
+                            initialTab: ChatThemeTab.bubbleColor,
+                          ).then((_) {
+                            if (mounted) setState(() {});
+                          });
+                        },
                       ),
                       const Divider(height: 1, indent: 16, endIndent: 16),
                       ListTile(
@@ -1976,9 +1660,11 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
                           Icons.wallpaper_rounded,
                           color: AppTheme.primaryColor,
                         ),
-                        title: const Text('Chat Background Wallpaper'),
+                        title: const Text('Chat Theme & Wallpaper'),
                         subtitle: Text(
-                          _getWallpaperTypeName(
+                          AppPreferences.chatBackground(widget.conversation.id, widget.conversation.backgroundUrl) != null
+                              ? 'Shared wallpaper'
+                              : _getWallpaperTypeName(
                             AppPreferences.getWallpaperType(
                               chatId: widget.conversation.id,
                             ),
@@ -1991,7 +1677,9 @@ class _ChatInfoPageState extends State<ChatInfoPage> {
                         onTap: () {
                           ChatWallpaperPage.open(
                             context,
-                            conversation: widget.conversation,
+                            conversation: widget.conversation.copyWith(
+                              isBlocked: _isBlocked, myRole: _isMyAdmin ? 'admin' : widget.conversation.myRole,
+                            ),
                           ).then((_) {
                             if (mounted) setState(() {});
                           });

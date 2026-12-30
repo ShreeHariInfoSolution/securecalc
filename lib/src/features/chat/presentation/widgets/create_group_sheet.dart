@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/cupertino.dart';
@@ -14,6 +15,7 @@ import '../../domain/services/local_chat_storage.dart';
 import '../../domain/services/server_api_service.dart';
 import '../../domain/services/server_chat_manager.dart';
 import '../../../subscription/domain/services/subscription_service.dart';
+import '../../../subscription/presentation/pages/pro_paywall_sheet.dart';
 import '../utils/group_avatar_picker.dart';
 
 class CreateGroupSheet extends StatefulWidget {
@@ -221,6 +223,16 @@ class _CreateGroupSheetState extends State<CreateGroupSheet> {
       if (!mounted) return;
       setState(() => _submitting = false);
       AppToast.show(e.message, isError: true);
+      if (e.isProRequired) {
+        unawaited(SubscriptionService.instance.refreshStatus());
+        final navigator = Navigator.of(context);
+        navigator.pop();
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (navigator.mounted) {
+            unawaited(ProPaywallSheet.show(navigator.context));
+          }
+        });
+      }
     } catch (e) {
       if (!mounted) return;
       setState(() => _submitting = false);

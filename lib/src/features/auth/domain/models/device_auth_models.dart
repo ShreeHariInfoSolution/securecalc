@@ -61,6 +61,7 @@ class DeviceCheckResult {
   final String? pinHash;
   final String? pinSalt;
   final String? duressPinHash;
+  final bool? isDefaultDuressPin;
   final String? token;
   final UserModel? user;
 
@@ -70,6 +71,7 @@ class DeviceCheckResult {
     this.pinHash,
     this.pinSalt,
     this.duressPinHash,
+    this.isDefaultDuressPin,
     this.token,
     this.user,
   });
@@ -117,6 +119,11 @@ class DeviceCheckResult {
       pinSalt: (pinSalt != null && pinSalt.isNotEmpty && pinSalt != 'null')
           ? pinSalt
           : null,
+      isDefaultDuressPin: switch (data['is_default_duress_pin']) {
+        true || 1 || '1' || 'true' => true,
+        false || 0 || '0' || 'false' => false,
+        _ => null,
+      },
       duressPinHash: (duressPinHash != null &&
               duressPinHash.isNotEmpty &&
               duressPinHash != 'null')

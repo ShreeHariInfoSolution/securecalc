@@ -19,6 +19,7 @@ import 'package:securecalc/src/features/calling/presentation/pages/call_history_
 import 'package:securecalc/src/features/invite/presentation/pages/invite_page.dart';
 import 'package:securecalc/src/features/private_folder/presentation/pages/private_folder_page.dart';
 import 'package:securecalc/src/features/subscription/domain/services/subscription_service.dart';
+import 'package:securecalc/src/features/subscription/presentation/pages/pro_paywall_sheet.dart';
 
 import 'package:securecalc/src/app.dart' show appRouteObserver;
 import '../../domain/entities/chat_conversation.dart';
@@ -31,6 +32,7 @@ import '../../domain/services/server_api_service.dart';
 import '../../domain/services/server_chat_manager.dart';
 import '../../domain/services/chat_invite_service.dart';
 import '../../domain/services/socket_chat_service.dart';
+import '../widgets/bubble/media/media_meta_store.dart';
 import '../widgets/conversation_tile.dart';
 import '../widgets/chat_peek_preview_dialog.dart';
 import '../widgets/create_group_sheet.dart';
@@ -38,6 +40,7 @@ import '../widgets/first_time_connect_guide_dialog.dart';
 import '../widgets/group_invite_preview_sheet.dart';
 import '../widgets/ios_liquid_glass_tab_bar.dart';
 import '../widgets/locked_chat_pin_sheets.dart';
+import '../widgets/swipe_to_archive_tile.dart';
 import '../widgets/notification_readiness_widgets.dart';
 import '../../domain/services/bot_assistant_service.dart';
 import 'archived_list_page.dart';
@@ -96,6 +99,7 @@ class _ConversationListPageState extends State<ConversationListPage>
   int _currentChatPage = 1;
   bool _hasMoreChats = true;
   bool _isLoadingMoreChats = false;
+  String? _activeSwipedChatId;
 
   @override
   void initState() {
@@ -133,6 +137,7 @@ class _ConversationListPageState extends State<ConversationListPage>
     _warmAttachmentCache();
     _refreshServerChats();
     if (!widget.isDuressMode) {
+      unawaited(_refreshLockStatus());
       unawaited(NotificationReadinessService.instance.refresh(force: true));
       WidgetsBinding.instance.addPostFrameCallback((_) {
         _maybeShowFirstTimeConnectGuide();
@@ -173,9 +178,17 @@ class _ConversationListPageState extends State<ConversationListPage>
     super.dispose();
   }
 
+  Future<void> _refreshLockStatus() async {
+    try {
+      await ServerApiService.instance.getLockPinStatus(refresh: true);
+    } catch (_) {
+      // Keep the last verified account's secure cache while offline.
+    }
+  }
+
   void _revealLockedBanner({
     required String pin,
-    required ServerChatListPageModel page,
+    ServerChatListPageModel? page,
   }) {
     if (!mounted) return;
     if (_scrollController.hasClients && _scrollController.offset > 0) {
@@ -272,7 +285,7 @@ class _ConversationListPageState extends State<ConversationListPage>
     }
 
     _pinSearchDebounceTimer = Timer(
-      const Duration(milliseconds: 450),
+      const Duration(milliseconds: 180),
       () => unawaited(_verifySearchLockPin(cleanQuery, fromSubmit: false)),
     );
   }
@@ -305,7 +318,9 @@ class _ConversationListPageState extends State<ConversationListPage>
     _isVerifyingLockPin = true;
     _verifyingPinValue = cleanQuery;
     try {
-      final status = await ServerApiService.instance.getLockPinStatus();
+      final apiService = ServerApiService.instance;
+      if (!fromSubmit && apiService.cachedLockPin?.canVerifyLocally != true) return;
+      final status = await apiService.getLockPinStatus();
       if (!mounted) return;
       if (!fromSubmit &&
           _extractCleanSearchPin(_searchController.text) != cleanQuery) {
@@ -320,12 +335,8 @@ class _ConversationListPageState extends State<ConversationListPage>
       }
       if (status.isDefault) return;
 
-      final page = await ServerApiService.instance.getLockedChats(
-        pin: cleanQuery,
-        page: 1,
-        limit: 20,
-      );
-      if (!mounted) return;
+      await apiService.verifyLockPin(cleanQuery);
+      if (!mounted || _extractCleanSearchPin(_searchController.text) != cleanQuery) return;
 
       _pendingSubmitPin = null;
       _lastFailedSearchPin = null;
@@ -333,7 +344,7 @@ class _ConversationListPageState extends State<ConversationListPage>
       _searchFocusNode.unfocus();
       FocusManager.instance.primaryFocus?.unfocus();
       _searchController.clear();
-      _revealLockedBanner(pin: cleanQuery, page: page);
+      _revealLockedBanner(pin: cleanQuery);
       HapticFeedback.mediumImpact();
     } on ApiException catch (e) {
       if (e.isRateLimited) {
@@ -358,7 +369,10 @@ class _ConversationListPageState extends State<ConversationListPage>
   }
 
   Future<void> _warmAttachmentCache() async {
-    await AttachmentCacheService.instance.warmUp();
+    await Future.wait([
+      AttachmentCacheService.instance.warmUp(),
+      MediaMetaStore.instance.warmUp(),
+    ]);
     if (mounted) setState(() {});
   }
 
@@ -468,21 +482,18 @@ class _ConversationListPageState extends State<ConversationListPage>
         SystemChannels.textInput.invokeMethod('TextInput.hide');
         _hideLockedBanner();
         SocketChatService.instance.isDuressModeActive = false;
+        CallService.instance.allowOverlayOverCalculator = false;
         CallService.instance.isCalculatorVisibleNotifier.value = true;
         SocketChatService.instance.disconnectIfNotAllowed();
-        Navigator.of(context).push(
-          MaterialPageRoute(
-            builder: (context) => const CalculatorPage(),
+        Navigator.of(context, rootNavigator: true).pushAndRemoveUntil(
+          PageRouteBuilder(
+            transitionDuration: Duration.zero,
+            reverseTransitionDuration: Duration.zero,
+            pageBuilder: (context, animation, secondaryAnimation) =>
+                const CalculatorPage(),
           ),
-        ).then((_) {
-          if (mounted) {
-            CallService.instance.isCalculatorVisibleNotifier.value = false;
-            SocketChatService.instance.isDuressModeActive = widget.isDuressMode;
-            if (!widget.isDuressMode) {
-              SocketChatService.instance.connect();
-            }
-          }
-        });
+          (route) => false,
+        );
         break;
       case 'vault':
         _hideLockedBanner();
@@ -609,6 +620,7 @@ class _ConversationListPageState extends State<ConversationListPage>
     } else if (selectedId == 'new_group') {
       if (!SubscriptionService.instance.isPro) {
         AppToast.show("You don't have a Pro plan. Buy Pro to get full features");
+        unawaited(ProPaywallSheet.show(context));
         return;
       }
       final conv = await CreateGroupSheet.show(context);
@@ -824,7 +836,7 @@ class _ConversationListPageState extends State<ConversationListPage>
       return const SizedBox.shrink();
     }
 
-    final bottomPadding = MediaQuery.paddingOf(context).bottom;
+    final bottomPadding = MediaQuery.viewPaddingOf(context).bottom;
     final currentUser = ServerApiService.instance.currentUser;
     final profileImage = currentUser?.avatarUrl ?? AppPreferences.getProfileImagePath();
     final profileName = currentUser?.name ?? '';
@@ -1243,7 +1255,9 @@ class _ConversationListPageState extends State<ConversationListPage>
           )
         else
           SliverPadding(
-            padding: const EdgeInsets.only(bottom: 100),
+            padding: EdgeInsets.only(
+              bottom: 100 + MediaQuery.viewInsetsOf(context).bottom,
+            ),
             sliver: SliverList(
               delegate: SliverChildBuilderDelegate(
                 (context, index) {
@@ -1349,42 +1363,63 @@ class _ConversationListPageState extends State<ConversationListPage>
                   }
 
                   final conv = filtered[convIndex];
-                  return Builder(
-                    builder: (tileCtx) => GestureDetector(
-                      onLongPress: () {
-                        FocusScope.of(context).unfocus();
-                        final box = tileCtx.findRenderObject() as RenderBox?;
-                        final rect = box != null
-                            ? (box.localToGlobal(Offset.zero) & box.size)
-                            : Rect.zero;
-                        HapticFeedback.mediumImpact();
-                        _showChatPeekPreview(context, conv, rect);
-                      },
-                      child: ConversationTile(
-                      conversation: conv,
-                      isTyping: conv.isTyping,
-                      showDivider: convIndex < filtered.length - 1,
-                      onTap: () {
-                        FocusScope.of(context).unfocus();
-                        if (conv.id == BotAssistantService.botId) {
-                          BotChatDetailPage.open(
-                            context,
-                            conversation: conv,
-                          );
-                          return;
-                        }
-                        Navigator.of(context).push(
-                          MaterialPageRoute(
-                            builder: (context) => VaultEdgePanelWrapper(
-                              isDuressMode: widget.isDuressMode,
-                              child: ChatDetailPage(conversation: conv),
-                            ),
-                          ),
-                        );
-                      },
+                  return SwipeToArchiveTile.archive(
+                    key: ValueKey('swipe_archive_${conv.id}'),
+                    id: conv.id,
+                    activeSwipedId: _activeSwipedChatId,
+                    rowBackgroundColor: AppTheme.chatCanvas(isDark),
+                    onSwipeStarted: () {
+                      FocusScope.of(context).unfocus();
+                      if (_activeSwipedChatId != conv.id) {
+                        setState(() => _activeSwipedChatId = conv.id);
+                      }
+                    },
+                    onClose: () {
+                      if (_activeSwipedChatId == conv.id && mounted) {
+                        setState(() => _activeSwipedChatId = null);
+                      }
+                    },
+                    onArchive: () => _archiveConversationWithUndo(conv),
+                    child: Builder(
+                      builder: (tileCtx) => GestureDetector(
+                        onLongPress: () {
+                          FocusScope.of(context).unfocus();
+                          final box = tileCtx.findRenderObject() as RenderBox?;
+                          final rect = box != null
+                              ? (box.localToGlobal(Offset.zero) & box.size)
+                              : Rect.zero;
+                          HapticFeedback.mediumImpact();
+                          _showChatPeekPreview(context, conv, rect);
+                        },
+                        child: ConversationTile(
+                          conversation: conv,
+                          isTyping: conv.isTyping,
+                          showDivider: convIndex < filtered.length - 1,
+                          onTap: () {
+                            FocusScope.of(context).unfocus();
+                            if (_activeSwipedChatId != null) {
+                              setState(() => _activeSwipedChatId = null);
+                            }
+                            if (conv.id == BotAssistantService.botId) {
+                              BotChatDetailPage.open(
+                                context,
+                                conversation: conv,
+                              );
+                              return;
+                            }
+                            Navigator.of(context).push(
+                              MaterialPageRoute(
+                                builder: (context) => VaultEdgePanelWrapper(
+                                  isDuressMode: widget.isDuressMode,
+                                  child: ChatDetailPage(conversation: conv),
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                      ),
                     ),
-                  ),
-                );
+                  );
                 },
                 childCount:
                     1 + filtered.length + (_isLoadingMoreChats ? 1 : 0),
@@ -1393,6 +1428,52 @@ class _ConversationListPageState extends State<ConversationListPage>
           ),
       ],
     );
+  }
+
+  void _archiveConversationWithUndo(ChatConversation conv) {
+    unawaited(LocalChatStorage.instance.setConversationArchived(conv.id, true));
+    if (!mounted) return;
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    if (messenger == null) return;
+    final bottomInset = MediaQuery.paddingOf(context).bottom;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          behavior: SnackBarBehavior.floating,
+          duration: const Duration(seconds: 4),
+          backgroundColor:
+              isDark ? const Color(0xFF2C2C2E) : const Color(0xFF1C1C1E),
+          margin: EdgeInsets.fromLTRB(
+            16,
+            0,
+            16,
+            (bottomInset > 0 ? bottomInset : 10) + 84,
+          ),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+          ),
+          content: Text(
+            '${conv.name} archived',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(
+              color: Colors.white,
+              fontWeight: FontWeight.w500,
+            ),
+          ),
+          action: SnackBarAction(
+            label: 'Undo',
+            textColor: const Color(0xFF38BDF8),
+            onPressed: () {
+              unawaited(
+                LocalChatStorage.instance.setConversationArchived(conv.id, false),
+              );
+            },
+          ),
+        ),
+      );
   }
 
   Widget _buildLockedChatsBanner(
@@ -1533,6 +1614,7 @@ class _ConversationListPageState extends State<ConversationListPage>
       },
       child: ShakePanicWrapper(
         child: Scaffold(
+          resizeToAvoidBottomInset: false,
           backgroundColor: AppTheme.chatCanvas(isDark),
           body: ValueListenableBuilder<List<ChatConversation>>(
             valueListenable: LocalChatStorage.instance.conversationsNotifier,

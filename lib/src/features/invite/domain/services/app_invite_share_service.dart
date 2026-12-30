@@ -14,10 +14,15 @@ class AppInviteShareService {
   static final AppInviteShareService instance = AppInviteShareService._();
 
   Uint8List? _cachedPng;
+  String? _cachedSignature;
+
+  String get _currentSignature =>
+      '${AppInviteConfig.appName}|${AppInviteConfig.androidPlayStoreUrl}|${AppInviteConfig.iosAppStoreUrl}';
 
   /// Captures the rendered features promo card widget into PNG bytes.
   Future<Uint8List?> captureFeatureCardPng(GlobalKey cardKey) async {
-    if (_cachedPng != null) {
+    final sig = _currentSignature;
+    if (_cachedPng != null && _cachedSignature == sig) {
       return _cachedPng;
     }
 
@@ -38,6 +43,7 @@ class AppInviteShareService {
       final bytes = byteData?.buffer.asUint8List();
       if (bytes != null) {
         _cachedPng = bytes;
+        _cachedSignature = sig;
       }
       return bytes;
     } catch (e) {

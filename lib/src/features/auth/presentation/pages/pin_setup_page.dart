@@ -1,9 +1,11 @@
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../../../core/config/app_preferences.dart';
 import '../../../../core/theme/app_theme.dart';
 import '../../../../core/utils/app_toast.dart';
+import '../../../../core/widgets/app_bottom_sheet.dart';
 import '../../../calculator/presentation/pages/calculator_page.dart';
 import '../../domain/models/device_auth_models.dart';
 import '../controllers/pin_setup_controller.dart';
@@ -70,26 +72,16 @@ class _PinSetupPageState extends State<PinSetupPage> {
   }
 
   void _showPrivacyDetails() {
-    showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        title: const Text('Privacy & Security'),
-        content: const SingleChildScrollView(
-          child: Text(
-            '• End-to-End Encryption: Messages, photos, videos, and files are encrypted before leaving your device.\n\n'
-            '• Calculator Disguise: Type your secret numeric PIN on the calculator keypad (and optionally tap "=") to access your private vault.\n\n'
-            '• Zero Plain-Text PIN Storage: Only a salted cryptographic hash of your PIN is stored.',
-            style: TextStyle(fontSize: 13, height: 1.45),
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Close'),
-          ),
-        ],
-      ),
+    AppBottomSheet.showInfo(
+      context,
+      title: 'Privacy & Security',
+      icon: CupertinoIcons.lock_shield_fill,
+      tone: AppSheetTone.primary,
+      message:
+          '• End-to-End Encryption: Messages, photos, videos, and files are encrypted before leaving your device.\n\n'
+          '• Calculator Disguise: Type your secret numeric PIN on the calculator keypad (and optionally tap "=") to access your private vault.\n\n'
+          '• Zero Plain-Text PIN Storage: Only a salted cryptographic hash of your PIN is stored.',
+      closeLabel: 'Close',
     );
   }
 

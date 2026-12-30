@@ -124,10 +124,46 @@ private final class LiquidGlassChatHeaderView: UIView {
   private var statusKind: String = "none" // "typing", "online", "offline", "none"
   private var unreadCount: Int = 0
   private var isDark: Bool = false
+  private var useDarkChrome: Bool = false
+  private var accentColorInt: Int = Int(bitPattern: 0xFF007AFF)
+  private var badgeColorInt: Int = Int(bitPattern: 0xFF007AFF)
+  private var badgeForegroundColorInt: Int = Int(bitPattern: 0xFFFFFFFF)
+  private var glassTintColorInt: Int? = nil
+  private var overlayCardTintColorInt: Int? = nil
   private var showVideoCall: Bool = true
   private var showVoiceCall: Bool = true
   private var topInset: CGFloat = 0
   private var menuItems: [ChatHeaderMenuItem] = []
+
+  private static func colorFromARGB(_ argb: Int) -> UIColor {
+    let a = CGFloat((argb >> 24) & 0xFF) / 255.0
+    let r = CGFloat((argb >> 16) & 0xFF) / 255.0
+    let g = CGFloat((argb >> 8) & 0xFF) / 255.0
+    let b = CGFloat(argb & 0xFF) / 255.0
+    return UIColor(red: r, green: g, blue: b, alpha: a)
+  }
+
+  private var accentUIColor: UIColor {
+    Self.colorFromARGB(accentColorInt)
+  }
+
+  private var badgeUIColor: UIColor {
+    Self.colorFromARGB(badgeColorInt)
+  }
+
+  private var badgeForegroundUIColor: UIColor {
+    Self.colorFromARGB(badgeForegroundColorInt)
+  }
+
+  private var resolvedGlassTintUIColor: UIColor? {
+    guard let val = glassTintColorInt else { return nil }
+    return Self.colorFromARGB(val)
+  }
+
+  private var resolvedOverlayTintUIColor: UIColor? {
+    guard let val = overlayCardTintColorInt else { return nil }
+    return Self.colorFromARGB(val)
+  }
 
   // Glass host container
   private let hostEffectView = UIVisualEffectView(effect: nil)
@@ -356,6 +392,12 @@ private final class LiquidGlassChatHeaderView: UIView {
     let newStatusKind = (params["statusKind"] as? String) ?? statusKind
     let newUnread = max(0, (params["unreadCount"] as? Int) ?? unreadCount)
     let newIsDark = (params["isDark"] as? Bool) ?? isDark
+    let newUseDarkChrome = (params["useDarkChrome"] as? Bool) ?? newIsDark
+    let newAccentColor = (params["accentColor"] as? Int) ?? accentColorInt
+    let newBadgeColor = (params["badgeColor"] as? Int) ?? badgeColorInt
+    let newBadgeFgColor = (params["badgeForegroundColor"] as? Int) ?? badgeForegroundColorInt
+    let newGlassTintColor = (params["glassTintColor"] as? Int) ?? glassTintColorInt
+    let newOverlayTintColor = (params["overlayCardTintColor"] as? Int) ?? overlayCardTintColorInt
     let newShowVideo = (params["showVideoCall"] as? Bool) ?? showVideoCall
     let newShowVoice = (params["showVoiceCall"] as? Bool) ?? showVoiceCall
     let newTopInset = CGFloat((params["topInset"] as? Double) ?? Double(topInset))
@@ -364,7 +406,14 @@ private final class LiquidGlassChatHeaderView: UIView {
       menuItems = rawItems.compactMap(ChatHeaderMenuItem.init(dict:))
     }
 
-    let themeChanged = newIsDark != isDark
+    let themeChanged =
+      newIsDark != isDark ||
+      newUseDarkChrome != useDarkChrome ||
+      newAccentColor != accentColorInt ||
+      newBadgeColor != badgeColorInt ||
+      newBadgeFgColor != badgeForegroundColorInt ||
+      newGlassTintColor != glassTintColorInt ||
+      newOverlayTintColor != overlayCardTintColorInt
     let unreadChanged = newUnread != unreadCount
     let layoutChanged =
       abs(newTopInset - topInset) > 0.5 ||
@@ -377,6 +426,12 @@ private final class LiquidGlassChatHeaderView: UIView {
     statusKind = newStatusKind
     unreadCount = newUnread
     isDark = newIsDark
+    useDarkChrome = newUseDarkChrome
+    accentColorInt = newAccentColor
+    badgeColorInt = newBadgeColor
+    badgeForegroundColorInt = newBadgeFgColor
+    glassTintColorInt = newGlassTintColor
+    overlayCardTintColorInt = newOverlayTintColor
     showVideoCall = newShowVideo
     showVoiceCall = newShowVoice
     topInset = newTopInset
@@ -420,29 +475,31 @@ private final class LiquidGlassChatHeaderView: UIView {
       statusKind: statusKind,
       avatarImage: loadedAvatarImage,
       menuItems: menuItems,
-      isDark: isDark
+      isDark: useDarkChrome,
+      accentColor: accentUIColor,
+      glassTintColor: resolvedGlassTintUIColor,
+      overlayCardTintColor: resolvedOverlayTintUIColor
     )
   }
 
   private func applyAppearance() {
-    let style: UIUserInterfaceStyle = isDark ? .dark : .light
+    let style: UIUserInterfaceStyle = useDarkChrome ? .dark : .light
     overrideUserInterfaceStyle = style
     hostEffectView.overrideUserInterfaceStyle = style
 
-    backPill.applyTheme(isDark: isDark)
-    profilePill.applyTheme(isDark: isDark)
-    callPill.applyTheme(isDark: isDark)
+    let tint = resolvedGlassTintUIColor
+    backPill.applyTheme(isDark: useDarkChrome, tintColor: tint)
+    profilePill.applyTheme(isDark: useDarkChrome, tintColor: tint)
+    callPill.applyTheme(isDark: useDarkChrome, tintColor: tint)
 
-    let fgColor: UIColor = isDark ? .white : .label
+    let fgColor: UIColor = useDarkChrome ? .white : .label
     backChevronView.tintColor = fgColor
     profileNameLabel.textColor = fgColor
     videoButton.setTintColor(fgColor)
     voiceButton.setTintColor(fgColor)
 
-    backBadgeContainer.backgroundColor = isDark
-      ? UIColor.white.withAlphaComponent(0.92)
-      : UIColor.label
-    backCountLabel.textColor = isDark ? .black : .white
+    backBadgeContainer.backgroundColor = badgeUIColor
+    backCountLabel.textColor = badgeForegroundUIColor
 
     updateStatusColor()
   }
@@ -450,12 +507,12 @@ private final class LiquidGlassChatHeaderView: UIView {
   private func updateStatusColor() {
     switch statusKind {
     case "typing":
-      profileStatusLabel.textColor = UIColor.systemBlue
+      profileStatusLabel.textColor = accentUIColor
     case "online":
       profileStatusLabel.textColor = UIColor.systemGreen
     default:
-      profileStatusLabel.textColor = isDark
-        ? UIColor.white.withAlphaComponent(0.68)
+      profileStatusLabel.textColor = useDarkChrome
+        ? UIColor.white.withAlphaComponent(0.72)
         : UIColor.secondaryLabel
     }
   }
@@ -478,7 +535,10 @@ private final class LiquidGlassChatHeaderView: UIView {
       statusKind: statusKind,
       avatarImage: loadedAvatarImage,
       menuItems: menuItems,
-      isDark: isDark
+      isDark: useDarkChrome,
+      accentColor: accentUIColor,
+      glassTintColor: resolvedGlassTintUIColor,
+      overlayCardTintColor: resolvedOverlayTintUIColor
     )
 
     overlay.onSelectAction = { [weak self] actionId in
@@ -651,7 +711,7 @@ private final class LiquidGlassCapsuleView: UIView {
     addGestureRecognizer(tapGesture)
   }
 
-  func applyTheme(isDark: Bool) {
+  func applyTheme(isDark: Bool, tintColor: UIColor? = nil) {
     self.isDark = isDark
     let style: UIUserInterfaceStyle = isDark ? .dark : .light
     overrideUserInterfaceStyle = style
@@ -660,18 +720,22 @@ private final class LiquidGlassCapsuleView: UIView {
     if #available(iOS 26.0, *) {
       let glass = UIGlassEffect(style: .regular)
       glass.isInteractive = true
-      glass.tintColor = isDark
+      glass.tintColor = tintColor ?? (isDark
         ? UIColor(red: 0.13, green: 0.13, blue: 0.15, alpha: 0.54)
-        : UIColor(red: 0.97, green: 0.97, blue: 0.99, alpha: 0.64)
+        : UIColor(red: 0.97, green: 0.97, blue: 0.99, alpha: 0.64))
       effectView.effect = glass
       tintOverlayView.backgroundColor = .clear
     } else {
       effectView.effect = UIBlurEffect(
         style: isDark ? .systemChromeMaterialDark : .systemChromeMaterialLight
       )
-      tintOverlayView.backgroundColor = isDark
-        ? UIColor(red: 0.14, green: 0.14, blue: 0.16, alpha: 0.36)
-        : UIColor.white.withAlphaComponent(0.44)
+      if let tintColor = tintColor {
+        tintOverlayView.backgroundColor = tintColor.withAlphaComponent(isDark ? 0.36 : 0.42)
+      } else {
+        tintOverlayView.backgroundColor = isDark
+          ? UIColor(red: 0.14, green: 0.14, blue: 0.16, alpha: 0.36)
+          : UIColor.white.withAlphaComponent(0.44)
+      }
       fallbackBorderLayer.strokeColor = (isDark
         ? UIColor.white.withAlphaComponent(0.18)
         : UIColor.white.withAlphaComponent(0.85)).cgColor
@@ -904,6 +968,9 @@ private final class LiquidGlassProfileMenuOverlay: UIView {
   private var targetFrame: CGRect = .zero
   private var collapsedTransform: CGAffineTransform = .identity
   private var isDark: Bool
+  private var accentColor: UIColor
+  private var glassTintColor: UIColor?
+  private var overlayCardTintColor: UIColor?
   private var menuItems: [ChatHeaderMenuItem]
   private var isClosing = false
 
@@ -935,10 +1002,16 @@ private final class LiquidGlassProfileMenuOverlay: UIView {
     statusKind: String,
     avatarImage: UIImage?,
     menuItems: [ChatHeaderMenuItem],
-    isDark: Bool
+    isDark: Bool,
+    accentColor: UIColor = .systemBlue,
+    glassTintColor: UIColor? = nil,
+    overlayCardTintColor: UIColor? = nil
   ) {
     self.startFrame = startFrame
     self.isDark = isDark
+    self.accentColor = accentColor
+    self.glassTintColor = glassTintColor
+    self.overlayCardTintColor = overlayCardTintColor
     self.menuItems = menuItems
     super.init(frame: frame)
 
@@ -1009,9 +1082,9 @@ private final class LiquidGlassProfileMenuOverlay: UIView {
     if #available(iOS 26.0, *) {
       let glass = UIGlassEffect(style: .regular)
       glass.isInteractive = false
-      glass.tintColor = isDark
+      glass.tintColor = overlayCardTintColor ?? (isDark
         ? UIColor(red: 0.14, green: 0.14, blue: 0.16, alpha: 0.78)
-        : UIColor(red: 0.97, green: 0.97, blue: 0.99, alpha: 0.85)
+        : UIColor(red: 0.97, green: 0.97, blue: 0.99, alpha: 0.85))
       cardGlassView.effect = glass
       cardGlassView.cornerConfiguration = .corners(radius: .fixed(cornerRadius))
       cardTintOverlayView.backgroundColor = .clear
@@ -1019,9 +1092,13 @@ private final class LiquidGlassProfileMenuOverlay: UIView {
       cardGlassView.effect = UIBlurEffect(
         style: isDark ? .systemChromeMaterialDark : .systemChromeMaterialLight
       )
-      cardTintOverlayView.backgroundColor = isDark
-        ? UIColor(red: 0.14, green: 0.14, blue: 0.16, alpha: 0.44)
-        : UIColor.white.withAlphaComponent(0.50)
+      if let overlayTint = overlayCardTintColor {
+        cardTintOverlayView.backgroundColor = overlayTint.withAlphaComponent(isDark ? 0.44 : 0.48)
+      } else {
+        cardTintOverlayView.backgroundColor = isDark
+          ? UIColor(red: 0.14, green: 0.14, blue: 0.16, alpha: 0.44)
+          : UIColor.white.withAlphaComponent(0.50)
+      }
       cardGlassView.layer.cornerCurve = .continuous
       cardGlassView.layer.cornerRadius = cornerRadius
       fallbackBorderLayer.fillColor = UIColor.clear.cgColor
@@ -1047,7 +1124,7 @@ private final class LiquidGlassProfileMenuOverlay: UIView {
     headerContainer.addSubview(avatarView)
 
     closeGlassView.frame = CGRect(x: targetWidth - 15 - 40, y: 17, width: 40, height: 40)
-    closeGlassView.applyTheme(isDark: isDark)
+    closeGlassView.applyTheme(isDark: isDark, tintColor: glassTintColor)
     closeGlassView.onTap = { [weak self] in
       self?.animateClose()
     }
@@ -1162,7 +1239,7 @@ private final class LiquidGlassProfileMenuOverlay: UIView {
   private func applyStatusStyle(statusText: String, statusKind: String) {
     switch statusKind {
     case "typing":
-      statusLabel.textColor = .systemBlue
+      statusLabel.textColor = accentColor
     case "online":
       statusLabel.textColor = .systemGreen
     default:
@@ -1182,11 +1259,21 @@ private final class LiquidGlassProfileMenuOverlay: UIView {
     statusKind: String,
     avatarImage: UIImage?,
     menuItems: [ChatHeaderMenuItem],
-    isDark: Bool
+    isDark: Bool,
+    accentColor: UIColor,
+    glassTintColor: UIColor?,
+    overlayCardTintColor: UIColor?
   ) {
-    let themeChanged = self.isDark != isDark
+    let themeChanged =
+      self.isDark != isDark ||
+      self.accentColor != accentColor ||
+      self.glassTintColor != glassTintColor ||
+      self.overlayCardTintColor != overlayCardTintColor
     let itemsChanged = self.menuItems != menuItems
     self.isDark = isDark
+    self.accentColor = accentColor
+    self.glassTintColor = glassTintColor
+    self.overlayCardTintColor = overlayCardTintColor
     overrideUserInterfaceStyle = isDark ? .dark : .light
     cardGlassView.overrideUserInterfaceStyle = isDark ? .dark : .light
     if themeChanged {
@@ -1194,25 +1281,29 @@ private final class LiquidGlassProfileMenuOverlay: UIView {
       if #available(iOS 26.0, *) {
         let glass = UIGlassEffect(style: .regular)
         glass.isInteractive = false
-        glass.tintColor = isDark
+        glass.tintColor = overlayCardTintColor ?? (isDark
           ? UIColor(red: 0.14, green: 0.14, blue: 0.16, alpha: 0.78)
-          : UIColor(red: 0.97, green: 0.97, blue: 0.99, alpha: 0.85)
+          : UIColor(red: 0.97, green: 0.97, blue: 0.99, alpha: 0.85))
         cardGlassView.effect = glass
         cardTintOverlayView.backgroundColor = .clear
       } else {
         cardGlassView.effect = UIBlurEffect(
           style: isDark ? .systemChromeMaterialDark : .systemChromeMaterialLight
         )
-        cardTintOverlayView.backgroundColor = isDark
-          ? UIColor(red: 0.14, green: 0.14, blue: 0.16, alpha: 0.44)
-          : UIColor.white.withAlphaComponent(0.50)
+        if let overlayTint = overlayCardTintColor {
+          cardTintOverlayView.backgroundColor = overlayTint.withAlphaComponent(isDark ? 0.44 : 0.48)
+        } else {
+          cardTintOverlayView.backgroundColor = isDark
+            ? UIColor(red: 0.14, green: 0.14, blue: 0.16, alpha: 0.44)
+            : UIColor.white.withAlphaComponent(0.50)
+        }
         fallbackBorderLayer.strokeColor = (isDark
           ? UIColor.white.withAlphaComponent(0.18)
           : UIColor.white.withAlphaComponent(0.85)).cgColor
       }
       nameLabel.textColor = isDark ? .white : .label
       closeIconView.tintColor = isDark ? .white : .label
-      closeGlassView.applyTheme(isDark: isDark)
+      closeGlassView.applyTheme(isDark: isDark, tintColor: glassTintColor)
     }
     nameLabel.text = chatName
     statusLabel.text = statusText

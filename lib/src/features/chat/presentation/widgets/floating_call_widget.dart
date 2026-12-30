@@ -8,6 +8,7 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 
 import '../../../../core/widgets/ios_avatar.dart';
 import '../../domain/services/call_service.dart';
+import '../pages/video_call_page.dart';
 
 class FloatingCallWidget extends StatefulWidget {
   final CallService callService;
@@ -268,21 +269,27 @@ class _FloatingCallWidgetState extends State<FloatingCallWidget> {
                   child: (callService.remoteVideoOn &&
                           callService.state == CallState.active &&
                           callService.remoteRenderer.srcObject != null &&
-                          callService.hasFirstRemoteFrame)
-                      ? RTCVideoView(
-                          callService.remoteRenderer,
-                          key: ValueKey('remote_${callService.callId}_${callService.remoteRenderer.srcObject?.id}'),
-                          mirror: false,
-                          objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+                          callService.hasRemoteVideoFrame)
+                      ? ColorFiltered(
+                          colorFilter: faceTimeVideoToneFilter,
+                          child: RTCVideoView(
+                            callService.remoteRenderer,
+                            key: ValueKey('remote_${callService.callId}_${callService.remoteRenderer.srcObject?.id}'),
+                            mirror: false,
+                            objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+                          ),
                         )
                       : ((callService.camOn &&
                               callService.localRenderer.srcObject != null &&
-                              callService.hasFirstLocalFrame)
-                          ? RTCVideoView(
-                              callService.localRenderer,
-                              key: ValueKey('local_${callService.callId}_${callService.isFrontCamera}_${callService.localRenderer.srcObject?.id}'),
-                              mirror: callService.isFrontCamera,
-                              objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+                              callService.hasLocalVideoFrame)
+                          ? ColorFiltered(
+                              colorFilter: faceTimeVideoToneFilter,
+                              child: RTCVideoView(
+                                callService.localRenderer,
+                                key: ValueKey('local_${callService.callId}_${callService.isFrontCamera}_${callService.localRenderer.srcObject?.id}'),
+                                mirror: callService.isFrontCamera,
+                                objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+                              ),
                             )
                           : Container(
                               color: const Color(0xFF1C1C1E),
@@ -345,11 +352,13 @@ class _FloatingCallWidgetState extends State<FloatingCallWidget> {
                           Text(
                             callService.isOnHold
                                 ? 'On Hold'
-                                : (callService.state == CallState.active
-                                    ? _formatDuration(callService.duration)
-                                    : 'Connecting…'),
+                                : (callService.isReconnecting
+                                    ? 'Reconnecting…'
+                                    : (callService.state == CallState.active
+                                        ? _formatDuration(callService.duration)
+                                        : 'Connecting…')),
                             style: TextStyle(
-                              color: callService.isOnHold
+                              color: (callService.isOnHold || callService.isReconnecting)
                                   ? const Color(0xFFFF9F0A)
                                   : const Color(0xFF34C759),
                               fontSize: 10,
@@ -551,11 +560,15 @@ class _FloatingCallWidgetState extends State<FloatingCallWidget> {
                       Text(
                         callService.isOnHold
                             ? 'On Hold'
-                            : (callService.state == CallState.active
-                                ? _formatDuration(callService.duration)
-                                : 'Connecting…'),
-                        style: const TextStyle(
-                          color: Colors.white70,
+                            : (callService.isReconnecting
+                                ? 'Reconnecting…'
+                                : (callService.state == CallState.active
+                                    ? _formatDuration(callService.duration)
+                                    : 'Connecting…')),
+                        style: TextStyle(
+                          color: callService.isReconnecting
+                              ? const Color(0xFFFF9F0A)
+                              : Colors.white70,
                           fontSize: 11,
                           fontWeight: FontWeight.w500,
                         ),

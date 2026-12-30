@@ -12,6 +12,7 @@ import 'package:video_thumbnail/video_thumbnail.dart';
 
 import '../../../../core/config/app_preferences.dart';
 import '../../../../core/theme/app_theme.dart';
+import '../../../../core/widgets/app_bottom_sheet.dart';
 import '../widgets/app_video_player.dart';
 import 'app_camera_page.dart';
 import 'video_export_service.dart';
@@ -519,6 +520,7 @@ class _ImagePreviewEditorPageState extends State<ImagePreviewEditorPage>
     if (state == AppLifecycleState.inactive ||
         state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {
+      if (Platform.isAndroid && AppPreferences.isPickerActive) return;
       AppPreferences.isPickerActive = false;
       if (mounted) {
         Navigator.of(context).maybePop();
@@ -885,7 +887,19 @@ class _ImagePreviewEditorPageState extends State<ImagePreviewEditorPage>
         ),
       ),
     );
-    if (choice == null) return;
+    if (choice == null || !mounted) return;
+
+    if (choice == 'camera' && Platform.isAndroid) {
+      try {
+        final File? captured = await Navigator.of(context).push<File>(
+          MaterialPageRoute(builder: (_) => const AppCameraPage()),
+        );
+        if (captured != null && mounted) _addNewFile(captured);
+      } catch (e) {
+        debugPrint('[ADD MEDIA ERROR] $e');
+      }
+      return;
+    }
 
     AppPreferences.isPickerActive = true;
     try {
@@ -1001,23 +1015,14 @@ class _ImagePreviewEditorPageState extends State<ImagePreviewEditorPage>
   }
 
   Future<void> _confirmDiscard() async {
-    final discard = await showCupertinoDialog<bool>(
-      context: context,
-      builder: (ctx) => CupertinoAlertDialog(
-        title: const Text('Discard changes?'),
-        content: const Text('Your edits will be lost.'),
-        actions: [
-          CupertinoDialogAction(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Keep editing'),
-          ),
-          CupertinoDialogAction(
-            isDestructiveAction: true,
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Discard'),
-          ),
-        ],
-      ),
+    final discard = await AppBottomSheet.showConfirm(
+      context,
+      title: 'Discard changes?',
+      message: 'Your edits will be lost.',
+      confirmLabel: 'Discard',
+      cancelLabel: 'Keep editing',
+      icon: CupertinoIcons.exclamationmark_circle_fill,
+      tone: AppSheetTone.destructive,
     );
     if (discard == true && mounted) Navigator.pop(context);
   }

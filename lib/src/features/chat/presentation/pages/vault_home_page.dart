@@ -8,6 +8,7 @@ import 'package:securecalc/src/features/calculator/presentation/pages/calculator
 import 'package:securecalc/src/features/calling/domain/services/device_identity_service.dart';
 import 'package:securecalc/src/features/chat/domain/services/server_api_service.dart';
 import 'package:securecalc/src/features/subscription/domain/services/ad_manager_service.dart';
+import 'package:securecalc/src/features/subscription/domain/services/iap_purchase_service.dart';
 import 'package:securecalc/src/features/subscription/domain/services/subscription_service.dart';
 
 import '../../domain/services/call_service.dart';
@@ -85,6 +86,10 @@ class _VaultHomePageState extends State<VaultHomePage> {
             isDuressMode: widget.isDuressMode,
           );
           unawaited(SubscriptionService.instance.refreshStatus());
+          final uid = ServerApiService.instance.currentUserId;
+          if (uid != null && uid > 0 && !widget.isDuressMode) {
+            unawaited(IapPurchaseService.instance.init(userId: uid));
+          }
         }
       }
     } else {
@@ -97,6 +102,10 @@ class _VaultHomePageState extends State<VaultHomePage> {
           isDuressMode: widget.isDuressMode,
         );
         unawaited(SubscriptionService.instance.refreshStatus());
+        final uid = ServerApiService.instance.currentUserId;
+        if (uid != null && uid > 0 && !widget.isDuressMode) {
+          unawaited(IapPurchaseService.instance.init(userId: uid));
+        }
       }
     }
   }

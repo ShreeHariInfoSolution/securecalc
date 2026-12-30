@@ -1,64 +1,32 @@
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:securecalc/src/core/widgets/app_bottom_sheet.dart';
 import 'package:securecalc/src/core/widgets/compact_settings_header.dart';
 import 'package:securecalc/src/core/widgets/shake_panic_wrapper.dart';
 
 class EmergencySettingsPage extends StatelessWidget {
   const EmergencySettingsPage({super.key});
 
-  void _confirmWipeData(BuildContext context) {
+  Future<void> _confirmWipeData(BuildContext context) async {
     HapticFeedback.heavyImpact();
-    showDialog(
-      context: context,
-      builder: (context) {
-        return AlertDialog(
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(20),
-          ),
-          title: const Row(
-            children: [
-              Icon(Icons.warning_amber_rounded, color: Colors.red, size: 28),
-              SizedBox(width: 8),
-              Text('Emergency Vault Wipe'),
-            ],
-          ),
-          content: const Text(
-            'Are you sure you want to permanently erase all secret chat history, encryption keys, and reset the vault? This action cannot be undone.',
-            style: TextStyle(fontSize: 14),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('Cancel'),
-            ),
-            ElevatedButton(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: Colors.red,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(12),
-                ),
-              ),
-              onPressed: () {
-                Navigator.pop(context);
-                Navigator.of(context).popUntil((route) => route.isFirst);
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(
-                    content: Text('Vault cleanly wiped and reset.'),
-                    backgroundColor: Colors.red,
-                  ),
-                );
-              },
-              child: const Text(
-                'Wipe All Data',
-                style: TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-            ),
-          ],
-        );
-      },
+    final confirmed = await AppBottomSheet.showConfirm(
+      context,
+      title: 'Emergency Vault Wipe',
+      message:
+          'Are you sure you want to permanently erase all secret chat history, encryption keys, and reset the vault? This action cannot be undone.',
+      confirmLabel: 'Wipe All Data',
+      icon: CupertinoIcons.exclamationmark_triangle_fill,
+      tone: AppSheetTone.destructive,
+      showWarningBanner: true,
+    );
+    if (confirmed != true || !context.mounted) return;
+    Navigator.of(context).popUntil((route) => route.isFirst);
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Vault cleanly wiped and reset.'),
+        backgroundColor: Colors.red,
+      ),
     );
   }
 

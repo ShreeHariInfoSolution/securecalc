@@ -6,6 +6,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 
+import 'chat_theme/chat_theme_models.dart';
+
 /// Native UIKit iOS 26 Apple Liquid Glass chat composer backed by
 /// `UIGlassContainerEffect` + `UIGlassEffect` with native `UITextView`,
 /// floating reply/edit glass banner, spring-merging GIF/Camera/Mic/Send
@@ -14,6 +16,7 @@ class IosLiquidGlassComposerShell extends StatefulWidget {
   final TextEditingController inputController;
   final FocusNode inputFocusNode;
   final bool isDark;
+  final ChatThemeChromeColors? themeChrome;
   final double circleSize;
   final double gap;
   final double cornerRadius;
@@ -52,6 +55,7 @@ class IosLiquidGlassComposerShell extends StatefulWidget {
     required this.inputController,
     required this.inputFocusNode,
     required this.isDark,
+    this.themeChrome,
     this.circleSize = 48.0,
     this.gap = 10.0,
     this.cornerRadius = 24.0,
@@ -125,12 +129,22 @@ class _IosLiquidGlassComposerShellState
     }
   }
 
+  ChatThemeChromeColors get _effectiveChrome =>
+      widget.themeChrome ??
+      ChatThemeChromeColors.resolve(isDark: widget.isDark);
+
   Map<String, dynamic> _buildStateParams() {
+    final chrome = _effectiveChrome;
     final levels = widget.voiceLevels.length > 80
         ? widget.voiceLevels.sublist(widget.voiceLevels.length - 80)
         : widget.voiceLevels;
     return <String, dynamic>{
       'isDark': widget.isDark,
+      'useDarkChrome': chrome.useDarkChrome,
+      'accentColor': chrome.readableAccent.toARGB32(),
+      'sendColor': chrome.bubbleColor.toARGB32(),
+      'sendForegroundColor': chrome.bubbleForeground.toARGB32(),
+      'glassTintColor': chrome.iosComposerGlassTint.toARGB32(),
       'circleSize': widget.circleSize,
       'gap': widget.gap,
       'cornerRadius': widget.cornerRadius,
@@ -259,6 +273,7 @@ class _IosLiquidGlassComposerShellState
     }
 
     if (oldWidget.isDark != widget.isDark ||
+        oldWidget.themeChrome != widget.themeChrome ||
         oldWidget.circleSize != widget.circleSize ||
         oldWidget.gap != widget.gap ||
         oldWidget.cornerRadius != widget.cornerRadius ||

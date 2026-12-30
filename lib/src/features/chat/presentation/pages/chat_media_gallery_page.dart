@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -168,13 +169,22 @@ class _ChatMediaGalleryPageState extends State<ChatMediaGalleryPage>
       setState(() {
         _counts = res.counts;
         if (tab == 'media') {
+          final filtered = res.mediaItems
+              .where(
+                (item) => !ChatMediaDownloader.isGif(
+                  type: item.fileType,
+                  name: item.fileName,
+                  url: item.url,
+                ),
+              )
+              .toList();
           if (reset) {
-            _mediaItems = res.mediaItems;
+            _mediaItems = filtered;
           } else {
             final seen = _mediaItems.map((e) => e.messageId).toSet();
             _mediaItems = [
               ..._mediaItems,
-              ...res.mediaItems.where((e) => !seen.contains(e.messageId)),
+              ...filtered.where((e) => !seen.contains(e.messageId)),
             ];
           }
           _mediaPage = res.pagination.page;
@@ -294,6 +304,13 @@ class _ChatMediaGalleryPageState extends State<ChatMediaGalleryPage>
     }
 
     final imageItems = _mediaItems.where((x) {
+      if (ChatMediaDownloader.isGif(
+        type: x.fileType,
+        name: x.fileName,
+        url: x.url,
+      )) {
+        return false;
+      }
       return x.kind == 'image' ||
           ChatMediaDownloader.kindOf(
                 type: x.fileType,
@@ -842,22 +859,106 @@ class EncryptedChatMediaThumbnail extends StatefulWidget {
       _EncryptedChatMediaThumbnailState();
 }
 
+/// Single ref-counted ticker shared by all resolving media thumbnails so a
+/// 3-column gallery never spins up dozens of concurrent AnimationControllers.
+class _SharedShimmerAnimation extends ChangeNotifier {
+  _SharedShimmerAnimation._();
+
+  static final _SharedShimmerAnimation instance = _SharedShimmerAnimation._();
+  static const int _periodMs = 1100;
+
+  Ticker? _ticker;
+  int _refs = 0;
+  double value = 0.0;
+
+  void retain() {
+    _refs++;
+    if (_ticker != null) return;
+    _ticker = Ticker((elapsed) {
+      value = (elapsed.inMilliseconds % _periodMs) / _periodMs;
+      notifyListeners();
+    })
+      ..start();
+  }
+
+  void release() {
+    if (_refs <= 0) return;
+    _refs--;
+    if (_refs == 0) {
+      _ticker?.stop();
+      _ticker?.dispose();
+      _ticker = null;
+      value = 0.0;
+    }
+  }
+}
+
 class _EncryptedChatMediaThumbnailState
-    extends State<EncryptedChatMediaThumbnail>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _shimmerController;
+    extends State<EncryptedChatMediaThumbnail> {
+  bool _retainedShimmer = false;
   String? _localFilePath;
+  bool _localFileExists = false;
   Uint8List? _videoPosterBytes;
   bool _isResolving = true;
+  StreamSubscription<String>? _cacheSub;
 
   @override
   void initState() {
     super.initState();
-    _shimmerController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 1100),
-    )..repeat();
+    _cacheSub = AttachmentCacheService.instance.updates.listen(_onCacheUpdate);
+    _tryPrimeSync();
+    if (_isResolving) {
+      _retainShimmer();
+      unawaited(_resolveMedia());
+    }
+  }
+
+  void _onCacheUpdate(String updatedUrl) {
+    if (!mounted) return;
+    if (!_isResolving && _localFileExists && (!widget.isVideo || _videoPosterBytes != null)) {
+      return;
+    }
+    final myUrl = widget.mediaUrl.trim();
+    if (myUrl.isEmpty || !AttachmentCacheService.matchesUrl(updatedUrl, myUrl)) {
+      return;
+    }
     unawaited(_resolveMedia());
+  }
+
+  void _retainShimmer() {
+    if (_retainedShimmer) return;
+    _retainedShimmer = true;
+    _SharedShimmerAnimation.instance.retain();
+  }
+
+  void _releaseShimmer() {
+    if (!_retainedShimmer) return;
+    _retainedShimmer = false;
+    _SharedShimmerAnimation.instance.release();
+  }
+
+  void _tryPrimeSync() {
+    final raw = widget.mediaUrl.trim();
+    if (raw.isEmpty) {
+      _isResolving = false;
+      return;
+    }
+    final cachedPath = AttachmentCacheService.instance.resolveLocalPathSync(raw);
+    if (cachedPath != null) {
+      if (widget.isVideo) {
+        final poster = VideoPoster.getCached(cachedPath);
+        if (poster != null && poster.isNotEmpty) {
+          _localFilePath = cachedPath;
+          _localFileExists = true;
+          _videoPosterBytes = poster;
+          _isResolving = false;
+        }
+      } else {
+        _localFilePath = cachedPath;
+        _localFileExists = true;
+        _isResolving = false;
+      }
+    }
   }
 
   @override
@@ -866,28 +967,37 @@ class _EncryptedChatMediaThumbnailState
     if (oldWidget.mediaUrl != widget.mediaUrl ||
         oldWidget.chatId != widget.chatId) {
       _localFilePath = null;
+      _localFileExists = false;
       _videoPosterBytes = null;
       _isResolving = true;
-      unawaited(_resolveMedia());
+      _tryPrimeSync();
+      if (_isResolving) {
+        _retainShimmer();
+        unawaited(_resolveMedia());
+      } else {
+        _releaseShimmer();
+      }
     }
   }
 
   @override
   void dispose() {
-    _shimmerController.dispose();
+    _cacheSub?.cancel();
+    _releaseShimmer();
     super.dispose();
   }
 
   Future<void> _resolveMedia() async {
     final raw = widget.mediaUrl.trim();
     if (raw.isEmpty) {
+      _releaseShimmer();
       if (mounted) setState(() => _isResolving = false);
       return;
     }
 
     try {
       String? localPath;
-      if (File(raw).existsSync()) {
+      if (await File(raw).exists()) {
         localPath = raw;
       } else {
         localPath = await AttachmentCacheService.instance.resolveLocalPath(raw);
@@ -899,19 +1009,28 @@ class _EncryptedChatMediaThumbnailState
         );
       }
 
+      final exists = localPath.isNotEmpty && await File(localPath).exists();
       Uint8List? posterBytes;
-      if (widget.isVideo && localPath.isNotEmpty) {
+      if (widget.isVideo && exists) {
         posterBytes = await VideoPoster.get(localPath);
+        if (posterBytes == null) {
+          await Future<void>.delayed(const Duration(milliseconds: 250));
+          if (!mounted || raw != widget.mediaUrl.trim()) return;
+          posterBytes = await VideoPoster.get(localPath);
+        }
       }
 
       if (!mounted || raw != widget.mediaUrl.trim()) return;
+      _releaseShimmer();
       setState(() {
         _localFilePath = localPath;
+        _localFileExists = exists;
         _videoPosterBytes = posterBytes;
         _isResolving = false;
       });
     } catch (_) {
       if (!mounted || raw != widget.mediaUrl.trim()) return;
+      _releaseShimmer();
       setState(() => _isResolving = false);
     }
   }
@@ -919,7 +1038,7 @@ class _EncryptedChatMediaThumbnailState
   @override
   Widget build(BuildContext context) {
     if (_isResolving) {
-      return MediaThumbnailShimmer(controller: _shimmerController);
+      return const MediaThumbnailShimmer();
     }
 
     if (widget.isVideo) {
@@ -944,11 +1063,14 @@ class _EncryptedChatMediaThumbnailState
       );
     }
 
-    if (_localFilePath != null && File(_localFilePath!).existsSync()) {
+    if (_localFilePath != null && _localFileExists) {
+      final dpr = MediaQuery.devicePixelRatioOf(context);
+      final cacheW = (140 * dpr).round().clamp(240, 480);
       return Image.file(
         File(_localFilePath!),
         fit: BoxFit.cover,
-        cacheWidth: 320,
+        cacheWidth: cacheW,
+        gaplessPlayback: true,
         errorBuilder: (_, __, ___) => const MediaThumbnailUnavailable(),
       );
     }
@@ -958,9 +1080,9 @@ class _EncryptedChatMediaThumbnailState
 }
 
 class MediaThumbnailShimmer extends StatelessWidget {
-  final AnimationController controller;
+  final AnimationController? controller;
 
-  const MediaThumbnailShimmer({super.key, required this.controller});
+  const MediaThumbnailShimmer({super.key, this.controller});
 
   @override
   Widget build(BuildContext context) {
@@ -970,14 +1092,16 @@ class MediaThumbnailShimmer extends StatelessWidget {
     final highlightColor =
         isDark ? const Color(0xFF3A3A3C) : const Color(0xFFF2F2F7);
 
-    return AnimatedBuilder(
-      animation: controller,
+    final Listenable listenable = controller ?? _SharedShimmerAnimation.instance;
+    return ListenableBuilder(
+      listenable: listenable,
       builder: (context, _) {
+        final v = controller?.value ?? _SharedShimmerAnimation.instance.value;
         return Container(
           decoration: BoxDecoration(
             gradient: LinearGradient(
-              begin: Alignment(-1.0 + (controller.value * 3.0), -0.3),
-              end: Alignment(1.0 + (controller.value * 3.0), 0.3),
+              begin: Alignment(-1.0 + (v * 3.0), -0.3),
+              end: Alignment(1.0 + (v * 3.0), 0.3),
               colors: [baseColor, highlightColor, baseColor],
               stops: const [0.1, 0.5, 0.9],
             ),

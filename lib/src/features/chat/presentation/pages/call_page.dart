@@ -9,6 +9,7 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 import '../../../../core/theme/app_theme.dart';
 import '../../../../core/widgets/ios_avatar.dart';
 import '../../domain/services/call_service.dart';
+import 'video_call_page.dart';
 
 enum _CallOverlayType { none, audioRoute }
 
@@ -75,6 +76,9 @@ class _CallPageState extends State<CallPage> {
   }
 
   String _getStatusText() {
+    if (_callService.isReconnecting) {
+      return 'Reconnecting…';
+    }
     switch (_callService.state) {
       case CallState.outgoingRinging:
         return 'Ringing…';
@@ -136,7 +140,7 @@ class _CallPageState extends State<CallPage> {
     if (!_callService.remoteVideoOn ||
         _callService.state != CallState.active ||
         _callService.remoteRenderer.srcObject == null ||
-        !_callService.hasFirstRemoteFrame) {
+        !_callService.hasRemoteVideoFrame) {
       return Container(
         color: const Color(0xFF1C1C1E),
         child: Center(
@@ -159,9 +163,13 @@ class _CallPageState extends State<CallPage> {
                 ),
               ),
               const SizedBox(height: 4),
-              const Text(
-                'Camera Off',
-                style: TextStyle(
+              Text(
+                _callService.isReconnecting
+                    ? 'Reconnecting…'
+                    : (_callService.state == CallState.active
+                        ? 'Camera Off'
+                        : 'Connecting…'),
+                style: const TextStyle(
                   color: Colors.white60,
                   fontSize: 13,
                 ),
@@ -171,18 +179,21 @@ class _CallPageState extends State<CallPage> {
         ),
       );
     }
-    return RTCVideoView(
-      _callService.remoteRenderer,
-      key: ValueKey('remote_${_callService.callId}'),
-      mirror: false,
-      objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+    return ColorFiltered(
+      colorFilter: faceTimeVideoToneFilter,
+      child: RTCVideoView(
+        _callService.remoteRenderer,
+        key: ValueKey('remote_${_callService.callId}'),
+        mirror: false,
+        objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+      ),
     );
   }
 
   Widget _buildLocalVideoWidget() {
     if (!_callService.camOn ||
         _callService.localRenderer.srcObject == null ||
-        !_callService.hasFirstLocalFrame) {
+        !_callService.hasLocalVideoFrame) {
       return Container(
         color: const Color(0xFF111113),
         child: const Center(
@@ -194,11 +205,14 @@ class _CallPageState extends State<CallPage> {
         ),
       );
     }
-    return RTCVideoView(
-      _callService.localRenderer,
-      key: ValueKey('local_${_callService.callId}_${_callService.isFrontCamera}'),
-      mirror: _callService.isFrontCamera,
-      objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+    return ColorFiltered(
+      colorFilter: faceTimeVideoToneFilter,
+      child: RTCVideoView(
+        _callService.localRenderer,
+        key: ValueKey('local_${_callService.callId}_${_callService.isFrontCamera}'),
+        mirror: _callService.isFrontCamera,
+        objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+      ),
     );
   }
 
@@ -607,11 +621,13 @@ class _CallPageState extends State<CallPage> {
                       const SizedBox(height: 2),
                       Text(
                         _getStatusText(),
-                        style: const TextStyle(
-                          color: Color(0xFF34C759),
+                        style: TextStyle(
+                          color: _callService.isReconnecting
+                              ? const Color(0xFFFF9F0A)
+                              : const Color(0xFF34C759),
                           fontSize: 13,
                           fontWeight: FontWeight.w600,
-                          shadows: [Shadow(color: Colors.black54, blurRadius: 8)],
+                          shadows: const [Shadow(color: Colors.black54, blurRadius: 8)],
                         ),
                       ),
                     ],

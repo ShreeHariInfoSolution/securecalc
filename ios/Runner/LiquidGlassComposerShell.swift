@@ -144,10 +144,40 @@ private final class LiquidGlassComposerShellView: UIView, UITextViewDelegate {
 
   // Layout & State
   private var isDark: Bool = false
+  private var useDarkChrome: Bool = false
+  private var accentColorInt: Int = Int(bitPattern: 0xFF007AFF)
+  private var sendColorInt: Int = Int(bitPattern: 0xFF007AFF)
+  private var sendForegroundColorInt: Int = Int(bitPattern: 0xFFFFFFFF)
+  private var glassTintColorInt: Int? = nil
   private var circleSize: CGFloat = 48
   private var gap: CGFloat = 10
   private var cornerRadius: CGFloat = 24
   private var extraTop: CGFloat = 0
+
+  private static func colorFromARGB(_ argb: Int) -> UIColor {
+    let a = CGFloat((argb >> 24) & 0xFF) / 255.0
+    let r = CGFloat((argb >> 16) & 0xFF) / 255.0
+    let g = CGFloat((argb >> 8) & 0xFF) / 255.0
+    let b = CGFloat(argb & 0xFF) / 255.0
+    return UIColor(red: r, green: g, blue: b, alpha: a)
+  }
+
+  private var accentUIColor: UIColor {
+    Self.colorFromARGB(accentColorInt)
+  }
+
+  private var sendUIColor: UIColor {
+    Self.colorFromARGB(sendColorInt)
+  }
+
+  private var sendForegroundUIColor: UIColor {
+    Self.colorFromARGB(sendForegroundColorInt)
+  }
+
+  private var resolvedGlassTintUIColor: UIColor? {
+    guard let val = glassTintColorInt else { return nil }
+    return Self.colorFromARGB(val)
+  }
   private var menuOpen: Bool = false
   private var gifOpen: Bool = false
   private var isEditingMessage: Bool = false
@@ -729,6 +759,11 @@ private final class LiquidGlassComposerShellView: UIView, UITextViewDelegate {
 
   func applyState(_ params: [String: Any]) {
     let newIsDark = (params["isDark"] as? Bool) ?? isDark
+    let newUseDarkChrome = (params["useDarkChrome"] as? Bool) ?? newIsDark
+    let newAccentColor = (params["accentColor"] as? Int) ?? accentColorInt
+    let newSendColor = (params["sendColor"] as? Int) ?? sendColorInt
+    let newSendFgColor = (params["sendForegroundColor"] as? Int) ?? sendForegroundColorInt
+    let newGlassTintColor = (params["glassTintColor"] as? Int) ?? glassTintColorInt
     let newCircleSize = CGFloat((params["circleSize"] as? Double) ?? Double(circleSize))
     let newGap = CGFloat((params["gap"] as? Double) ?? Double(gap))
     let newCornerRadius = CGFloat((params["cornerRadius"] as? Double) ?? Double(cornerRadius))
@@ -754,7 +789,13 @@ private final class LiquidGlassComposerShellView: UIView, UITextViewDelegate {
       voiceLevels = rawLevels.map { CGFloat($0) }
     }
 
-    let themeChanged = newIsDark != isDark
+    let themeChanged =
+      newIsDark != isDark ||
+      newUseDarkChrome != useDarkChrome ||
+      newAccentColor != accentColorInt ||
+      newSendColor != sendColorInt ||
+      newSendFgColor != sendForegroundColorInt ||
+      newGlassTintColor != glassTintColorInt
     let gapChanged = abs(newGap - gap) > 0.25
     let sizeChanged = abs(newCircleSize - circleSize) > 0.25 || gapChanged || abs(newExtraTop - extraTop) > 0.25
     let menuChanged = newMenuOpen != menuOpen
@@ -769,6 +810,11 @@ private final class LiquidGlassComposerShellView: UIView, UITextViewDelegate {
       newBannerThumb != bannerThumbnailPath
 
     isDark = newIsDark
+    useDarkChrome = newUseDarkChrome
+    accentColorInt = newAccentColor
+    sendColorInt = newSendColor
+    sendForegroundColorInt = newSendFgColor
+    glassTintColorInt = newGlassTintColor
     circleSize = newCircleSize
     gap = newGap
     cornerRadius = newCornerRadius
@@ -925,33 +971,38 @@ private final class LiquidGlassComposerShellView: UIView, UITextViewDelegate {
   // MARK: - Animations & Visual States
 
   private func applyAppearance() {
-    let style: UIUserInterfaceStyle = isDark ? .dark : .light
+    let effectiveDark = useDarkChrome
+    let style: UIUserInterfaceStyle = effectiveDark ? .dark : .light
     overrideUserInterfaceStyle = style
     hostEffectView.overrideUserInterfaceStyle = style
 
-    replyBubbleView.applyTheme(isDark: isDark, cornerRadius: 20)
-    plusBubbleView.applyTheme(isDark: isDark, cornerRadius: circleSize / 2)
-    pillBubbleView.applyTheme(isDark: isDark, cornerRadius: cornerRadius)
-    lockBubbleView.applyTheme(isDark: isDark, cornerRadius: 22)
+    let tint = resolvedGlassTintUIColor
+    replyBubbleView.applyTheme(isDark: effectiveDark, cornerRadius: 20, tintColor: tint)
+    plusBubbleView.applyTheme(isDark: effectiveDark, cornerRadius: circleSize / 2, tintColor: tint)
+    pillBubbleView.applyTheme(isDark: effectiveDark, cornerRadius: cornerRadius, tintColor: tint)
+    lockBubbleView.applyTheme(isDark: effectiveDark, cornerRadius: 22, tintColor: tint)
 
-    let primaryFg: UIColor = isDark ? UIColor.white.withAlphaComponent(0.95) : UIColor.label
-    let controlFg: UIColor = isDark ? UIColor.white.withAlphaComponent(0.80) : UIColor.black.withAlphaComponent(0.64)
-    let hintFg: UIColor = isDark ? UIColor.white.withAlphaComponent(0.40) : UIColor.black.withAlphaComponent(0.36)
+    let primaryFg: UIColor = effectiveDark ? UIColor.white.withAlphaComponent(0.95) : UIColor.label
+    let controlFg: UIColor = effectiveDark ? UIColor.white.withAlphaComponent(0.80) : UIColor.black.withAlphaComponent(0.64)
+    let hintFg: UIColor = effectiveDark ? UIColor.white.withAlphaComponent(0.40) : UIColor.black.withAlphaComponent(0.36)
+    let accent = accentUIColor
+    let sendBg = sendUIColor
+    let sendFg = sendForegroundUIColor
 
     plusIconView.tintColor = primaryFg
 
     // Reply banner colors
-    replyBadgeView.backgroundColor = UIColor.systemBlue.withAlphaComponent(isDark ? 0.22 : 0.14)
-    replyBadgeIconView.tintColor = .systemBlue
-    replyTitleLabel.textColor = .systemBlue
-    replySubtitleLabel.textColor = isDark ? UIColor.white.withAlphaComponent(0.72) : UIColor.black.withAlphaComponent(0.60)
-    replyCloseButton.backgroundColor = isDark ? UIColor.white.withAlphaComponent(0.14) : UIColor.black.withAlphaComponent(0.08)
-    replyCloseIconView.tintColor = isDark ? UIColor.white.withAlphaComponent(0.82) : UIColor.black.withAlphaComponent(0.58)
+    replyBadgeView.backgroundColor = accent.withAlphaComponent(effectiveDark ? 0.24 : 0.14)
+    replyBadgeIconView.tintColor = accent
+    replyTitleLabel.textColor = accent
+    replySubtitleLabel.textColor = effectiveDark ? UIColor.white.withAlphaComponent(0.72) : UIColor.black.withAlphaComponent(0.60)
+    replyCloseButton.backgroundColor = effectiveDark ? UIColor.white.withAlphaComponent(0.14) : UIColor.black.withAlphaComponent(0.08)
+    replyCloseIconView.tintColor = effectiveDark ? UIColor.white.withAlphaComponent(0.82) : UIColor.black.withAlphaComponent(0.58)
 
     // Idle text & controls
     textView.textColor = primaryFg
-    textView.tintColor = .systemBlue
-    textView.keyboardAppearance = isDark ? .dark : .light
+    textView.tintColor = accent
+    textView.keyboardAppearance = effectiveDark ? .dark : .light
     placeholderLabel.textColor = hintFg
 
     gifBadgeView.layer.borderColor = controlFg.cgColor
@@ -959,16 +1010,23 @@ private final class LiquidGlassComposerShellView: UIView, UITextViewDelegate {
     gifKeyboardIconView.tintColor = controlFg
     cameraIconView.tintColor = controlFg
 
+    // Send circle & glow color react to bubble accent
+    sendCircleView.backgroundColor = sendBg
+    sendGlowLayer.backgroundColor = sendBg.cgColor
+    sendGlowLayer.shadowColor = sendBg.cgColor
+    lockedSendButton.backgroundColor = sendBg
+    lockedSendIconView.tintColor = sendFg
+
     // Voice hold / lock / locked colors
     holdTimerLabel.textColor = primaryFg
-    holdSlideLabel.textColor = isDark ? UIColor.white.withAlphaComponent(0.58) : UIColor.black.withAlphaComponent(0.48)
+    holdSlideLabel.textColor = effectiveDark ? UIColor.white.withAlphaComponent(0.58) : UIColor.black.withAlphaComponent(0.48)
     holdSlideChevron.tintColor = holdSlideLabel.textColor
     lockIconView.tintColor = controlFg
     lockChevronView.tintColor = controlFg
 
-    lockedTimerLabel.textColor = isDark ? UIColor.white.withAlphaComponent(0.76) : UIColor.black.withAlphaComponent(0.58)
-    lockedPauseButton.backgroundColor = UIColor.systemRed.withAlphaComponent(isDark ? 0.22 : 0.14)
-    lockedWaveView.isDark = isDark
+    lockedTimerLabel.textColor = effectiveDark ? UIColor.white.withAlphaComponent(0.76) : UIColor.black.withAlphaComponent(0.58)
+    lockedPauseButton.backgroundColor = UIColor.systemRed.withAlphaComponent(effectiveDark ? 0.22 : 0.14)
+    lockedWaveView.isDark = effectiveDark
     lockedWaveView.setNeedsDisplay()
 
     updateSendAppearance()
@@ -981,13 +1039,13 @@ private final class LiquidGlassComposerShellView: UIView, UITextViewDelegate {
         systemName: iconName,
         withConfiguration: UIImage.SymbolConfiguration(pointSize: 16.5, weight: .semibold)
       )
-      trailingIconView.tintColor = .white
+      trailingIconView.tintColor = sendForegroundUIColor
     } else {
       trailingIconView.image = UIImage(
         systemName: "mic.fill",
         withConfiguration: UIImage.SymbolConfiguration(pointSize: 18.5, weight: .medium)
       )
-      trailingIconView.tintColor = isDark
+      trailingIconView.tintColor = useDarkChrome
         ? UIColor.white.withAlphaComponent(0.80)
         : UIColor.black.withAlphaComponent(0.64)
     }
@@ -1327,17 +1385,18 @@ private final class ComposerGlassCapsuleView: UIView {
     }
   }
 
-  func applyTheme(isDark: Bool, cornerRadius: CGFloat) {
+  func applyTheme(isDark: Bool, cornerRadius: CGFloat, tintColor: UIColor? = nil) {
     self.cornerRadius = cornerRadius
     let style: UIUserInterfaceStyle = isDark ? .dark : .light
     overrideUserInterfaceStyle = style
     effectView.overrideUserInterfaceStyle = style
 
     if #available(iOS 26.0, *) {
-      // Untinted UIGlassEffect(style: .regular, isInteractive: true) matches
-      // the pure Apple Liquid Glass bubble look of the bottom tab bar & chat header.
       let glass = UIGlassEffect(style: .regular)
       glass.isInteractive = true
+      if let tintColor = tintColor {
+        glass.tintColor = tintColor
+      }
       effectView.effect = glass
       let useCapsule = isCircle || bounds.height <= capsuleThreshold
       effectView.cornerConfiguration = useCapsule
@@ -1348,9 +1407,13 @@ private final class ComposerGlassCapsuleView: UIView {
       effectView.effect = UIBlurEffect(
         style: isDark ? .systemChromeMaterialDark : .systemChromeMaterialLight
       )
-      tintOverlayView.backgroundColor = isDark
-        ? UIColor(red: 0.14, green: 0.14, blue: 0.16, alpha: 0.36)
-        : UIColor.white.withAlphaComponent(0.44)
+      if let tintColor = tintColor {
+        tintOverlayView.backgroundColor = tintColor.withAlphaComponent(isDark ? 0.36 : 0.42)
+      } else {
+        tintOverlayView.backgroundColor = isDark
+          ? UIColor(red: 0.14, green: 0.14, blue: 0.16, alpha: 0.36)
+          : UIColor.white.withAlphaComponent(0.44)
+      }
       fallbackBorderLayer.strokeColor = (isDark
         ? UIColor.white.withAlphaComponent(0.18)
         : UIColor.white.withAlphaComponent(0.85)).cgColor

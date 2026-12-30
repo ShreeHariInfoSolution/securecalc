@@ -64,7 +64,9 @@ class CallIslandManager with WidgetsBindingObserver {
       final Map<String, dynamic> activityData = {
         'peerName': callService.peerName,
         'isVideo': callService.callType == CallType.video,
-        'status': callService.state == CallState.active ? 'Call Active' : 'Calling...',
+        'status': callService.isReconnecting
+            ? 'Reconnecting...'
+            : (callService.state == CallState.active ? 'Call Active' : 'Calling...'),
         'startTime': startTimeSeconds,
       };
 

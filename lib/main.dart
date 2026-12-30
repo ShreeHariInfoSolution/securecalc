@@ -5,6 +5,8 @@ import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:image_picker_android/image_picker_android.dart';
+import 'package:image_picker_platform_interface/image_picker_platform_interface.dart';
 
 import 'firebase_options.dart';
 import 'src/app.dart';
@@ -30,6 +32,15 @@ class _MemObserver with WidgetsBindingObserver {
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+
+  // Android-only: enable the Android Photo Picker on Android 15 and below (always enabled on 16+)
+  // so gallery picks open the proper system Photos & Videos picker instead of the file manager.
+  if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+    final imagePickerImplementation = ImagePickerPlatform.instance;
+    if (imagePickerImplementation is ImagePickerAndroid) {
+      imagePickerImplementation.useAndroidPhotoPicker = true;
+    }
+  }
 
   final cache = PaintingBinding.instance.imageCache;
   cache.maximumSize = 60; // number of images

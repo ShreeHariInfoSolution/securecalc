@@ -27,38 +27,41 @@ class SwipeToReply extends StatefulWidget {
 
 class _SwipeToReplyState extends State<SwipeToReply>
     with SingleTickerProviderStateMixin {
-  late AnimationController _animController;
-  late Animation<double> _animOffset;
+  AnimationController? _animController;
+  Animation<double>? _animOffset;
   double _dragOffset = 0.0;
   bool _hasTriggeredHaptic = false;
 
   static const double _threshold = 40.0;
   static const double _maxDrag = 75.0;
 
-  @override
-  void initState() {
-    super.initState();
-    _animController = AnimationController(
+  AnimationController _ensureController() {
+    final existing = _animController;
+    if (existing != null) return existing;
+    final c = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 250),
-    );
-    _animOffset = Tween<double>(begin: 0.0, end: 0.0).animate(
-      CurvedAnimation(parent: _animController, curve: Curves.easeOutCubic),
     )..addListener(() {
-        setState(() {
-          _dragOffset = _animOffset.value;
-        });
+        final anim = _animOffset;
+        if (anim != null) {
+          setState(() {
+            _dragOffset = anim.value;
+          });
+        }
       });
+    _animController = c;
+    return c;
   }
 
   @override
   void dispose() {
-    _animController.dispose();
+    _animController?.dispose();
     super.dispose();
   }
 
   void _onDragUpdate(DragUpdateDetails details) {
     if (!widget.enabled) return;
+    _animController?.stop();
     final delta = details.delta.dx;
     double newOffset = _dragOffset + delta;
 
@@ -78,9 +81,11 @@ class _SwipeToReplyState extends State<SwipeToReply>
       _hasTriggeredHaptic = false;
     }
 
-    setState(() {
-      _dragOffset = newOffset;
-    });
+    if (newOffset != _dragOffset) {
+      setState(() {
+        _dragOffset = newOffset;
+      });
+    }
   }
 
   void _onDragEnd(DragEndDetails details) {
@@ -94,10 +99,12 @@ class _SwipeToReplyState extends State<SwipeToReply>
     }
     _hasTriggeredHaptic = false;
 
+    if (_dragOffset.abs() < 0.01) return;
+    final c = _ensureController();
     _animOffset = Tween<double>(begin: _dragOffset, end: 0.0).animate(
-      CurvedAnimation(parent: _animController, curve: Curves.elasticOut),
+      CurvedAnimation(parent: c, curve: Curves.elasticOut),
     );
-    _animController.forward(from: 0.0);
+    c.forward(from: 0.0);
   }
 
   @override

@@ -13,15 +13,24 @@ class NetworkException implements Exception {
 class ApiException implements Exception {
   final int statusCode;
   final String message;
+  final String? code;
 
   ApiException({
     required this.statusCode,
     required this.message,
+    this.code,
   });
 
   bool get isUnauthorized => statusCode == 401;
   bool get isConflict => statusCode == 409;
   bool get isRateLimited => statusCode == 429;
+  bool get isProRequired =>
+      code == 'PRO_REQUIRED' ||
+      (statusCode == 403 && message.toLowerCase().contains('pro plan'));
+  bool get isReceiptConflict =>
+      code == 'RECEIPT_BELONGS_TO_OTHER_ACCOUNT' || statusCode == 409;
+  bool get isPurchasePending =>
+      code == 'PURCHASE_PENDING' || statusCode == 202;
 
   @override
   String toString() =>

@@ -136,6 +136,12 @@ class KeychainHelper {
       AppDelegate.setupSecurityChannel(with: controller.binaryMessenger)
     }
 
+    if let registrar = self.registrar(forPlugin: "CameraChannelPlugin") {
+      AppDelegate.setupCameraChannel(with: registrar.messenger())
+    } else if let controller = window?.rootViewController as? FlutterViewController {
+      AppDelegate.setupCameraChannel(with: controller.binaryMessenger)
+    }
+
     if let registrar = self.registrar(forPlugin: "LiquidGlassTabBarPlugin") {
       let factory = LiquidGlassTabBarFactory(messenger: registrar.messenger())
       registrar.register(factory, withId: "com.shis.securecalc/liquid_glass_tab_bar")
@@ -160,6 +166,11 @@ class KeychainHelper {
     if let registrar = self.registrar(forPlugin: "LiquidGlassPeekMenuPlugin") {
       let factory = LiquidGlassPeekMenuFactory(messenger: registrar.messenger())
       registrar.register(factory, withId: "com.shis.securecalc/liquid_glass_peek_menu")
+    }
+
+    if let registrar = self.registrar(forPlugin: "LiquidGlassReactionBarPlugin") {
+      let factory = LiquidGlassReactionBarFactory(messenger: registrar.messenger())
+      registrar.register(factory, withId: "com.shis.securecalc/liquid_glass_reaction_bar")
     }
 
     if let registrar = self.registrar(forPlugin: "LiquidGlassComposerShellPlugin") {
@@ -1368,6 +1379,10 @@ class KeychainHelper {
 
   static func setupAudioChannel(with messenger: FlutterBinaryMessenger) {
     AudioRouteManager.shared.attach(messenger: messenger)
+  }
+
+  static func setupCameraChannel(with messenger: FlutterBinaryMessenger) {
+    CameraDeviceHelper.shared.attach(messenger: messenger)
   }
 
   static private func getDeviceModel() -> String {

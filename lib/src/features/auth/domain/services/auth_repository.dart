@@ -18,6 +18,7 @@ abstract class AuthGateway {
   bool get hasLocalPinSetup;
   bool get hasDuressPin;
   String? get cachedPinHash;
+  String? get cachedDuressHash;
   String? get cachedPinSalt;
   String? get authToken;
   String? getLegacyPasscode();
@@ -35,6 +36,7 @@ abstract class AuthGateway {
     String? currentPinHash,
     required String newPinHash,
     required String newPinSalt,
+    String? newDuressPinHash,
   });
   Future<bool> updateDuressPin({
     required String currentPinHash,
@@ -64,6 +66,9 @@ class DefaultAuthGateway implements AuthGateway {
 
   @override
   String? get cachedPinHash => SecureStorageService.instance.pinHash;
+
+  @override
+  String? get cachedDuressHash => SecureStorageService.instance.duressPinHash;
 
   @override
   String? get cachedPinSalt => SecureStorageService.instance.pinSalt;
@@ -104,11 +109,13 @@ class DefaultAuthGateway implements AuthGateway {
     String? currentPinHash,
     required String newPinHash,
     required String newPinSalt,
+    String? newDuressPinHash,
   }) =>
       ServerApiService.instance.updatePin(
         currentPinHash: currentPinHash,
         newPinHash: newPinHash,
         newPinSalt: newPinSalt,
+        newDuressPinHash: newDuressPinHash,
       );
 
   @override
@@ -200,7 +207,7 @@ class AuthRepository {
       );
       if (!updated) return;
 
-      String? duressHash;
+      String? duressHash = PinHashService.defaultEmptyHash(pinHash, salt);
       final legacyDuress = _gateway.getLegacyDuressPasscode()?.trim();
       if (legacyDuress != null &&
           legacyDuress.isNotEmpty &&
@@ -239,6 +246,12 @@ class AuthRepository {
 
     // Fast path: local pin_hash exists -> direct to Calculator, ZERO API calls
     if (_gateway.hasLocalPinSetup) {
+      if (!_gateway.hasDuressPin) {
+        final hash = PinHashService.defaultEmptyHash(
+          _gateway.cachedPinHash!, _gateway.cachedPinSalt!,
+        );
+        if (hash != null) await _gateway.saveDuressPinHash(hash);
+      }
       debugPrint(
         '[PIN_DEBUG][AuthRepository] resolveLaunchState: fast-path -> calculator '
         '(pinHashLen=${_gateway.cachedPinHash?.length ?? 0}, pinSaltLen=${_gateway.cachedPinSalt?.length ?? 0})',
@@ -296,7 +309,8 @@ class AuthRepository {
       await _gateway.savePinCredentials(
         pinHash: check.pinHash!,
         pinSalt: check.pinSalt!,
-        duressPinHash: check.duressPinHash,
+        duressPinHash: check.duressPinHash ??
+            PinHashService.defaultEmptyHash(check.pinHash!, check.pinSalt!),
       );
       if (check.token != null && check.token!.isNotEmpty) {
         await _gateway.saveSession(
@@ -328,7 +342,11 @@ class AuthRepository {
     required PinSetupMode mode,
   }) async {
     final salt = PinHashService.generateSalt();
+    if (pin == PinHashService.defaultEmptyPin) {
+      throw Exception('4321 is reserved for the fake PIN that opens an empty chat list.');
+    }
     final pinHash = PinHashService.hashPin(pin, salt);
+    final emptyHash = PinHashService.defaultEmptyHash(pinHash, salt);
     debugPrint(
       '[PIN_DEBUG][AuthRepository] completePinSetup: mode=$mode, '
       'pinLen=${pin.length}, saltLen=${salt.length}, hashLen=${pinHash.length}',
@@ -342,7 +360,7 @@ class AuthRepository {
           pinHash: pinHash,
           pinSalt: salt,
         );
-        await _gateway.savePinCredentials(pinHash: pinHash, pinSalt: salt);
+        await _gateway.savePinCredentials(pinHash: pinHash, pinSalt: salt, duressPinHash: emptyHash);
         await _gateway.setHasConsented(true);
         await _gateway.clearLegacyPasscodes();
         debugPrint(
@@ -369,7 +387,7 @@ class AuthRepository {
         newPinHash: pinHash,
         newPinSalt: salt,
       );
-      await _gateway.savePinCredentials(pinHash: pinHash, pinSalt: salt);
+      await _gateway.savePinCredentials(pinHash: pinHash, pinSalt: salt, duressPinHash: emptyHash);
       await _gateway.setHasConsented(true);
       await _gateway.clearLegacyPasscodes();
       debugPrint(
@@ -381,8 +399,7 @@ class AuthRepository {
   }
 
   /// Changes the real Vault PIN. Updates local secure storage ONLY after 200 OK.
-  /// If [currentDuressPin] is supplied (recommended whenever a duress PIN exists),
-  /// automatically re-hashes it with the new salt and syncs `PUT /auth/duress-pin`.
+  /// Custom empty passcodes must be re-entered to rotate both hashes together.
   Future<void> changePin({
     required String currentPin,
     required String newPin,
@@ -406,39 +423,31 @@ class AuthRepository {
       throw Exception('New passcode must be different from current passcode.');
     }
 
-    if (currentDuressPin != null &&
-        currentDuressPin.isNotEmpty &&
-        currentDuressPin == newPin) {
-      throw Exception('New passcode cannot be the same as your decoy passcode.');
+    if (newPin == PinHashService.defaultEmptyPin) {
+      throw Exception('4321 is reserved for the fake PIN that opens an empty chat list.');
     }
-
-    // Also prevent setting real PIN equal to existing duress PIN if known
-    if (_gateway.hasDuressPin &&
-        PinHashService.verifyPin(
-          newPin,
-          expectedHash: SecureStorageService.instance.duressPinHash,
-          salt: storedSalt,
-        )) {
-      throw Exception('New passcode cannot match your current decoy passcode.');
+    final existing = _gateway.cachedDuressHash;
+    final isDefault = existing == null || PinHashService.verifyPin(
+      PinHashService.defaultEmptyPin, expectedHash: existing, salt: storedSalt,
+    );
+    final emptyPin = isDefault ? PinHashService.defaultEmptyPin : currentDuressPin;
+    if (emptyPin == null || emptyPin.isEmpty || (!isDefault &&
+        !PinHashService.verifyPin(emptyPin, expectedHash: existing, salt: storedSalt))) {
+      throw Exception('Enter your current fake PIN.');
+    }
+    if (emptyPin == newPin) {
+      throw Exception('The vault passcodes must be different.');
     }
 
     final newSalt = PinHashService.generateSalt();
     final newHash = PinHashService.hashPin(newPin, newSalt);
-
+    final newDuressHash = PinHashService.hashPin(emptyPin, newSalt);
     await _gateway.updatePin(
       currentPinHash: storedHash,
       newPinHash: newHash,
       newPinSalt: newSalt,
+      newDuressPinHash: newDuressHash,
     );
-
-    String? newDuressHash;
-    if (currentDuressPin != null && currentDuressPin.isNotEmpty) {
-      newDuressHash = PinHashService.hashPin(currentDuressPin, newSalt);
-      await _gateway.updateDuressPin(
-        currentPinHash: newHash,
-        duressPinHash: newDuressHash,
-      );
-    }
 
     await _gateway.savePinCredentials(
       pinHash: newHash,
@@ -467,7 +476,7 @@ class AuthRepository {
     }
 
     if (newDuressPin == currentRealPin) {
-      throw Exception('Decoy passcode cannot be the same as your real passcode.');
+      throw Exception('Fake PIN cannot be the same as your real passcode.');
     }
 
     final duressHash = PinHashService.hashPin(newDuressPin, storedSalt);

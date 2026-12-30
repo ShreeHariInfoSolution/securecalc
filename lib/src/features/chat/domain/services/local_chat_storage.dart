@@ -423,6 +423,7 @@ class LocalChatStorage {
 
         final rawContent = m['content'] as String? ?? '';
         final extractedBundle = extractBundleMarker(rawContent);
+        final extractedAspect = extractMediaAspect(rawContent);
         final cleanContent = stripFwdMarker(cleanMessageContentString(rawContent));
 
         final msg = ChatMessage(
@@ -463,12 +464,15 @@ class LocalChatStorage {
               : null,
           reaction: normalizeChatReaction(m['reaction']),
           replyToId: int.tryParse(m['replyToId']?.toString() ?? ''),
+          replySender: m['replySender'] as String?,
+          replyPreview: m['replyPreview'] as String?,
           msgType: m['msgType'] as String?,
           callId: m['callId'] as int?,
           callType: m['callType'] as String?,
           callStatus: m['callStatus'] as String?,
           callDuration: m['callDuration'] as int?,
           bundleId: (m['bundleId'] as String?) ?? extractedBundle,
+          mediaAspectRatio: (m['mediaAspectRatio'] as num?)?.toDouble() ?? extractedAspect,
         );
         if (!isMessageExpired(
           msg,
@@ -656,13 +660,34 @@ class LocalChatStorage {
     final isNewMessage = existingIdx < 0;
     if (existingIdx >= 0) {
       final existing = messages[existingIdx];
-      final isTextMsg = message.type == 'text' || message.type == 'text/plain';
+      final hasMediaPayload =
+          (message.mediaUrl != null && message.mediaUrl!.trim().isNotEmpty) ||
+          (message.fileName != null && message.fileName!.trim().isNotEmpty);
+      final isTextMsg = message.type == 'text' ||
+          (message.type == 'text/plain' && !hasMediaPayload);
       final merged = existing.mergeOneWay(message);
       messages[existingIdx] = isTextMsg
           ? merged.copyWith(mediaUrl: null)
           : merged;
     } else {
-      messages.add(message);
+      var toAdd = message;
+      if (toAdd.replyToId != null &&
+          (toAdd.replyPreview == null || toAdd.replyPreview!.isEmpty)) {
+        final target = messages.cast<ChatMessage?>().firstWhere(
+              (m) => m?.id == toAdd.replyToId.toString(),
+              orElse: () => null,
+            );
+        if (target != null) {
+          toAdd = toAdd.copyWith(
+            replySender: toAdd.replySender ??
+                (target.senderId == 'user' ? 'You' : peerName),
+            replyPreview: target.isDeleted
+                ? 'This message was deleted'
+                : target.previewText,
+          );
+        }
+      }
+      messages.add(toAdd);
     }
     messages.sort((a, b) => a.timestamp.compareTo(b.timestamp));
     final latestMessage = messages.last;
@@ -1043,6 +1068,19 @@ class LocalChatStorage {
       conversations[index] = existing.copyWith(
         isArchived: !existing.isArchived,
       );
+      _persistConversations(conversations);
+    }
+  }
+
+  Future<void> setConversationArchived(String chatId, bool archived) async {
+    final epoch = _accountEpoch;
+    final conversations = await _currentConversations();
+    if (epoch != _accountEpoch) return;
+    final index = conversations.indexWhere((c) => c.id == chatId);
+    if (index >= 0) {
+      final existing = conversations[index];
+      if (existing.isArchived == archived) return;
+      conversations[index] = existing.copyWith(isArchived: archived);
       _persistConversations(conversations);
     }
   }

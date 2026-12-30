@@ -30,10 +30,8 @@ class AppInviteConfig {
   static const String androidPlayStoreUrl =
       'https://play.google.com/store/apps/details?id=com.shis.securecalc';
 
-  // TODO: move both links to remote config so you can change them
-  // without shipping an app update (TestFlight links can expire).
-  static const String iosTestFlightUrl =
-      'https://testflight.apple.com/join/jQ7MJ6fh';
+  static const String iosAppStoreUrl =
+      'https://apps.apple.com/in/app/calnox/id6820534656';
 
   /// One fixed look. No theme picker.
   static const InviteCardTheme defaultTheme = InviteCardTheme(
@@ -70,7 +68,7 @@ $appTagline.
 Android (Google Play):
 $androidPlayStoreUrl
 
-iOS (TestFlight Beta):
-$iosTestFlightUrl''';
+iOS (App Store):
+$iosAppStoreUrl''';
   }
 }

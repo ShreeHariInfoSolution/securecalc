@@ -1,13 +1,94 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../../../core/config/app_preferences.dart';
+import '../../../../core/config/shared_chat_theme.dart';
 import '../../../../core/theme/app_theme.dart';
 import '../../domain/entities/chat_conversation.dart';
 import '../../domain/entities/chat_message.dart';
+import '../../domain/services/chat_media_downloader.dart';
 import '../../domain/services/server_api_service.dart';
 import 'chat_bubble.dart';
+import '../../../../core/widgets/typing_dots.dart';
 import 'chat_typing_indicator.dart';
 import 'swipe_to_reply.dart';
+
+class ChatScrollViewportTracker {
+  final Map<State, int> _mounted = <State, int>{};
+
+  /// The mounted row states, keyed to their list index. Used to measure which
+  /// row is actually visible at the top of the viewport (rows in the cache
+  /// extent are mounted but off-screen).
+  Map<State, int> get mounted => Map.unmodifiable(_mounted);
+
+  /// Zero-allocation read-only iteration over mounted entries for scroll listeners.
+  Iterable<MapEntry<State, int>> get entries => _mounted.entries;
+  bool get isEmpty => _mounted.isEmpty;
+
+  int? get minIndex {
+    if (_mounted.isEmpty) return null;
+    var minVal = _mounted.values.first;
+    for (final v in _mounted.values) {
+      if (v < minVal) minVal = v;
+    }
+    return minVal;
+  }
+
+  int? get maxIndex {
+    if (_mounted.isEmpty) return null;
+    var maxVal = _mounted.values.first;
+    for (final v in _mounted.values) {
+      if (v > maxVal) maxVal = v;
+    }
+    return maxVal;
+  }
+
+  void setIndex(State state, int index) => _mounted[state] = index;
+  void remove(State state) => _mounted.remove(state);
+}
+
+class _IndexMountTracker extends StatefulWidget {
+  final ChatScrollViewportTracker tracker;
+  final int index;
+  final Widget child;
+
+  const _IndexMountTracker({
+    super.key,
+    required this.tracker,
+    required this.index,
+    required this.child,
+  });
+
+  @override
+  State<_IndexMountTracker> createState() => _IndexMountTrackerState();
+}
+
+class _IndexMountTrackerState extends State<_IndexMountTracker> {
+  @override
+  void initState() {
+    super.initState();
+    widget.tracker.setIndex(this, widget.index);
+  }
+
+  @override
+  void didUpdateWidget(covariant _IndexMountTracker oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.tracker != widget.tracker) {
+      oldWidget.tracker.remove(this);
+    }
+    widget.tracker.setIndex(this, widget.index);
+  }
+
+  @override
+  void dispose() {
+    widget.tracker.remove(this);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
+}
 
 class ChatMessageList extends StatefulWidget {
   final List<ChatMessage> messages;
@@ -15,6 +96,7 @@ class ChatMessageList extends StatefulWidget {
   final bool isLoadingMore;
   final bool isPeerTyping;
   final bool showJumpToLatest;
+  final ValueListenable<bool>? showJumpToLatestListenable;
   final int newMessagesWhileAway;
   final String? historyError;
   final ScrollController scrollController;
@@ -30,6 +112,9 @@ class ChatMessageList extends StatefulWidget {
   final Future<bool> Function(ChatMessage)? onToggleStarMessage;
   final ValueChanged<ChatMessage>? onDeleteMessage;
   final Function(int)? onTapReply;
+  /// Lazily fetches a quoted message (old image etc.) so reply thumbnails
+  /// resolve even when the target isn't in the loaded window.
+  final Future<ChatMessage?> Function(int replyToId)? onResolveReplyTarget;
   final String? highlightedMessageId;
   final String? searchQuery;
   final Set<String> decryptingMessageIds;
@@ -50,7 +135,12 @@ class ChatMessageList extends StatefulWidget {
   final double? bottomInset;
   final String? scrollTargetId;
   final GlobalKey? scrollTargetKey;
+  final ChatScrollViewportTracker? scrollViewportTracker;
   final String? hiddenMessageId;
+  /// Owned by the chat page. Updated continuously with the date of the
+  /// top-most visible message so a WhatsApp-style sticky date chip can follow
+  /// the scroll. Null tolerates older screens that don't use the chip.
+  final ValueNotifier<DateTime?>? pinnedDate;
 
   const ChatMessageList({
     super.key,
@@ -60,6 +150,7 @@ class ChatMessageList extends StatefulWidget {
     required this.isLoadingMore,
     required this.isPeerTyping,
     required this.showJumpToLatest,
+    this.showJumpToLatestListenable,
     required this.newMessagesWhileAway,
     required this.historyError,
     required this.scrollController,
@@ -75,6 +166,7 @@ class ChatMessageList extends StatefulWidget {
     this.onToggleStarMessage,
     this.onDeleteMessage,
     this.onTapReply,
+    this.onResolveReplyTarget,
     this.highlightedMessageId,
     this.searchQuery,
     this.decryptingMessageIds = const <String>{},
@@ -95,6 +187,8 @@ class ChatMessageList extends StatefulWidget {
     this.bottomInset,
     this.scrollTargetId,
     this.scrollTargetKey,
+    this.scrollViewportTracker,
+    this.pinnedDate,
   });
 
   @override
@@ -107,9 +201,135 @@ class _ChatMessageListState extends State<ChatMessageList> {
 
   String _keyOf(ChatMessage m) => _keyAlias[m.id] ?? m.id;
 
+  // Track when we last emitted a pinned date so we don't spam the notifier.
+  DateTime? _lastPinnedEmitted;
+  double _lastPinnedScrollOffset = -1;
+  int _lastPinnedScanMs = 0;
+  bool _pinnedDateUpdateScheduled = false;
+  List<ChatMessage>? _cachedMessagesRef;
+  int _cachedMessagesLen = -1;
+  Map<String, ChatMessage> _cachedMessagesById = const <String, ChatMessage>{};
+  int _cachedLatestOutgoingIndex = -1;
+
+  void _ensureMessageIndexCache() {
+    if (identical(widget.messages, _cachedMessagesRef) &&
+        widget.messages.length == _cachedMessagesLen) {
+      return;
+    }
+    _cachedMessagesRef = widget.messages;
+    _cachedMessagesLen = widget.messages.length;
+    _cachedMessagesById = {
+      for (final message in widget.messages) message.id: message,
+    };
+    var latest = -1;
+    for (var i = widget.messages.length - 1; i >= 0; i--) {
+      final m = widget.messages[i];
+      if (m.senderId == 'user' && !m.isDeleted && !m.isSystemMessage) {
+        latest = i;
+        break;
+      }
+    }
+    _cachedLatestOutgoingIndex = latest;
+  }
+
+  void _onScrollForPinnedDate() {
+    if (widget.pinnedDate == null || widget.messages.isEmpty) return;
+    if (!widget.scrollController.hasClients) return;
+    final offset = widget.scrollController.position.pixels;
+    if (_lastPinnedScrollOffset >= 0 &&
+        (offset - _lastPinnedScrollOffset).abs() < 24.0) {
+      return;
+    }
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (nowMs - _lastPinnedScanMs < 100) return;
+    _lastPinnedScanMs = nowMs;
+    _schedulePinnedDateUpdate();
+  }
+
+  void _schedulePinnedDateUpdate({bool force = false}) {
+    if (widget.pinnedDate == null || widget.messages.isEmpty) return;
+    if (force) _lastPinnedScrollOffset = -1;
+    if (_pinnedDateUpdateScheduled) return;
+    _pinnedDateUpdateScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _pinnedDateUpdateScheduled = false;
+      if (mounted) _updatePinnedDate();
+    });
+  }
+
+  /// Pushes the date of the top-most *visible* message (WhatsApp-style sticky
+  /// date) into the owned [ChatMessageList.pinnedDate] notifier. It measures the
+  /// rows that actually intersect the viewport instead of trusting the mounted
+  /// cache (which includes 400px of off-screen rows), so the header matches the
+  /// messages the user is really looking at.
+  void _updatePinnedDate() {
+    final target = widget.pinnedDate;
+    if (target == null || widget.messages.isEmpty) return;
+    final tracker = widget.scrollViewportTracker;
+    if (tracker == null || tracker.isEmpty) return;
+
+    if (widget.scrollController.hasClients) {
+      _lastPinnedScrollOffset = widget.scrollController.position.pixels;
+    }
+
+    // Resolve the ListView's viewport render box from any mounted row so we
+    // only count rows that are actually on screen (rows in the cache extent are
+    // mounted but off-screen and must be ignored).
+    BuildContext? anchorCtx;
+    for (final entry in tracker.entries) {
+      if (entry.key.context.mounted) {
+        anchorCtx = entry.key.context;
+        break;
+      }
+    }
+    if (anchorCtx == null) return;
+    final scrollableState = Scrollable.maybeOf(anchorCtx);
+    final scrollableRender = scrollableState?.context.findRenderObject();
+    if (scrollableRender is! RenderBox || !scrollableRender.hasSize) return;
+    final viewportTopGlobal = scrollableRender.localToGlobal(Offset.zero).dy;
+    final viewportHeight = scrollableRender.size.height;
+
+    int? topIndex;
+    for (final entry in tracker.entries) {
+      final ctx = entry.key.context;
+      if (!ctx.mounted) continue;
+      final ro = ctx.findRenderObject();
+      if (ro is! RenderBox || !ro.hasSize) continue;
+      final globalTop = ro.localToGlobal(Offset.zero).dy;
+      final globalBottom = globalTop + ro.size.height;
+      // Skip rows fully above the visible viewport.
+      if (globalBottom <= viewportTopGlobal + 1) continue;
+      // Skip rows fully below the visible viewport.
+      if (globalTop >= viewportTopGlobal + viewportHeight - 1) continue;
+      // Reverse list => smaller index is the older/topmost message.
+      final index = entry.value;
+      if (topIndex == null || index < topIndex) topIndex = index;
+    }
+
+    if (topIndex == null ||
+        topIndex < 0 ||
+        topIndex >= widget.messages.length) {
+      return;
+    }
+    final date = widget.messages[topIndex].timestamp;
+    final prev = _lastPinnedEmitted;
+    if (prev == null || !BubbleGrouping.sameLocalDay(prev, date)) {
+      _lastPinnedEmitted = date;
+      target.value = date;
+    }
+  }
+
   @override
   void initState() {
     super.initState();
+    widget.scrollController.addListener(_onScrollForPinnedDate);
+    _schedulePinnedDateUpdate(force: true);
+  }
+
+  @override
+  void dispose() {
+    widget.scrollController.removeListener(_onScrollForPinnedDate);
+    super.dispose();
   }
 
   bool _isLocalId(String id) =>
@@ -118,7 +338,21 @@ class _ChatMessageListState extends State<ChatMessageList> {
   @override
   void didUpdateWidget(ChatMessageList oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.scrollController != widget.scrollController) {
+      oldWidget.scrollController.removeListener(_onScrollForPinnedDate);
+      widget.scrollController.addListener(_onScrollForPinnedDate);
+    }
     final oldMsgs = oldWidget.messages, newMsgs = widget.messages;
+    final messagesChanged = oldMsgs.length != newMsgs.length ||
+        (oldMsgs.isNotEmpty &&
+            newMsgs.isNotEmpty &&
+            (oldMsgs.first.id != newMsgs.first.id ||
+                oldMsgs.last.id != newMsgs.last.id));
+    if (messagesChanged ||
+        oldWidget.scrollController != widget.scrollController) {
+      // New messages / pagination changed the visible range — refresh the date.
+      _schedulePinnedDateUpdate(force: true);
+    }
     if (oldMsgs.isEmpty || newMsgs.isEmpty) return;
 
     final oldIds = {for (final m in oldMsgs) m.id};
@@ -164,32 +398,6 @@ class _ChatMessageListState extends State<ChatMessageList> {
     }
   }
 
-  bool _sameDay(DateTime first, DateTime second) =>
-      first.year == second.year &&
-          first.month == second.month &&
-          first.day == second.day;
-
-  String _dateLabel(DateTime date) {
-    final now = DateTime.now();
-    final day = DateTime(date.year, date.month, date.day);
-    final today = DateTime(now.year, now.month, now.day);
-    final hour24 = date.hour;
-    final hour = hour24 > 12 ? hour24 - 12 : (hour24 == 0 ? 12 : hour24);
-    final min = date.minute.toString().padLeft(2, '0');
-    final period = hour24 >= 12 ? 'PM' : 'AM';
-    final timeStr = '$hour:$min $period';
-
-    if (day == today) return 'Today at $timeStr';
-    if (day == today.subtract(const Duration(days: 1))) {
-      return 'Yesterday at $timeStr';
-    }
-    const months = [
-      'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
-      'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
-    ];
-    return '${date.day} ${months[date.month - 1]} ${date.year} at $timeStr';
-  }
-
   bool _isFirstUnreadPeerMessage(int targetIndex) {
     if (widget.initialUnreadCount <= 0 ||
         targetIndex < 0 ||
@@ -219,9 +427,12 @@ class _ChatMessageListState extends State<ChatMessageList> {
   bool _isMediaMessage(ChatMessage msg) {
     if (msg.isDeleted || msg.isCallMessage) return false;
     final type = msg.type.toLowerCase().trim();
-    if (type.contains('gif') || type == 'sticker') return false;
     final url = (msg.mediaUrl ?? '').toLowerCase().trim();
     final name = (msg.fileName ?? '').toLowerCase().trim();
+    if (type == 'sticker' ||
+        ChatMediaDownloader.isGif(type: type, name: name, url: url)) {
+      return false;
+    }
 
     final isImage = type.contains('image') ||
         type == 'photo' ||
@@ -358,24 +569,47 @@ class _ChatMessageListState extends State<ChatMessageList> {
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    // Adaptive date-pill colors derived from the active chat theme / wallpaper.
+    final chatTheme = SharedChatThemes.active.read(widget.conversation.id);
+    final datePillBg = TimeHeader.pillBackground(isDark, theme: chatTheme);
+    final datePillFg = TimeHeader.pillForeground(isDark, theme: chatTheme);
 
     if (widget.isLoadingMessages && widget.messages.isEmpty) {
-      return const Center(child: CircularProgressIndicator());
+      return Center(
+        child: Semantics(
+          label: 'Loading messages',
+          liveRegion: true,
+          child: TweenAnimationBuilder<double>(
+            duration: const Duration(milliseconds: 260),
+            curve: Curves.easeOutBack,
+            tween: Tween(begin: .8, end: 1),
+            builder: (_, scale, child) => Transform.scale(scale: scale, child: child),
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: isDark ? AppTheme.darkBubbleOther : AppTheme.lightBubbleOther,
+                borderRadius: const BorderRadius.all(Radius.circular(22))
+                    .copyWith(bottomLeft: const Radius.circular(5)),
+                boxShadow: const [BoxShadow(color: Color(0x18000000), blurRadius: 12, offset: Offset(0, 4))],
+              ),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(18, 18, 18, 14),
+                child: MediaQuery.disableAnimationsOf(context)
+                    ? const Icon(Icons.more_horiz_rounded)
+                    : const TypingDots(dotSize: 7),
+              ),
+            ),
+          ),
+        ),
+      );
     }
 
     if (widget.messages.isEmpty) {
       return _buildEmptyHistory(isDark);
     }
 
-    final messagesById = {for (final message in widget.messages) message.id: message};
-    int latestOutgoingIndex = -1;
-    for (var i = widget.messages.length - 1; i >= 0; i--) {
-      final m = widget.messages[i];
-      if (m.senderId == 'user' && !m.isDeleted && !m.isSystemMessage) {
-        latestOutgoingIndex = i;
-        break;
-      }
-    }
+    _ensureMessageIndexCache();
+    final messagesById = _cachedMessagesById;
+    final latestOutgoingIndex = _cachedLatestOutgoingIndex;
 
     final topInset = widget.topInset ?? (MediaQuery.paddingOf(context).top + 68.0);
     final bottomInset = widget.bottomInset ?? (MediaQuery.paddingOf(context).bottom + 58.0);
@@ -383,20 +617,30 @@ class _ChatMessageListState extends State<ChatMessageList> {
     return Stack(
       children: [
         GestureDetector(
-          onTap: () => FocusScope.of(context).unfocus(),
+          onTap: () {
+            if (!mounted) return;
+            FocusManager.instance.primaryFocus?.unfocus();
+          },
           behavior: HitTestBehavior.translucent,
-          child: ListView.builder(
-            controller: widget.scrollController,
-            keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-            reverse: true,
-            addAutomaticKeepAlives: false,
-            addRepaintBoundaries: false,
-            cacheExtent: 400.0,
-            padding: EdgeInsets.fromLTRB(0, topInset, 0, bottomInset),
-            itemCount: widget.messages.length +
-                (widget.isPeerTyping ? 1 : 0) +
-                (widget.isLoadingMore ? 1 : 0),
-            itemBuilder: (context, index) {
+          child: ListenableBuilder(
+            listenable: Listenable.merge([
+              AppPreferences.chatBubbleColorNotifier,
+              AppPreferences.chatWallpaperNotifier,
+              SharedChatThemes.active.listen(widget.conversation.id),
+            ]),
+            builder: (context, _) {
+              return ListView.builder(
+                controller: widget.scrollController,
+                keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+                reverse: true,
+                addAutomaticKeepAlives: false,
+                addRepaintBoundaries: true,
+                cacheExtent: 400.0,
+                padding: EdgeInsets.fromLTRB(0, topInset, 0, bottomInset),
+                itemCount: widget.messages.length +
+                    (widget.isPeerTyping ? 1 : 0) +
+                    (widget.isLoadingMore ? 1 : 0),
+                itemBuilder: (context, index) {
               if (widget.isPeerTyping) {
                 if (index == 0) {
                   return RepaintBoundary(
@@ -439,11 +683,13 @@ class _ChatMessageListState extends State<ChatMessageList> {
               }
 
               final showUnreadBanner = _isFirstUnreadPeerMessage(messageIndex);
-              final showDateHeader = messageIndex == 0 ||
-                  !_sameDay(
-                    widget.messages[messageIndex - 1].timestamp,
-                    msg.timestamp,
-                  );
+              final prevMsg = messageIndex > 0
+                  ? widget.messages[messageIndex - 1]
+                  : null;
+              final showDateHeader = TimeHeader.shouldShow(
+                prevMsg?.timestamp,
+                msg.timestamp,
+              );
 
               if (msg.isSystemMessage) {
                 Widget sysPill = Padding(
@@ -489,15 +735,17 @@ class _ChatMessageListState extends State<ChatMessageList> {
                   key: ValueKey(msgKey),
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    if (showDateHeader) DateLabel(_dateLabel(msg.timestamp)),
+                    if (showDateHeader)
+                      TimeHeader(
+                        timestamp: msg.timestamp,
+                        pillColor: datePillBg,
+                        foregroundColor: datePillFg,
+                      ),
                     sysPill,
                   ],
                 );
               }
 
-              final prevMsg = messageIndex > 0
-                  ? widget.messages[messageIndex - 1]
-                  : null;
               final previousSender =
                   (prevMsg != null && !prevMsg.isSystemMessage)
                       ? prevMsg.senderId
@@ -511,16 +759,47 @@ class _ChatMessageListState extends State<ChatMessageList> {
                   ? null
                   : messagesById[msg.replyToId.toString()];
 
+              final resolvedReplySender = repliedMessage != null
+                  ? (repliedMessage.senderId == 'user'
+                      ? 'You'
+                      : widget.conversation.isGroup
+                          ? (widget.groupMemberNames[
+                                  int.tryParse(repliedMessage.senderId)] ??
+                              'Member')
+                          : widget.chatName)
+                  : (msg.replySender != null &&
+                          msg.replySender!.trim().isNotEmpty
+                      ? msg.replySender
+                      : (msg.replyToId != null ? 'Replied message' : null));
+
+              final resolvedReplyText = repliedMessage != null
+                  ? (repliedMessage.isDeleted
+                      ? 'This message was deleted'
+                      : repliedMessage.previewText)
+                  : (msg.replyPreview != null &&
+                          msg.replyPreview!.trim().isNotEmpty
+                      ? msg.replyPreview
+                      : (msg.replyToId != null
+                          ? 'Tap to view original message'
+                          : null));
+
+              final matchesScrollTarget = widget.scrollTargetId != null &&
+                  (msg.id == widget.scrollTargetId ||
+                      (groupedImages?.any((g) => g.id == widget.scrollTargetId) ??
+                          false));
+
+              final matchesHighlight = widget.highlightedMessageId != null &&
+                  (msg.id == widget.highlightedMessageId ||
+                      (groupedImages?.any(
+                              (g) => g.id == widget.highlightedMessageId) ??
+                          false));
+
               final lastIdx = messageIndex + ((groupedImages?.length ?? 1) - 1);
-              final lastMsg = widget.messages[lastIdx];
-              final isLastInGroup = lastIdx == widget.messages.length - 1 ||
-                  widget.messages[lastIdx + 1].senderId != msg.senderId ||
-                  widget.messages[lastIdx + 1].timestamp
-                      .difference(lastMsg.timestamp)
-                      .inMinutes
-                      .abs() >
-                      5 ||
-                  widget.messages[lastIdx + 1].hasMedia;
+              final groupPos = BubbleGrouping.positionForRange(
+                widget.messages,
+                messageIndex,
+                lastIdx,
+              );
 
               Widget bubbleContent = SwipeToReply(
                 key: ValueKey('swipe_$msgKey'),
@@ -551,15 +830,15 @@ class _ChatMessageListState extends State<ChatMessageList> {
                               widget.onShowMessageActions(msg, globalPos, size, reactionsOnly: false);
                             }
                           : null,
-                      child: Opacity(
-                        opacity: widget.hiddenMessageId == msg.id ? 0.0 : 1.0,
-                        child: RepaintBoundary(
-                          child: BouncyMessageEntryAnimation(
+                      child: Builder(
+                        builder: (_) {
+                          final entry = BouncyMessageEntryAnimation(
                             key: ValueKey('anim_$msgKey'),
                             isMe: msg.senderId == 'user',
                             animate: shouldAnimate,
                             child: ChatBubble(
                               key: ValueKey('bubble_$msgKey'),
+                              listenTheme: false,
                               id: msg.id,
                               sourceMessage: msg,
                               onReplyToMessage: widget.onBeginReply,
@@ -590,27 +869,19 @@ class _ChatMessageListState extends State<ChatMessageList> {
                                       g.id ==
                                           widget.messages[latestOutgoingIndex]
                                               .id)),
-                              showTail: isLastInGroup,
+                              showTail: groupPos.showTail,
+                              groupPosition: groupPos,
                               groupedImages: groupedImages,
                               senderName: showGroupSender && senderId != null
                                   ? widget.groupMemberNames[senderId] ?? 'Member'
                                   : null,
                               replyToId: msg.replyToId,
                               repliedMessage: repliedMessage,
-                              replySender: repliedMessage == null
-                                  ? null
-                                  : repliedMessage.senderId == 'user'
-                                  ? 'You'
-                                  : widget.conversation.isGroup
-                                  ? widget.groupMemberNames[int.tryParse(
-                                repliedMessage.senderId,
-                              )] ??
-                                  'Member'
-                                  : widget.chatName,
-                              replyText: repliedMessage?.previewText,
+                              replySender: resolvedReplySender,
+                              replyText: resolvedReplyText,
                               onTapReply: widget.onTapReply,
-                              isHighlighted:
-                              widget.highlightedMessageId == msg.id,
+                              onResolveReplyTarget: widget.onResolveReplyTarget,
+                              isHighlighted: matchesHighlight,
                               searchQuery: widget.searchQuery,
                               isForwarded: msg.isForwarded,
                               isSelectionMode: widget.isSelectionMode,
@@ -637,24 +908,25 @@ class _ChatMessageListState extends State<ChatMessageList> {
                                   : null,
                               failedErrorText: widget.failedErrorBuilder?.call(msg),
                             ),
-                          ),
-                        ),
+                          );
+                          return widget.hiddenMessageId == msg.id
+                              ? Opacity(opacity: 0.0, child: entry)
+                              : entry;
+                        },
                       ),
                     );
                   },
                 ),
               );
 
-              if (widget.scrollTargetId != null &&
-                  msg.id == widget.scrollTargetId &&
-                  widget.scrollTargetKey != null) {
+              if (matchesScrollTarget && widget.scrollTargetKey != null) {
                 bubbleContent = KeyedSubtree(
                   key: widget.scrollTargetKey,
                   child: bubbleContent,
                 );
               }
 
-              return Column(
+              final row = Column(
                 key: ValueKey(msgKey),
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
@@ -685,88 +957,84 @@ class _ChatMessageListState extends State<ChatMessageList> {
                         ),
                       ),
                     ),
-                  if (showDateHeader) DateLabel(_dateLabel(msg.timestamp)),
+                  if (showDateHeader)
+                    TimeHeader(
+                      timestamp: msg.timestamp,
+                      pillColor: datePillBg,
+                      foregroundColor: datePillFg,
+                    ),
                   bubbleContent,
                 ],
               );
+
+              return widget.scrollViewportTracker != null
+                  ? _IndexMountTracker(
+                      key: ValueKey('idx_$msgKey'),
+                      tracker: widget.scrollViewportTracker!,
+                      index: messageIndex,
+                      child: row,
+                    )
+                  : row;
             },
-          ),
-        ),
+          );
+        },
+      ),
+    ),
         if (widget.showJumpToLatest)
-          Positioned(
-            right: 14,
-            bottom: (widget.bottomInset ?? MediaQuery.paddingOf(context).bottom + 58.0) + 6,
-            child: Material(
-              color: isDark ? AppTheme.darkSurface : Colors.white,
-              elevation: 4,
-              shape: const CircleBorder(),
-              child: Stack(
-                clipBehavior: Clip.none,
-                children: [
-                  IconButton(
-                    onPressed: widget.onJumpToLatest,
-                    tooltip: 'Jump to latest',
-                    icon: const Icon(Icons.keyboard_arrow_down_rounded),
-                    color: AppTheme.primaryColor,
-                  ),
-                  if (widget.newMessagesWhileAway > 0)
-                    Positioned(
-                      right: -2,
-                      top: -2,
-                      child: Container(
-                        padding: const EdgeInsets.all(4),
-                        decoration: const BoxDecoration(
-                          color: AppTheme.primaryColor,
-                          shape: BoxShape.circle,
-                        ),
-                        child: Text(
-                          '${widget.newMessagesWhileAway}',
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 10,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-            ),
-          ),
+          _buildJumpToLatestPositioned(context, isDark),
       ],
     );
   }
-}
 
-class DateLabel extends StatelessWidget {
-  final String text;
-
-  const DateLabel(this.text, {super.key});
-
-  @override
-  Widget build(BuildContext context) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 12),
-      child: Center(
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-          decoration: BoxDecoration(
-            color: isDark
-                ? Colors.white.withValues(alpha: 0.1)
-                : Colors.black.withValues(alpha: 0.05),
-            borderRadius: BorderRadius.circular(10),
-          ),
-          child: Text(
-            text,
-            style: TextStyle(
-              fontSize: 11,
-              fontWeight: FontWeight.w600,
-              color: AppTheme.secondaryText(isDark),
+  Widget _buildJumpToLatestPositioned(BuildContext context, bool isDark) {
+    final listenable = widget.showJumpToLatestListenable;
+    final button = Positioned(
+      right: 14,
+      bottom: (widget.bottomInset ?? MediaQuery.paddingOf(context).bottom + 58.0) + 6,
+      child: Material(
+        color: isDark ? AppTheme.darkSurface : Colors.white,
+        elevation: 4,
+        shape: const CircleBorder(),
+        child: Stack(
+          clipBehavior: Clip.none,
+          children: [
+            IconButton(
+              onPressed: widget.onJumpToLatest,
+              tooltip: 'Jump to latest',
+              icon: const Icon(Icons.keyboard_arrow_down_rounded),
+              color: AppTheme.primaryColor,
             ),
-          ),
+            if (widget.newMessagesWhileAway > 0)
+              Positioned(
+                right: -2,
+                top: -2,
+                child: Container(
+                  padding: const EdgeInsets.all(4),
+                  decoration: const BoxDecoration(
+                    color: AppTheme.primaryColor,
+                    shape: BoxShape.circle,
+                  ),
+                  child: Text(
+                    '${widget.newMessagesWhileAway}',
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 10,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ),
+          ],
         ),
       ),
+    );
+
+    if (listenable == null) return button;
+
+    return ValueListenableBuilder<bool>(
+      valueListenable: listenable,
+      builder: (context, visible, child) => visible ? child! : const SizedBox.shrink(),
+      child: button,
     );
   }
 }

@@ -1,6 +1,9 @@
 import 'dart:io' show Platform;
 import 'dart:ui';
 import 'package:flutter/material.dart';
+import '../../domain/utils/emoji_normalizer.dart';
+
+export '../../domain/utils/emoji_normalizer.dart';
 
 class StickerItem {
   final String id;
@@ -545,25 +548,6 @@ class _StickerDisplayWidgetState extends State<StickerDisplayWidget>
   }
 }
 
-/// Normalizes emoji strings by ensuring emojis that default to text presentation
-/// (such as U+2764 Heavy Black Heart) have Variation Selector-16 (\uFE0F) attached,
-/// forcing them to render as full-color emojis instead of monochrome text glyphs (which render white).
-String normalizeEmojiText(String text) {
-  if (text.isEmpty) return text;
-  return text
-      .replaceAll(RegExp(r'\u2764(?!\uFE0F)'), '\u2764\uFE0F')
-      .replaceAll(RegExp(r'\u2665(?!\uFE0F)'), '\u2665\uFE0F')
-      .replaceAll(RegExp(r'\u2763(?!\uFE0F)'), '\u2763\uFE0F')
-      .replaceAll(RegExp(r'\u26A1(?!\uFE0F)'), '\u26A1\uFE0F')
-      .replaceAll(RegExp(r'\u263A(?!\uFE0F)'), '\u263A\uFE0F')
-      .replaceAll(RegExp(r'\u270C(?!\uFE0F)'), '\u270C\uFE0F')
-      .replaceAll(RegExp(r'\u261D(?!\uFE0F)'), '\u261D\uFE0F')
-      .replaceAll(RegExp(r'\u270B(?!\uFE0F)'), '\u270B\uFE0F')
-      .replaceAll(RegExp(r'\u270A(?!\uFE0F)'), '\u270A\uFE0F')
-      .replaceAll(RegExp(r'\u260E(?!\uFE0F)'), '\u260E\uFE0F')
-      .replaceAll(RegExp(r'\u26A0(?!\uFE0F)'), '\u26A0\uFE0F');
-}
-
 /// Normalizes chat message text by converting non-breaking spaces and unusual whitespace
 /// into standard spaces, removing zero-width characters, and normalizing emojis.
 String normalizeChatMessageText(String text) {
@@ -663,12 +647,23 @@ bool _isEmojiRune(int r) =>
         r == 0x00A9 ||
         r == 0x00AE;
 
+bool _isPureAscii(String text) {
+  for (var i = 0; i < text.length; i++) {
+    if (text.codeUnitAt(i) > 0x7F) return false;
+  }
+  return true;
+}
+
 /// [g] is ONE grapheme cluster (flags, ZWJ families, skin tones = 1 cluster).
 bool isEmojiCluster(String g) {
-  final runes = g.runes.toList();
-  if (runes.isEmpty) return false;
-  if (runes.contains(0x20E3)) return true; // keycap 1️⃣
-  return _isEmojiRune(runes.first);
+  if (g.isEmpty) return false;
+  final runes = g.runes;
+  final first = runes.first;
+  if (_isEmojiRune(first)) return true;
+  for (final r in runes) {
+    if (r == 0x20E3) return true; // keycap 1️⃣
+  }
+  return false;
 }
 
 /// Splits text into normal runs and emoji runs.
@@ -680,6 +675,9 @@ List<InlineSpan> buildEmojiSpans(
       bool addVs16 = true,
     }) {
   if (text.isEmpty) return const [];
+  if (_isPureAscii(text)) {
+    return [TextSpan(text: text, style: textStyle)];
+  }
   final spans = <InlineSpan>[];
   final plain = StringBuffer();
   final emoji = StringBuffer();
@@ -699,11 +697,12 @@ List<InlineSpan> buildEmojiSpans(
   for (final g in text.characters) {
     if (isEmojiCluster(g)) {
       flushPlain();
-      final runes = g.runes.toList();
-      final needsVs16 = addVs16 &&
-          runes.length == 1 &&
-          runes.first >= 0x203C &&
-          runes.first < 0x10000;
+      final it = g.runes.iterator;
+      var needsVs16 = false;
+      if (addVs16 && it.moveNext()) {
+        final first = it.current;
+        needsVs16 = !it.moveNext() && first >= 0x203C && first < 0x10000;
+      }
       emoji.write(needsVs16 ? '$g\uFE0F' : g);
     } else {
       flushEmoji();

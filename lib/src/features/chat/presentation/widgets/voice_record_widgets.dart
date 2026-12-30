@@ -179,6 +179,8 @@ class VoiceLockedPanel extends StatelessWidget {
     required this.onDelete,
     required this.onPauseResume,
     required this.onSend,
+    this.sendColor = kVoiceGreen,
+    this.sendIconColor = Colors.black87,
   });
 
   final Duration elapsed;
@@ -189,6 +191,8 @@ class VoiceLockedPanel extends StatelessWidget {
   final VoidCallback onDelete;
   final VoidCallback onPauseResume;
   final VoidCallback onSend;
+  final Color sendColor;
+  final Color sendIconColor;
 
   @override
   Widget build(BuildContext context) {
@@ -261,14 +265,14 @@ class VoiceLockedPanel extends StatelessWidget {
                 child: Container(
                   width: 52,
                   height: 52,
-                  decoration: const BoxDecoration(
-                    color: kVoiceGreen,
+                  decoration: BoxDecoration(
+                    color: sendColor,
                     shape: BoxShape.circle,
                   ),
-                  child: const Icon(
+                  child: Icon(
                     Icons.send_rounded,
                     size: 24,
-                    color: Colors.black87,
+                    color: sendIconColor,
                   ),
                 ),
               ),

@@ -13,12 +13,42 @@ class AttachmentCacheService {
   static const _cacheIndexKey = 'chat_attachment_cache_index_v1';
   final Map<String, String> _urlToPathCache = {};
   Map<String, String>? _dirIndex; // fileName -> full path
+  final StreamController<String> _updatesController =
+      StreamController<String>.broadcast();
   bool _initialized = false;
   late Directory _attachmentDirectory;
   SharedPreferences? _prefs;
 
   Timer? _persistTimer;
   bool _persisting = false;
+
+  /// Broadcasts the `mediaUrl` whenever a local file finishes caching so
+  /// already-mounted bubbles, thumbnails, GIFs, and viewers update immediately.
+  Stream<String> get updates => _updatesController.stream;
+
+  static String _stripQuery(String raw) {
+    return raw.split('?').first.split('#').first.trim();
+  }
+
+  static String _fileNameOf(String raw) {
+    final clean = _stripQuery(raw);
+    return clean.split('/').last.split('\\').last;
+  }
+
+  /// Returns true if two URLs/paths refer to the same cached media asset.
+  static bool matchesUrl(String a, String b) {
+    if (a.isEmpty || b.isEmpty) return false;
+    if (a == b) return true;
+    final ca = _stripQuery(a);
+    final cb = _stripQuery(b);
+    if (ca == cb) return true;
+    final na = ca.startsWith('/') ? ca.substring(1) : ca;
+    final nb = cb.startsWith('/') ? cb.substring(1) : cb;
+    if (na == nb) return true;
+    final fa = _fileNameOf(ca);
+    final fb = _fileNameOf(cb);
+    return fa.isNotEmpty && fa == fb;
+  }
 
   Future<void> _initIfNeeded() async {
     if (_initialized) return;
@@ -88,8 +118,8 @@ class AttachmentCacheService {
   Future<String?> resolveLocalPath(String? mediaUrl) async {
     if (mediaUrl == null || mediaUrl.isEmpty) return null;
 
-    final cached = _urlToPathCache[mediaUrl];
-    if (cached != null && await File(cached).exists()) return cached;
+    final syncHit = resolveLocalPathSync(mediaUrl);
+    if (syncHit != null) return syncHit;
 
     if (!mediaUrl.startsWith('http://') && !mediaUrl.startsWith('https://')) {
       if (await File(mediaUrl).exists()) {
@@ -99,21 +129,19 @@ class AttachmentCacheService {
     }
 
     await _initIfNeeded();
-    final hydrated = _urlToPathCache[mediaUrl];
-    if (hydrated != null && await File(hydrated).exists()) return hydrated;
+    final hydrated = resolveLocalPathSync(mediaUrl);
+    if (hydrated != null) return hydrated;
 
-    final mediaKey = mediaUrl
-        .split('/')
-        .last
-        .split('\\')
-        .last
+    final mediaKey = _fileNameOf(mediaUrl)
         .replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
 
     await _ensureDirIndex(); // one directory scan, ever
     for (final e in _dirIndex!.entries) { // in-memory only
       if (e.key == mediaKey || e.key.startsWith('${mediaKey}_')) {
-        updateCache(mediaUrl, e.value);
-        return e.value;
+        if (await File(e.value).exists()) {
+          updateCache(mediaUrl, e.value);
+          return e.value;
+        }
       }
     }
     return null;
@@ -122,20 +150,16 @@ class AttachmentCacheService {
   String? resolveLocalPathSync(String? mediaUrl) {
     if (mediaUrl == null || mediaUrl.isEmpty) return null;
 
-    if (_urlToPathCache.containsKey(mediaUrl)) {
-      final p = _urlToPathCache[mediaUrl];
-      if (p != null && File(p).existsSync()) return p;
-    }
+    final candidates = <String>[
+      mediaUrl,
+      _stripQuery(mediaUrl),
+      mediaUrl.startsWith('/') ? mediaUrl.substring(1) : '/$mediaUrl',
+      _fileNameOf(mediaUrl),
+    ];
 
-    final altKey = mediaUrl.startsWith('/') ? mediaUrl.substring(1) : '/$mediaUrl';
-    if (_urlToPathCache.containsKey(altKey)) {
-      final p = _urlToPathCache[altKey];
-      if (p != null && File(p).existsSync()) return p;
-    }
-
-    final filename = mediaUrl.split('/').last.split('\\').last;
-    if (_urlToPathCache.containsKey(filename)) {
-      final p = _urlToPathCache[filename];
+    for (final key in candidates) {
+      if (key.isEmpty) continue;
+      final p = _urlToPathCache[key];
       if (p != null && File(p).existsSync()) return p;
     }
 
@@ -152,15 +176,44 @@ class AttachmentCacheService {
 
   void updateCache(String mediaUrl, String localPath) {
     if (mediaUrl.isEmpty || localPath.isEmpty) return;
+    final cleanUrl = _stripQuery(mediaUrl);
     _urlToPathCache[mediaUrl] = localPath;
+    if (cleanUrl.isNotEmpty) {
+      _urlToPathCache[cleanUrl] = localPath;
+      if (cleanUrl.startsWith('/')) {
+        _urlToPathCache[cleanUrl.substring(1)] = localPath;
+      } else {
+        _urlToPathCache['/$cleanUrl'] = localPath;
+      }
+    }
     _dirIndex?[localPath.split(Platform.pathSeparator).last] = localPath;
     if (mediaUrl.startsWith('/')) {
       _urlToPathCache[mediaUrl.substring(1)] = localPath;
     } else {
       _urlToPathCache['/$mediaUrl'] = localPath;
     }
-    final filename = mediaUrl.split('/').last.split('\\').last;
+    final filename = _fileNameOf(mediaUrl);
     if (filename.isNotEmpty) _urlToPathCache[filename] = localPath;
     _schedulePersist(); // debounced, never parallel
+    if (!_updatesController.isClosed) {
+      _updatesController.add(mediaUrl);
+    }
+  }
+
+  /// Removes all cached index entries pointing to [localPath] so the next
+  /// resolve re-downloads instead of returning a corrupt/deleted file.
+  void invalidatePath(String localPath) {
+    if (localPath.isEmpty) return;
+    final removedKeys = _urlToPathCache.entries
+        .where((e) => e.value == localPath)
+        .map((e) => e.key)
+        .toList();
+    for (final k in removedKeys) {
+      _urlToPathCache.remove(k);
+    }
+    _dirIndex?.remove(localPath.split(Platform.pathSeparator).last);
+    if (removedKeys.isNotEmpty) {
+      _schedulePersist();
+    }
   }
 }

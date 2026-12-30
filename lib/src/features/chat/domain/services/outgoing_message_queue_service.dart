@@ -717,10 +717,11 @@ class OutgoingMessageQueueService {
     if (sendExecutor != null) {
       return sendExecutor!(item);
     }
-    final isPlainText =
-        item.fileType == null ||
-        item.fileType == 'text' ||
-        item.fileType == 'text/plain';
+    final hasFile = item.filePath != null && item.filePath!.trim().isNotEmpty;
+    final isPlainText = !hasFile &&
+        (item.fileType == null ||
+            item.fileType == 'text' ||
+            item.fileType == 'text/plain');
     return ServerChatManager.instance.sendMessageDetailed(
       chatId: item.chatId,
       peerName: item.peerName,

@@ -13,6 +13,7 @@ import 'package:video_player/video_player.dart';
 import 'package:video_thumbnail/video_thumbnail.dart';
 
 import '../../../../core/utils/app_toast.dart';
+import '../../../../core/widgets/app_bottom_sheet.dart';
 import '../../../../core/widgets/ios_avatar.dart';
 import '../../domain/services/attachment_cache_service.dart';
 import '../../domain/services/server_api_service.dart';
@@ -310,22 +311,12 @@ class _AppVideoPlayerModalState extends State<AppVideoPlayerModal>
   }
 
   Future<void> _delete() async {
-    final ok = await showCupertinoDialog<bool>(
-      context: context,
-      builder: (ctx) => CupertinoAlertDialog(
-        title: const Text('Delete message?'),
-        actions: [
-          CupertinoDialogAction(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel'),
-          ),
-          CupertinoDialogAction(
-            isDestructiveAction: true,
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Delete'),
-          ),
-        ],
-      ),
+    final ok = await AppBottomSheet.showConfirm(
+      context,
+      title: 'Delete message?',
+      confirmLabel: 'Delete',
+      icon: CupertinoIcons.trash_fill,
+      tone: AppSheetTone.destructive,
     );
     if (ok == true) _popThen(widget.actions?.onDelete);
   }
@@ -778,16 +769,29 @@ class _AppVideoPlayerModalState extends State<AppVideoPlayerModal>
 
 class VideoPoster {
   static final _mem = <String, Uint8List>{};
-  static Future<Uint8List?> get(String path) async {
-    if (_mem.containsKey(path)) return _mem[path];
-    final d = await VideoThumbnail.thumbnailData(
-      video: path,
-      imageFormat: ImageFormat.JPEG,
-      maxWidth: 480,
-      quality: 70,
-    );
-    if (d != null) _mem[path] = d;
-    return d;
+  static final _inFlight = <String, Future<Uint8List?>>{};
+
+  static Uint8List? getCached(String path) => _mem[path];
+
+  static void evict(String path) => _mem.remove(path);
+
+  static Future<Uint8List?> get(String path) {
+    final cached = _mem[path];
+    if (cached != null) return Future.value(cached);
+    return _inFlight.putIfAbsent(path, () async {
+      try {
+        final d = await VideoThumbnail.thumbnailData(
+          video: path,
+          imageFormat: ImageFormat.JPEG,
+          maxWidth: 480,
+          quality: 70,
+        );
+        if (d != null) _mem[path] = d;
+        return d;
+      } finally {
+        _inFlight.remove(path);
+      }
+    });
   }
 }
 
@@ -874,6 +878,7 @@ class VideoThumbnailCard extends StatefulWidget {
   final Widget? bottomTrailing;
   final Widget? bottomLeading;
   final bool showDefaultOverlay;
+  final bool skipInfoResolve;
 
   const VideoThumbnailCard({
     super.key,
@@ -885,6 +890,7 @@ class VideoThumbnailCard extends StatefulWidget {
     this.bottomTrailing,
     this.bottomLeading,
     this.showDefaultOverlay = true,
+    this.skipInfoResolve = false,
   });
 
   @override
@@ -899,14 +905,43 @@ class _VideoThumbnailCardState extends State<VideoThumbnailCard> {
   @override
   void initState() {
     super.initState();
-    _loadPoster();
+    _primeFromCache(widget.mediaUrl);
+    if (_posterBytes == null) {
+      _loadPoster();
+    } else if (!widget.skipInfoResolve && _resolvedDuration == null) {
+      _resolveVideoInfo(widget.mediaUrl);
+    }
   }
 
   @override
   void didUpdateWidget(VideoThumbnailCard oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.mediaUrl != widget.mediaUrl) {
-      _loadPoster();
+      _posterBytes = null;
+      _resolvedDuration = null;
+      _loading = true;
+      _primeFromCache(widget.mediaUrl);
+      if (_posterBytes == null) {
+        _loadPoster();
+      } else if (!widget.skipInfoResolve && _resolvedDuration == null) {
+        _resolveVideoInfo(widget.mediaUrl);
+      }
+    } else if (oldWidget.skipInfoResolve &&
+        !widget.skipInfoResolve &&
+        _resolvedDuration == null) {
+      _resolveVideoInfo(widget.mediaUrl);
+    }
+  }
+
+  void _primeFromCache(String path) {
+    final cachedPoster = VideoPoster.getCached(path);
+    if (cachedPoster != null) {
+      _posterBytes = cachedPoster;
+      _loading = false;
+    }
+    final cachedMeta = _VideoInfoCache.get(path);
+    if (cachedMeta != null) {
+      _resolvedDuration = cachedMeta.duration;
     }
   }
 
@@ -918,21 +953,39 @@ class _VideoThumbnailCardState extends State<VideoThumbnailCard> {
         final cached = await AttachmentCacheService.instance.resolveLocalPath(rawUrl);
         if (cached != null) path = cached;
       }
-      final bytes = await VideoPoster.get(path);
-      if (mounted) {
+      var bytes = await VideoPoster.get(path);
+      if (bytes == null &&
+          !path.startsWith('http://') &&
+          !path.startsWith('https://') &&
+          await File(path).exists()) {
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+        if (!mounted || rawUrl != widget.mediaUrl) return;
+        bytes = await VideoPoster.get(path);
+      }
+      if (mounted && rawUrl == widget.mediaUrl) {
         setState(() {
           _posterBytes = bytes;
           _loading = false;
         });
       }
-      _resolveVideoInfo(path);
+      if (!widget.skipInfoResolve) {
+        _resolveVideoInfo(path);
+      }
     } catch (_) {
       if (mounted) setState(() => _loading = false);
     }
   }
 
   Future<void> _resolveVideoInfo(String path) async {
-    final meta = _VideoInfoCache.get(path) ?? await _VideoInfoCache.resolve(path);
+    final cached = _VideoInfoCache.get(path);
+    if (cached != null) {
+      if (_resolvedDuration != cached.duration && mounted) {
+        setState(() => _resolvedDuration = cached.duration);
+      }
+      widget.onInfoResolved?.call(cached.aspectRatio, cached.duration);
+      return;
+    }
+    final meta = await _VideoInfoCache.resolve(path);
     if (meta != null && mounted) {
       setState(() {
         _resolvedDuration = meta.duration;

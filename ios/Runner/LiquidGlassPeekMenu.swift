@@ -92,6 +92,8 @@ private struct PeekMenuItem: Equatable {
   let title: String
   let sfSymbol: String
   let isDestructive: Bool
+  let iconColorArgb: Int?
+  let dividerBefore: Bool
 
   init?(dict: [String: Any]) {
     guard let id = dict["id"] as? String,
@@ -100,6 +102,12 @@ private struct PeekMenuItem: Equatable {
     self.title = title
     self.sfSymbol = (dict["sfSymbol"] as? String) ?? "circle"
     self.isDestructive = (dict["isDestructive"] as? Bool) ?? false
+    if let num = dict["iconColor"] as? NSNumber {
+      self.iconColorArgb = num.intValue
+    } else {
+      self.iconColorArgb = nil
+    }
+    self.dividerBefore = (dict["dividerBefore"] as? Bool) ?? false
   }
 }
 
@@ -113,6 +121,8 @@ private final class LiquidGlassPeekMenuView: UIView {
   private var needsScroll: Bool = false
   private var rowHeight: CGFloat = 42.0
   private var verticalPad: CGFloat = 6.0
+  private var anchorX: CGFloat = 0.25
+  private var cornerRadius: CGFloat = 26.0
 
   private var hasAnimatedOpen = false
   private var isClosing = false
@@ -176,9 +186,9 @@ private final class LiquidGlassPeekMenuView: UIView {
       hasAnimatedOpen = true
       setNeedsLayout()
       layoutIfNeeded()
-      cardContainer.layer.anchorPoint = CGPoint(x: 0.25, y: 0.0)
+      cardContainer.layer.anchorPoint = CGPoint(x: anchorX, y: 0.0)
       if bounds.width > 0 && bounds.height > 0 {
-        cardContainer.layer.position = CGPoint(x: bounds.width * 0.25, y: 0)
+        cardContainer.layer.position = CGPoint(x: bounds.width * anchorX, y: 0)
       }
       UIView.animate(
         withDuration: 0.34,
@@ -201,6 +211,12 @@ private final class LiquidGlassPeekMenuView: UIView {
     }
     if let pv = params["verticalPad"] as? Double, pv >= 0 {
       verticalPad = CGFloat(pv)
+    }
+    if let ax = params["anchorX"] as? Double {
+      anchorX = CGFloat(max(0.0, min(1.0, ax)))
+    }
+    if let cr = params["cornerRadius"] as? Double, cr >= 12 {
+      cornerRadius = CGFloat(cr)
     }
 
     var newItems = items
@@ -251,7 +267,6 @@ private final class LiquidGlassPeekMenuView: UIView {
   }
 
   private func applyGlassAppearance() {
-    let cornerRadius: CGFloat = 26
     cardContainer.layer.shadowOpacity = isDark ? 0.36 : 0.16
 
     if #available(iOS 26.0, *) {
@@ -324,15 +339,17 @@ private final class LiquidGlassPeekMenuView: UIView {
     if #unavailable(iOS 26.0) {
       fallbackBorderLayer.path = UIBezierPath(
         roundedRect: glassView.bounds,
-        cornerRadius: 26
+        cornerRadius: cornerRadius
       ).cgPath
     }
 
     let w = bounds.width
     var y: CGFloat = verticalPad
-    for row in rowViews {
-      row.frame = CGRect(x: 6, y: y, width: max(0, w - 12), height: rowHeight)
-      y += rowHeight
+    for (index, row) in rowViews.enumerated() {
+      let hasDivider = index > 0 && index < items.count && items[index].dividerBefore
+      let extraH: CGFloat = hasDivider ? 9.0 : 0.0
+      row.frame = CGRect(x: 6, y: y, width: max(0, w - 12), height: rowHeight + extraH)
+      y += rowHeight + extraH
     }
     let contentH = y + verticalPad
     scrollView.contentSize = CGSize(width: w, height: contentH)
@@ -439,39 +456,59 @@ private final class PeekMenuRowView: UIView {
 
   private let item: PeekMenuItem
   private let isDark: Bool
+  private let hasTopDivider: Bool
 
+  private let dividerView = UIView()
   private let highlightView = UIView()
   private let iconView = UIImageView()
   private let titleLabel = UILabel()
   private lazy var tapRecognizer = UITapGestureRecognizer(target: self, action: #selector(handleTap))
 
+  private static func colorFromArgb(_ argb: Int) -> UIColor {
+    let a = CGFloat((argb >> 24) & 0xFF) / 255.0
+    let r = CGFloat((argb >> 16) & 0xFF) / 255.0
+    let g = CGFloat((argb >> 8) & 0xFF) / 255.0
+    let b = CGFloat(argb & 0xFF) / 255.0
+    return UIColor(red: r, green: g, blue: b, alpha: a)
+  }
+
   init(item: PeekMenuItem, index: Int, isDark: Bool, enableDirectTap: Bool) {
     self.item = item
     self.isDark = isDark
+    self.hasTopDivider = index > 0 && item.dividerBefore
     self.enableDirectTap = enableDirectTap
     super.init(frame: .zero)
 
     tag = index
-    layer.cornerRadius = 15
-    layer.cornerCurve = .continuous
     clipsToBounds = true
+
+    if hasTopDivider {
+      dividerView.backgroundColor = isDark
+        ? UIColor.white.withAlphaComponent(0.14)
+        : UIColor.black.withAlphaComponent(0.10)
+      dividerView.isUserInteractionEnabled = false
+      addSubview(dividerView)
+    }
 
     highlightView.backgroundColor = isDark
       ? UIColor.white.withAlphaComponent(0.14)
       : UIColor.black.withAlphaComponent(0.08)
     highlightView.alpha = 0
+    highlightView.layer.cornerRadius = 15
+    highlightView.layer.cornerCurve = .continuous
     highlightView.isUserInteractionEnabled = false
     addSubview(highlightView)
 
     let fgColor: UIColor = item.isDestructive
       ? .systemRed
       : (isDark ? .white : .label)
+    let customColor = item.iconColorArgb.map(Self.colorFromArgb)
 
     iconView.image = UIImage(
       systemName: item.sfSymbol,
       withConfiguration: UIImage.SymbolConfiguration(pointSize: 16.5, weight: .regular)
     )
-    iconView.tintColor = fgColor
+    iconView.tintColor = customColor ?? fgColor
     iconView.contentMode = .scaleAspectFit
     iconView.isUserInteractionEnabled = false
     addSubview(iconView)
@@ -493,14 +530,29 @@ private final class PeekMenuRowView: UIView {
 
   override func layoutSubviews() {
     super.layoutSubviews()
-    highlightView.frame = bounds
-    iconView.frame = CGRect(x: 14, y: (bounds.height - 20) / 2, width: 22, height: 20)
+    let topOffset: CGFloat = hasTopDivider ? 9.0 : 0.0
+    if hasTopDivider {
+      dividerView.frame = CGRect(x: 10, y: 4.0, width: max(0, bounds.width - 20), height: 0.5)
+    }
+    let rowBounds = CGRect(
+      x: 0,
+      y: topOffset,
+      width: bounds.width,
+      height: max(0, bounds.height - topOffset)
+    )
+    highlightView.frame = rowBounds
+    iconView.frame = CGRect(
+      x: 14,
+      y: topOffset + (rowBounds.height - 20) / 2,
+      width: 22,
+      height: 20
+    )
     let textX = iconView.frame.maxX + 12
     titleLabel.frame = CGRect(
       x: textX,
-      y: 0,
+      y: topOffset,
       width: max(40, bounds.width - textX - 12),
-      height: bounds.height
+      height: rowBounds.height
     )
   }
 
@@ -518,5 +570,487 @@ private final class PeekMenuRowView: UIView {
       self.setRowHighlighted(false)
       self.onTap?(self.item.id)
     }
+  }
+}
+
+// MARK: - Native Liquid Glass Reaction Bar (Capsule Pill)
+
+final class LiquidGlassReactionBarFactory: NSObject, FlutterPlatformViewFactory {
+  private let messenger: FlutterBinaryMessenger
+
+  init(messenger: FlutterBinaryMessenger) {
+    self.messenger = messenger
+    super.init()
+  }
+
+  func createArgsCodec() -> FlutterMessageCodec & NSObjectProtocol {
+    return FlutterStandardMessageCodec.sharedInstance()
+  }
+
+  func create(
+    withFrame frame: CGRect,
+    viewIdentifier viewId: Int64,
+    arguments args: Any?
+  ) -> FlutterPlatformView {
+    return LiquidGlassReactionBarPlatformView(
+      frame: frame,
+      viewId: viewId,
+      arguments: args,
+      messenger: messenger
+    )
+  }
+}
+
+final class LiquidGlassReactionBarPlatformView: NSObject, FlutterPlatformView {
+  private let containerView: LiquidGlassReactionBarView
+  private let channel: FlutterMethodChannel
+
+  init(
+    frame: CGRect,
+    viewId: Int64,
+    arguments args: Any?,
+    messenger: FlutterBinaryMessenger
+  ) {
+    self.containerView = LiquidGlassReactionBarView(frame: frame)
+    self.channel = FlutterMethodChannel(
+      name: "com.shis.securecalc/liquid_glass_reaction_bar_\(viewId)",
+      binaryMessenger: messenger
+    )
+    super.init()
+
+    if let params = args as? [String: Any] {
+      containerView.applyState(params)
+    }
+
+    containerView.onEmojiSelected = { [weak self] emoji in
+      self?.channel.invokeMethod("onEmojiSelected", arguments: ["emoji": emoji])
+    }
+    containerView.onMoreTap = { [weak self] in
+      self?.channel.invokeMethod("onMoreTap", arguments: nil)
+    }
+
+    channel.setMethodCallHandler { [weak self] call, result in
+      guard let self = self else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      switch call.method {
+      case "updateState":
+        if let params = call.arguments as? [String: Any] {
+          self.containerView.applyState(params)
+        }
+        result(nil)
+      case "animateClose":
+        self.containerView.animateClose()
+        result(nil)
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+  }
+
+  func view() -> UIView {
+    return containerView
+  }
+}
+
+private final class LiquidGlassReactionBarView: UIView {
+  var onEmojiSelected: ((String) -> Void)?
+  var onMoreTap: (() -> Void)?
+
+  private var emojis: [String] = []
+  private var currentReaction: String?
+  private var isDark: Bool = true
+  private var anchorX: CGFloat = 0.85
+
+  private var hasAnimatedOpen = false
+  private var isClosing = false
+
+  private let cardContainer = UIView()
+  private let glassView = UIVisualEffectView(effect: nil)
+  private let tintOverlayView = UIView()
+  private let fallbackBorderLayer = CAShapeLayer()
+  private let itemsContainer = UIView()
+
+  private var itemButtons: [UIControl] = []
+
+  override init(frame: CGRect) {
+    super.init(frame: frame)
+    setupViews()
+  }
+
+  required init?(coder: NSCoder) {
+    super.init(coder: coder)
+    setupViews()
+  }
+
+  private func setupViews() {
+    backgroundColor = .clear
+    isOpaque = false
+    clipsToBounds = false
+
+    cardContainer.backgroundColor = .clear
+    cardContainer.clipsToBounds = false
+    cardContainer.layer.shadowColor = UIColor.black.cgColor
+    cardContainer.layer.shadowRadius = 22
+    cardContainer.layer.shadowOffset = CGSize(width: 0, height: 8)
+    addSubview(cardContainer)
+
+    glassView.clipsToBounds = true
+    cardContainer.addSubview(glassView)
+
+    tintOverlayView.isUserInteractionEnabled = false
+    tintOverlayView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    glassView.contentView.addSubview(tintOverlayView)
+
+    itemsContainer.backgroundColor = .clear
+    itemsContainer.isUserInteractionEnabled = true
+    glassView.contentView.addSubview(itemsContainer)
+
+    cardContainer.alpha = 0
+    cardContainer.transform = CGAffineTransform(scaleX: 0.72, y: 0.72)
+  }
+
+  override func didMoveToWindow() {
+    super.didMoveToWindow()
+    if window != nil && !hasAnimatedOpen {
+      hasAnimatedOpen = true
+      setNeedsLayout()
+      layoutIfNeeded()
+      cardContainer.layer.anchorPoint = CGPoint(x: anchorX, y: 1.0)
+      if bounds.width > 0 && bounds.height > 0 {
+        cardContainer.layer.position = CGPoint(x: bounds.width * anchorX, y: bounds.height)
+      }
+      UIView.animate(
+        withDuration: 0.34,
+        delay: 0.02,
+        usingSpringWithDamping: 0.78,
+        initialSpringVelocity: 0.55,
+        options: [.allowUserInteraction, .beginFromCurrentState]
+      ) {
+        self.cardContainer.transform = .identity
+        self.cardContainer.alpha = 1
+      }
+      for (idx, btn) in itemButtons.enumerated() {
+        (btn as? ReactionEmojiControl)?.animatePopIn(delay: 0.04 + Double(idx) * 0.025)
+      }
+    }
+  }
+
+  func applyState(_ params: [String: Any]) {
+    let newIsDark = (params["isDark"] as? Bool) ?? isDark
+    let newCurrent = (params["currentReaction"] as? String)
+    let newEmojis = (params["emojis"] as? [String]) ?? emojis
+    if let ax = params["anchorX"] as? Double {
+      anchorX = CGFloat(max(0.0, min(1.0, ax)))
+    }
+
+    let themeChanged = newIsDark != isDark
+    let contentChanged = newEmojis != emojis || newCurrent != currentReaction
+
+    isDark = newIsDark
+    emojis = newEmojis
+    currentReaction = newCurrent
+
+    overrideUserInterfaceStyle = isDark ? .dark : .light
+    glassView.overrideUserInterfaceStyle = isDark ? .dark : .light
+
+    if themeChanged || glassView.effect == nil {
+      applyGlassAppearance()
+    }
+    if contentChanged || themeChanged {
+      rebuildItems()
+    }
+    setNeedsLayout()
+  }
+
+  func animateClose() {
+    guard !isClosing else { return }
+    isClosing = true
+    UIView.animate(
+      withDuration: 0.16,
+      delay: 0,
+      options: [.curveEaseIn, .beginFromCurrentState]
+    ) {
+      self.cardContainer.alpha = 0
+      self.cardContainer.transform = CGAffineTransform(scaleX: 0.82, y: 0.82)
+    }
+  }
+
+  private func applyGlassAppearance() {
+    cardContainer.layer.shadowOpacity = isDark ? 0.36 : 0.15
+
+    if #available(iOS 26.0, *) {
+      let glass = UIGlassEffect(style: .regular)
+      glass.isInteractive = true
+      glass.tintColor = isDark
+        ? UIColor(red: 0.14, green: 0.14, blue: 0.16, alpha: 0.56)
+        : UIColor(red: 0.98, green: 0.98, blue: 1.0, alpha: 0.68)
+      glassView.effect = glass
+      glassView.cornerConfiguration = .capsule()
+      tintOverlayView.backgroundColor = .clear
+      fallbackBorderLayer.removeFromSuperlayer()
+    } else {
+      glassView.effect = UIBlurEffect(
+        style: isDark ? .systemChromeMaterialDark : .systemChromeMaterialLight
+      )
+      tintOverlayView.backgroundColor = isDark
+        ? UIColor(red: 0.14, green: 0.14, blue: 0.16, alpha: 0.42)
+        : UIColor.white.withAlphaComponent(0.52)
+      glassView.layer.cornerCurve = .continuous
+      glassView.layer.cornerRadius = max(12, bounds.height / 2)
+      fallbackBorderLayer.fillColor = UIColor.clear.cgColor
+      fallbackBorderLayer.lineWidth = 0.75
+      fallbackBorderLayer.strokeColor = (isDark
+        ? UIColor.white.withAlphaComponent(0.18)
+        : UIColor.white.withAlphaComponent(0.85)).cgColor
+      if fallbackBorderLayer.superlayer == nil {
+        glassView.layer.addSublayer(fallbackBorderLayer)
+      }
+    }
+  }
+
+  private func rebuildItems() {
+    itemButtons.forEach { $0.removeFromSuperview() }
+    itemButtons.removeAll()
+
+    for (idx, emoji) in emojis.enumerated() {
+      let isSelected = (currentReaction != nil && currentReaction == emoji)
+      let btn = ReactionEmojiControl(
+        emoji: emoji,
+        isSelected: isSelected,
+        isDark: isDark
+      )
+      btn.onTap = { [weak self] in
+        self?.onEmojiSelected?(emoji)
+      }
+      itemsContainer.addSubview(btn)
+      itemButtons.append(btn)
+
+      if window != nil && hasAnimatedOpen {
+        btn.animatePopIn(delay: Double(idx) * 0.02)
+      }
+    }
+
+    let moreBtn = ReactionMoreControl(isDark: isDark)
+    moreBtn.onTap = { [weak self] in
+      self?.onMoreTap?()
+    }
+    itemsContainer.addSubview(moreBtn)
+    itemButtons.append(moreBtn)
+
+    setNeedsLayout()
+  }
+
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    guard bounds.width > 0 && bounds.height > 0 else { return }
+
+    let currentAnchor = cardContainer.layer.anchorPoint
+    cardContainer.bounds = bounds
+    cardContainer.layer.position = CGPoint(
+      x: bounds.width * currentAnchor.x,
+      y: bounds.height * currentAnchor.y
+    )
+
+    glassView.frame = cardContainer.bounds
+    tintOverlayView.frame = glassView.contentView.bounds
+    itemsContainer.frame = glassView.contentView.bounds.insetBy(dx: 8, dy: 4)
+
+    let count = itemButtons.count
+    if count > 0 && itemsContainer.bounds.width > 0 && itemsContainer.bounds.height > 0 {
+      let spacing: CGFloat = 2.0
+      let totalSpacing = spacing * CGFloat(max(0, count - 1))
+      let itemW = max(24.0, (itemsContainer.bounds.width - totalSpacing) / CGFloat(count))
+      let itemH = itemsContainer.bounds.height
+      for (idx, btn) in itemButtons.enumerated() {
+        let x = CGFloat(idx) * (itemW + spacing)
+        btn.frame = CGRect(x: x, y: 0, width: itemW, height: itemH)
+      }
+    }
+
+    if #unavailable(iOS 26.0) {
+      let radius = bounds.height / 2
+      glassView.layer.cornerRadius = radius
+      fallbackBorderLayer.path = UIBezierPath(
+        roundedRect: glassView.bounds,
+        cornerRadius: radius
+      ).cgPath
+    }
+  }
+}
+
+private final class ReactionEmojiControl: UIControl {
+  var onTap: (() -> Void)?
+
+  private let contentContainer = UIView()
+  private let selectionPill = UIView()
+  private let label = UILabel()
+
+  override var intrinsicContentSize: CGSize {
+    return CGSize(width: 40, height: 40)
+  }
+
+  init(emoji: String, isSelected: Bool, isDark: Bool) {
+    super.init(frame: .zero)
+    contentContainer.isUserInteractionEnabled = false
+    addSubview(contentContainer)
+
+    selectionPill.isUserInteractionEnabled = false
+    selectionPill.backgroundColor = isSelected
+      ? (isDark ? UIColor.white.withAlphaComponent(0.22) : UIColor.black.withAlphaComponent(0.11))
+      : .clear
+    selectionPill.layer.cornerRadius = 19
+    contentContainer.addSubview(selectionPill)
+
+    label.text = emoji
+    label.font = .systemFont(ofSize: 26)
+    label.textAlignment = .center
+    label.adjustsFontSizeToFitWidth = true
+    label.minimumScaleFactor = 0.75
+    label.isUserInteractionEnabled = false
+    contentContainer.addSubview(label)
+
+    addTarget(self, action: #selector(touchDown), for: [.touchDown, .touchDragEnter])
+    addTarget(self, action: #selector(touchUpOutside), for: [.touchCancel, .touchDragExit])
+    addTarget(self, action: #selector(touchUpInside), for: .touchUpInside)
+  }
+
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  func animatePopIn(delay: TimeInterval) {
+    contentContainer.transform = CGAffineTransform(scaleX: 0.5, y: 0.5)
+    contentContainer.alpha = 0
+    UIView.animate(
+      withDuration: 0.34,
+      delay: delay,
+      usingSpringWithDamping: 0.68,
+      initialSpringVelocity: 0.7,
+      options: [.allowUserInteraction, .beginFromCurrentState]
+    ) {
+      self.contentContainer.transform = .identity
+      self.contentContainer.alpha = 1
+    }
+  }
+
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    contentContainer.bounds = bounds
+    contentContainer.center = CGPoint(x: bounds.midX, y: bounds.midY)
+
+    let pillSize = min(bounds.width, bounds.height, 38.0)
+    selectionPill.frame = CGRect(
+      x: (bounds.width - pillSize) / 2,
+      y: (bounds.height - pillSize) / 2,
+      width: pillSize,
+      height: pillSize
+    )
+    selectionPill.layer.cornerRadius = pillSize / 2
+    label.frame = contentContainer.bounds
+  }
+
+  @objc private func touchDown() {
+    UIView.animate(withDuration: 0.10) {
+      self.contentContainer.transform = CGAffineTransform(scaleX: 1.28, y: 1.28)
+    }
+  }
+
+  @objc private func touchUpOutside() {
+    UIView.animate(withDuration: 0.14) {
+      self.contentContainer.transform = .identity
+    }
+  }
+
+  @objc private func touchUpInside() {
+    UISelectionFeedbackGenerator().selectionChanged()
+    UIView.animate(
+      withDuration: 0.16,
+      delay: 0,
+      usingSpringWithDamping: 0.6,
+      initialSpringVelocity: 0.8
+    ) {
+      self.contentContainer.transform = CGAffineTransform(scaleX: 1.45, y: 1.45)
+    } completion: { _ in
+      self.onTap?()
+    }
+  }
+}
+
+private final class ReactionMoreControl: UIControl {
+  var onTap: (() -> Void)?
+
+  private let contentContainer = UIView()
+  private let circleBg = UIView()
+  private let iconView = UIImageView()
+
+  override var intrinsicContentSize: CGSize {
+    return CGSize(width: 40, height: 40)
+  }
+
+  init(isDark: Bool) {
+    super.init(frame: .zero)
+    contentContainer.isUserInteractionEnabled = false
+    addSubview(contentContainer)
+
+    circleBg.isUserInteractionEnabled = false
+    circleBg.backgroundColor = isDark
+      ? UIColor.white.withAlphaComponent(0.12)
+      : UIColor.black.withAlphaComponent(0.07)
+    contentContainer.addSubview(circleBg)
+
+    iconView.image = UIImage(
+      systemName: "plus",
+      withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)
+    )
+    iconView.tintColor = isDark ? UIColor.white.withAlphaComponent(0.75) : UIColor.black.withAlphaComponent(0.6)
+    iconView.contentMode = .center
+    iconView.isUserInteractionEnabled = false
+    contentContainer.addSubview(iconView)
+
+    addTarget(self, action: #selector(touchDown), for: [.touchDown, .touchDragEnter])
+    addTarget(self, action: #selector(touchUpOutside), for: [.touchCancel, .touchDragExit])
+    addTarget(self, action: #selector(touchUpInside), for: .touchUpInside)
+  }
+
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    contentContainer.bounds = bounds
+    contentContainer.center = CGPoint(x: bounds.midX, y: bounds.midY)
+
+    let size = min(bounds.width, bounds.height, 34.0)
+    circleBg.frame = CGRect(
+      x: (bounds.width - size) / 2,
+      y: (bounds.height - size) / 2,
+      width: size,
+      height: size
+    )
+    circleBg.layer.cornerRadius = size / 2
+    iconView.frame = circleBg.frame
+  }
+
+  @objc private func touchDown() {
+    UIView.animate(withDuration: 0.10) {
+      self.contentContainer.transform = CGAffineTransform(scaleX: 0.88, y: 0.88)
+    }
+  }
+
+  @objc private func touchUpOutside() {
+    UIView.animate(withDuration: 0.14) {
+      self.contentContainer.transform = .identity
+    }
+  }
+
+  @objc private func touchUpInside() {
+    UISelectionFeedbackGenerator().selectionChanged()
+    UIView.animate(withDuration: 0.12) {
+      self.contentContainer.transform = .identity
+    }
+    onTap?()
   }
 }

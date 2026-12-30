@@ -81,7 +81,24 @@ class AdManagerService {
   Future<bool>? _initFuture;
   bool _isVaultActive = false;
   bool _isDuressMode = false;
+  bool _isPaywallVisible = false;
   bool _listenersBound = false;
+
+  @visibleForTesting
+  bool get isPaywallVisible => _isPaywallVisible;
+
+  /// Pauses interstitial presentation while the Pro paywall sheet is open
+  /// without setting `AppPreferences.isPresentingExternalOverlay` (so
+  /// backgrounding from the paywall still locks back to `CalculatorPage`).
+  void setPaywallVisible(bool visible) {
+    if (_isPaywallVisible == visible) return;
+    _isPaywallVisible = visible;
+    if (visible) {
+      _cancelPeriodicTimer();
+    } else {
+      _reschedulePeriodicTimer();
+    }
+  }
 
   InterstitialAd? _interstitialAd;
   bool _isLoadingInterstitial = false;
@@ -199,6 +216,7 @@ class AdManagerService {
         plan.adsEnabled &&
         _isVaultActive &&
         !_isDuressMode &&
+        !_isPaywallVisible &&
         !CallService.instance.isCalculatorVisibleNotifier.value &&
         CallService.instance.state == CallState.idle &&
         !_isShowingInterstitial &&
@@ -221,6 +239,7 @@ class AdManagerService {
     final plan = SubscriptionService.instance.current;
     if (!_isVaultActive ||
         _isDuressMode ||
+        _isPaywallVisible ||
         plan.isPro ||
         !plan.adsEnabled ||
         CallService.instance.isCalculatorVisibleNotifier.value ||

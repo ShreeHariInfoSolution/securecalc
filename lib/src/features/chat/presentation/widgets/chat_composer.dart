@@ -5,6 +5,7 @@ import 'dart:ui';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
 import 'package:flutter/services.dart';
@@ -13,8 +14,10 @@ import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import '../../../../core/config/app_preferences.dart';
+import '../../../../core/config/shared_chat_theme.dart';
 import '../../../../core/theme/app_theme.dart';
 import '../../../../core/utils/app_toast.dart';
+import '../../../../core/widgets/app_bottom_sheet.dart';
 import '../../../../core/widgets/apple_liquid_glass_popup_menu.dart';
 import '../../domain/entities/chat_conversation.dart';
 import '../../domain/entities/chat_message.dart';
@@ -25,6 +28,7 @@ import '../pages/app_camera_page.dart';
 import '../pages/image_preview_editor_page.dart';
 import '../pages/location_picker_page.dart';
 import 'chat_reply_preview.dart';
+import 'chat_theme/chat_theme_models.dart';
 import 'gif_picker_panel.dart';
 import 'ios_liquid_glass_composer_shell.dart';
 import 'sticker_picker_panel.dart';
@@ -421,6 +425,17 @@ class _ChatComposerState extends State<ChatComposer>
     );
   }
 
+  bool _publishSpaceScheduled = false;
+
+  void _schedulePublishSpace() {
+    if (_publishSpaceScheduled) return;
+    _publishSpaceScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _publishSpaceScheduled = false;
+      _publishSpace();
+    });
+  }
+
   void _publishSpace() {
     if (!mounted) return;
     final ctl = widget.controller;
@@ -575,53 +590,61 @@ class _ChatComposerState extends State<ChatComposer>
     }
 
     if (mounted) {
-      showCupertinoDialog(
-        context: context,
-        builder: (ctx) => CupertinoAlertDialog(
-          title: const Text('Camera Access Required'),
-          content: const Text(
+      await AppBottomSheet.showPermission(
+        context,
+        title: 'Camera Access Required',
+        message:
             'Calnox Vault needs camera access so you can take and send photos. Please enable Camera in Settings.',
-          ),
-          actions: [
-            CupertinoDialogAction(
-              child: const Text('Cancel'),
-              onPressed: () => Navigator.pop(ctx),
-            ),
-            CupertinoDialogAction(
-              isDefaultAction: true,
-              child: const Text('Settings'),
-              onPressed: () {
-                Navigator.pop(ctx);
-                openAppSettings();
-              },
-            ),
-          ],
-        ),
+        icon: CupertinoIcons.camera_fill,
+        openSettingsLabel: 'Settings',
+        onOpenSettings: openAppSettings,
       );
     }
     return false;
   }
 
   Future<void> _pickAndSendMedia(ImageSource source) async {
-    AppPreferences.isPickerActive = true;
+    final isAndroid = Platform.isAndroid;
+    if (!isAndroid) {
+      AppPreferences.isPickerActive = true;
+    }
     try {
       final List<File> pickedFiles = [];
       if (source == ImageSource.camera) {
-        final hasPermission = await _checkCameraPermission();
+        final bool hasPermission;
+        if (isAndroid) {
+          AppPreferences.isPickerActive = true;
+        }
+        try {
+          hasPermission = await _checkCameraPermission();
+        } finally {
+          if (isAndroid) {
+            AppPreferences.isPickerActive = false;
+          }
+        }
         if (!hasPermission || !mounted) {
           AppPreferences.isPickerActive = false;
           return;
         }
 
         final File? captured = await Navigator.of(context).push<File>(_cameraRoute());
-
         if (captured == null) {
           AppPreferences.isPickerActive = false;
           return;
         }
         pickedFiles.add(captured);
       } else {
-        final multi = await _picker.pickMultipleMedia();
+        final List<XFile> multi;
+        if (isAndroid) {
+          AppPreferences.isPickerActive = true;
+        }
+        try {
+          multi = await _picker.pickMultipleMedia();
+        } finally {
+          if (isAndroid) {
+            AppPreferences.isPickerActive = false;
+          }
+        }
         if (multi.isEmpty) {
           AppPreferences.isPickerActive = false;
           return;
@@ -1112,7 +1135,7 @@ class _ChatComposerState extends State<ChatComposer>
   // ───────────────────────── Composer bar ─────────────────────────
 
   /// Content inside the frosted pill (Android). Swaps by voice state.
-  Widget _barContent(bool isDark) {
+  Widget _barContent(ChatThemeChromeColors chrome) {
     final v = _voice;
     final Widget child;
     switch (v.state) {
@@ -1123,7 +1146,7 @@ class _ChatComposerState extends State<ChatComposer>
             elapsed: v.elapsed,
             dragDx: v.dragDx,
             cancelProgress: v.cancelProgress,
-            isDark: isDark,
+            isDark: chrome.useDarkChrome,
           ),
         );
       case VoiceState.locked:
@@ -1132,7 +1155,9 @@ class _ChatComposerState extends State<ChatComposer>
           levels: v.levels,
           levelTick: v.levelTick,
           isPaused: v.isPaused,
-          isDark: isDark,
+          isDark: chrome.useDarkChrome,
+          sendColor: chrome.bubbleColor,
+          sendIconColor: chrome.bubbleForeground,
           onDelete: v.cancel,
           onPauseResume: v.togglePause,
           onSend: v.send,
@@ -1141,15 +1166,17 @@ class _ChatComposerState extends State<ChatComposer>
         child = Padding(
           padding: const EdgeInsets.only(right: _ctl + 8),
           child: VoiceCancelAnim(
-              elapsed: v.elapsed, isDark: isDark, onDone: v.finishCancel),
+              elapsed: v.elapsed,
+              isDark: chrome.useDarkChrome,
+              onDone: v.finishCancel),
         );
       case VoiceState.idle:
-        child = _buildIdleRow(isDark);
+        child = _buildIdleRow(chrome);
     }
     return KeyedSubtree(key: ValueKey(v.state), child: child);
   }
 
-  Widget _buildPlusButton(bool isDark) {
+  Widget _buildPlusButton(ChatThemeChromeColors chrome) {
     return Padding(
       padding: const EdgeInsets.only(left: 4, bottom: (_slot - _ctl) / 2),
       child: GestureDetector(
@@ -1164,20 +1191,10 @@ class _ChatComposerState extends State<ChatComposer>
             gradient: LinearGradient(
               begin: Alignment.topCenter,
               end: Alignment.bottomCenter,
-              colors: isDark
-                  ? [
-                      Colors.white.withValues(alpha: 0.20),
-                      Colors.white.withValues(alpha: 0.08),
-                    ]
-                  : [
-                      Colors.white.withValues(alpha: 0.95),
-                      Colors.white.withValues(alpha: 0.55),
-                    ],
+              colors: chrome.composerPlusGradient,
             ),
             border: Border.all(
-              color: isDark
-                  ? Colors.white.withValues(alpha: 0.16)
-                  : Colors.black.withValues(alpha: 0.06),
+              color: chrome.glassButtonBorder,
               width: 0.6,
             ),
           ),
@@ -1186,7 +1203,7 @@ class _ChatComposerState extends State<ChatComposer>
             duration: const Duration(milliseconds: 240),
             curve: Curves.easeOutCubic,
             child: Icon(Icons.add_rounded,
-                size: 20, color: isDark ? Colors.white : Colors.black87),
+                size: 20, color: chrome.composerForeground),
           ),
         ),
       ),
@@ -1222,8 +1239,8 @@ class _ChatComposerState extends State<ChatComposer>
   }
 
   /// GIF badge; turns into a keyboard icon while the panel is open.
-  Widget _buildGifButton(bool isDark) {
-    final c = isDark ? Colors.white70 : Colors.black54;
+  Widget _buildGifButton(ChatThemeChromeColors chrome) {
+    final c = chrome.composerSecondaryForeground;
     final badge = Container(
       key: const ValueKey('gif'),
       width: 26,
@@ -1307,8 +1324,8 @@ class _ChatComposerState extends State<ChatComposer>
     );
   }
 
-  Widget _buildCameraButton(bool isDark) {
-    final c = isDark ? Colors.white70 : Colors.black54;
+  Widget _buildCameraButton(ChatThemeChromeColors chrome) {
+    final c = chrome.composerSecondaryForeground;
     return GestureDetector(
       key: _camKey,
       behavior: HitTestBehavior.opaque,
@@ -1332,11 +1349,11 @@ class _ChatComposerState extends State<ChatComposer>
     );
   }
 
-  Widget _buildIdleRow(bool isDark) {
+  Widget _buildIdleRow(ChatThemeChromeColors chrome) {
     return Row(
       crossAxisAlignment: CrossAxisAlignment.end,
       children: [
-        _buildPlusButton(isDark),
+        _buildPlusButton(chrome),
         const SizedBox(width: 6),
         Expanded(
           child: ConstrainedBox(
@@ -1353,11 +1370,11 @@ class _ChatComposerState extends State<ChatComposer>
               textCapitalization: TextCapitalization.sentences,
               textInputAction: TextInputAction.newline,
               inputFormatters: [NoDoubleSpacePeriod()],
-              cursorColor: const Color(0xFF007AFF),
+              cursorColor: chrome.readableAccent,
               style: TextStyle(
                 fontSize: 16,
                 height: 1.25,
-                color: AppTheme.primaryText(isDark),
+                color: chrome.composerForeground,
                 letterSpacing: -0.2,
               ),
               decoration: InputDecoration(
@@ -1367,9 +1384,7 @@ class _ChatComposerState extends State<ChatComposer>
                 isDense: true,
                 contentPadding: const EdgeInsets.symmetric(vertical: 10),
                 hintStyle: TextStyle(
-                  color: isDark
-                      ? Colors.white.withValues(alpha: 0.38)
-                      : Colors.black.withValues(alpha: 0.32),
+                  color: chrome.composerHintForeground,
                   fontSize: 16,
                   height: 1.25,
                   letterSpacing: -0.2,
@@ -1390,7 +1405,7 @@ class _ChatComposerState extends State<ChatComposer>
     );
   }
 
-  Widget _buildTrailingAction(bool isDark) {
+  Widget _buildTrailingAction(ChatThemeChromeColors chrome) {
     final v = _voice;
     final holding = v.state == VoiceState.holding;
     final hidden =
@@ -1406,7 +1421,9 @@ class _ChatComposerState extends State<ChatComposer>
         final Color? bg = sendMode
             ? null
             : (holding
-                ? (isDark ? const Color(0xFF3A3A3C) : const Color(0xFFE5E5EA))
+                ? (chrome.useDarkChrome
+                    ? const Color(0xFF3A3A3C)
+                    : const Color(0xFFE5E5EA))
                 : Colors.transparent);
 
         final Widget icon = sendMode
@@ -1414,15 +1431,15 @@ class _ChatComposerState extends State<ChatComposer>
                 editing ? CupertinoIcons.checkmark : CupertinoIcons.arrow_up,
                 key: ValueKey(editing ? 'check' : 'send'),
                 size: 18,
-                color: Colors.white,
+                color: chrome.bubbleForeground,
               )
             : Icon(
                 CupertinoIcons.mic_fill,
                 key: const ValueKey('mic'),
                 size: 20,
                 color: holding
-                    ? (isDark ? Colors.white : Colors.black87)
-                    : (isDark ? Colors.white70 : Colors.black54),
+                    ? chrome.composerForeground
+                    : chrome.composerSecondaryForeground,
               );
 
         final button = AnimatedContainer(
@@ -1434,10 +1451,10 @@ class _ChatComposerState extends State<ChatComposer>
             color: bg,
             shape: BoxShape.circle,
             gradient: sendMode
-                ? const LinearGradient(
+                ? LinearGradient(
                     begin: Alignment.topCenter,
                     end: Alignment.bottomCenter,
-                    colors: [Color(0xFF4AA3FF), Color(0xFF007AFF)],
+                    colors: [chrome.sendGradientTop, chrome.bubbleColor],
                   )
                 : null,
             border: sendMode
@@ -1447,7 +1464,7 @@ class _ChatComposerState extends State<ChatComposer>
             boxShadow: sendMode
                 ? [
                     BoxShadow(
-                      color: const Color(0xFF007AFF).withValues(alpha: 0.35),
+                      color: chrome.bubbleColor.withValues(alpha: 0.38),
                       blurRadius: 10,
                       offset: const Offset(0, 2),
                     ),
@@ -1538,7 +1555,7 @@ class _ChatComposerState extends State<ChatComposer>
     return preview.isNotEmpty ? preview : m.content;
   }
 
-  Widget? _replyThumbnail() {
+  Widget? _replyThumbnail(ChatThemeChromeColors chrome) {
     final m = widget.replyingMessage;
     if (m == null || !m.hasMedia) return null;
     final preview = m.previewText;
@@ -1559,7 +1576,7 @@ class _ChatComposerState extends State<ChatComposer>
       width: 40,
       height: 40,
       decoration: BoxDecoration(
-        color: AppTheme.primaryColor.withValues(alpha: 0.15),
+        color: chrome.readableAccent.withValues(alpha: 0.16),
         borderRadius: BorderRadius.circular(8),
       ),
       child: Icon(
@@ -1567,19 +1584,26 @@ class _ChatComposerState extends State<ChatComposer>
             ? Icons.play_circle_fill_rounded
             : (isImage ? Icons.photo_rounded : Icons.insert_drive_file_rounded),
         size: 20,
-        color: AppTheme.primaryColor,
+        color: chrome.readableAccent,
       ),
     );
   }
 
-  Widget _buildComposerBar(bool isDark, {required bool isIos}) {
+  Widget _buildComposerBar(
+    bool isDark, {
+    required bool isIos,
+    required ChatThemeChromeColors chrome,
+  }) {
     if (isIos) {
-      return _buildIosComposerBar(isDark);
+      return _buildIosComposerBar(isDark, chrome: chrome);
     }
-    return _buildAndroidComposerBar(isDark);
+    return _buildAndroidComposerBar(isDark, chrome: chrome);
   }
 
-  Widget _buildIosComposerBar(bool isDark) {
+  Widget _buildIosComposerBar(
+    bool isDark, {
+    required ChatThemeChromeColors chrome,
+  }) {
     final v = _voice;
     final isHolding = v.state == VoiceState.holding;
     final isEditing = widget.editingMessage != null;
@@ -1621,6 +1645,7 @@ class _ChatComposerState extends State<ChatComposer>
               inputController: widget.inputController,
               inputFocusNode: widget.inputFocusNode,
               isDark: isDark,
+              themeChrome: chrome,
               circleSize: _iosCircle,
               gap: _iosGap,
               cornerRadius: _iosCircle / 2,
@@ -1693,31 +1718,30 @@ class _ChatComposerState extends State<ChatComposer>
     );
   }
 
-  Widget _buildAndroidComposerBar(bool isDark) {
+  Widget _buildAndroidComposerBar(
+    bool isDark, {
+    required ChatThemeChromeColors chrome,
+  }) {
     final v = _voice;
     final holding = v.state == VoiceState.holding;
     final locked = v.state == VoiceState.locked;
     final useBlur = !_isRouteAnimating;
+    final useDark = chrome.useDarkChrome;
 
-    final pillBody = Container(
+    final pillBody = AnimatedContainer(
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOutCubic,
       padding: const EdgeInsets.all(_pad),
       decoration: BoxDecoration(
         gradient: LinearGradient(
           begin: Alignment.topCenter,
           end: Alignment.bottomCenter,
           colors: useBlur
-              ? (isDark
-                  ? const [Color(0xB32C2C2E), Color(0x991C1C1E)]
-                  : [
-                      Colors.white.withValues(alpha: 0.74),
-                      Colors.white.withValues(alpha: 0.50),
-                    ])
-              : (isDark
-                  ? const [Color(0xE82C2C2E), Color(0xDD1C1C1E)]
-                  : [
-                      Colors.white.withValues(alpha: 0.92),
-                      Colors.white.withValues(alpha: 0.84),
-                    ]),
+              ? chrome.composerPillGradient
+              : [
+                  chrome.composerPillGradient.first.withValues(alpha: 0.92),
+                  chrome.composerPillGradient.last.withValues(alpha: 0.86),
+                ],
         ),
       ),
       child: AnimatedSize(
@@ -1730,7 +1754,8 @@ class _ChatComposerState extends State<ChatComposer>
           children: [
             if (widget.editingMessage != null)
               ChatReplyPreview(
-                isDark: isDark,
+                isDark: useDark,
+                accent: chrome.readableAccent,
                 icon: CupertinoIcons.pencil,
                 title: 'Editing message',
                 subtitle: widget.editingMessage!.content,
@@ -1738,13 +1763,14 @@ class _ChatComposerState extends State<ChatComposer>
               )
             else if (widget.replyingMessage != null)
               ChatReplyPreview(
-                isDark: isDark,
+                isDark: useDark,
+                accent: chrome.readableAccent,
                 title: _replyTitle(),
                 subtitle: _replySubtitle(),
-                thumbnail: _replyThumbnail(),
+                thumbnail: _replyThumbnail(chrome),
                 onCancel: widget.onCancelReply,
               ),
-            _barContent(isDark),
+            _barContent(chrome),
           ],
         ),
       ),
@@ -1757,24 +1783,27 @@ class _ChatComposerState extends State<ChatComposer>
         borderRadius: BorderRadius.circular(24),
         boxShadow: [
           BoxShadow(
-            color: Colors.black.withValues(alpha: isDark ? 0.28 : 0.08),
+            color: Colors.black.withValues(alpha: useDark ? 0.28 : 0.08),
             blurRadius: 16,
             offset: const Offset(0, 3),
           ),
           BoxShadow(
-            color: Colors.black.withValues(alpha: isDark ? 0.14 : 0.04),
+            color: Colors.black.withValues(alpha: useDark ? 0.14 : 0.04),
             blurRadius: 4,
             offset: const Offset(0, 1),
           ),
         ],
       ),
       child: CustomPaint(
-        foregroundPainter: _GlassRimPainter(radius: 24, isDark: isDark),
+        foregroundPainter: _GlassRimPainter(
+          radius: 24,
+          colors: chrome.composerRimColors,
+        ),
         child: ClipRRect(
           borderRadius: BorderRadius.circular(24),
           child: useBlur
               ? BackdropFilter(
-                  filter: ImageFilter.blur(sigmaX: 30, sigmaY: 30),
+                  filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
                   child: pillBody,
                 )
               : pillBody,
@@ -1794,16 +1823,16 @@ class _ChatComposerState extends State<ChatComposer>
               child: AnimatedOpacity(
                 opacity: holding ? 1 : 0,
                 duration: const Duration(milliseconds: 150),
-                child: VoiceLockPill(progress: v.lockProgress, isDark: isDark),
+                child: VoiceLockPill(progress: v.lockProgress, isDark: useDark),
               ),
             ),
           ),
-        _mergingButton(slot: 1, child: _buildCameraButton(isDark)),
-        _mergingButton(slot: 2, child: _buildGifButton(isDark)),
+        _mergingButton(slot: 1, child: _buildCameraButton(chrome)),
+        _mergingButton(slot: 2, child: _buildGifButton(chrome)),
         Positioned(
           right: _pad + 4,
           bottom: _pad + (_slot - _ctl) / 2,   // = 8, same gap as the + button
-          child: _buildTrailingAction(isDark),
+          child: _buildTrailingAction(chrome),
         ),
       ],
     );
@@ -1813,26 +1842,35 @@ class _ChatComposerState extends State<ChatComposer>
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final isIos = Theme.of(context).platform == TargetPlatform.iOS;
-    final bar = ListenableBuilder(
-      listenable: _voice,
-      builder: (context, _) => _buildComposerBar(isDark, isIos: isIos),
-    );
 
     return AnimatedBuilder(
-      animation: Listenable.merge([_gifAnim, _searchAnim, _insetTick]),
-      child: bar,
-      builder: (context, bar) {
+      animation: Listenable.merge([
+        _gifAnim,
+        _searchAnim,
+        _insetTick,
+        _voice,
+        AppPreferences.chatWallpaperNotifier,
+        AppPreferences.chatBubbleColorNotifier,
+        SharedChatThemes.active.listen(widget.conversation.id),
+      ]),
+      builder: (context, _) {
+        final chrome = ChatThemeChromeColors.resolve(
+          chatId: widget.conversation.id,
+          backgroundUrl: widget.conversation.backgroundUrl,
+          isDark: isDark,
+        );
+        final bar = _buildComposerBar(isDark, isIos: isIos, chrome: chrome);
         final l = _layout();
         _rememberKeyboard(l.inset);
         _trackSettle(l.inset, widget.inputFocusNode.hasFocus);
         // catches pill height changes (multi-line text, reply bar...)
-        WidgetsBinding.instance.addPostFrameCallback((_) => _publishSpace());
+        _schedulePublishSpace();
 
         final panelBottomPad =
             l.safeBottom * (1 - (l.inset / _targetPanelHeight()).clamp(0.0, 1.0));
         final horizontalPad = isIos ? 12.0 : 10.0;
-        final canvas = AppTheme.chatCanvas(isDark);
-        final showIosBottomFade = isIos && !_showGifPicker && l.inset < 10;
+        final showBottomFade =
+            !_showGifPicker && l.inset < 10 && (isIos || chrome.hasThemedBackdrop);
 
         return Column(
           mainAxisSize: MainAxisSize.min,
@@ -1846,16 +1884,13 @@ class _ChatComposerState extends State<ChatComposer>
                 child: IgnorePointer(
                   ignoring: l.s > 0.5,
                   child: DecoratedBox(
-                    decoration: showIosBottomFade
+                    decoration: showBottomFade
                         ? BoxDecoration(
                             gradient: LinearGradient(
                               begin: Alignment.topCenter,
                               end: Alignment.bottomCenter,
-                              stops: const [0.76, 1.0],
-                              colors: [
-                                canvas.withValues(alpha: 0.0),
-                                canvas.withValues(alpha: isDark ? 0.28 : 0.22),
-                              ],
+                              stops: const [0.38, 1.0],
+                              colors: chrome.composerBottomFadeColors,
                             ),
                           )
                         : const BoxDecoration(),
@@ -1934,9 +1969,9 @@ class VoiceBars extends StatelessWidget {
 }
 
 class _GlassRimPainter extends CustomPainter {
-  const _GlassRimPainter({required this.radius, required this.isDark});
+  const _GlassRimPainter({required this.radius, required this.colors});
   final double radius;
-  final bool isDark;
+  final List<Color> colors;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -1950,17 +1985,7 @@ class _GlassRimPainter extends CustomPainter {
       ..shader = LinearGradient(
         begin: Alignment.topLeft,
         end: Alignment.bottomRight,
-        colors: isDark
-            ? [
-                Colors.white.withValues(alpha: 0.38),
-                Colors.white.withValues(alpha: 0.04),
-                Colors.white.withValues(alpha: 0.14),
-              ]
-            : [
-                Colors.white.withValues(alpha: 0.95),
-                Colors.black.withValues(alpha: 0.05),
-                Colors.white.withValues(alpha: 0.70),
-              ],
+        colors: colors,
         stops: const [0.0, 0.55, 1.0],
       ).createShader(Offset.zero & size);
     canvas.drawRRect(rrect, paint);
@@ -1968,7 +1993,7 @@ class _GlassRimPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_GlassRimPainter o) =>
-      o.radius != radius || o.isDark != isDark;
+      o.radius != radius || !listEquals(o.colors, colors);
 }
 
 /// Full-screen rect minus the composer pill, so the blur skips the composer.

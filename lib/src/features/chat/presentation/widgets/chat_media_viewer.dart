@@ -6,6 +6,7 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:video_player/video_player.dart';
@@ -15,6 +16,7 @@ import '../../../../core/utils/app_toast.dart';
 import '../../domain/entities/chat_message.dart';
 import '../../domain/services/attachment_cache_service.dart';
 import '../../domain/services/chat_media_downloader.dart';
+import 'smooth_viewer_image.dart';
 
 // ─────────────────────────── controller + scope ───────────────────────────
 
@@ -30,6 +32,7 @@ class ChatMediaController extends ChangeNotifier {
   Future<bool> Function(ChatMessage)? onToggleStar;
 
   List<ChatMessage> _all = const [];
+  List<ChatMessage> _media = const [];
   String _sig = '';
   bool _disposed = false;
 
@@ -37,13 +40,19 @@ class ChatMediaController extends ChangeNotifier {
     if (m.isDeleted || m.type == 'sticker') return false;
     final u = m.mediaUrl;
     if (u == null || u.isEmpty) return false;
+    if (ChatMediaDownloader.isGif(type: m.type, name: m.fileName, url: u)) {
+      return false;
+    }
     final k = ChatMediaDownloader.kindOf(type: m.type, name: m.fileName, url: u);
     return k == MediaKind.image || k == MediaKind.video;
   }
 
-  List<ChatMessage> get media => _all.where(isMedia).toList();
+  List<ChatMessage> get media => _media;
 
   ChatMessage? byId(String id) {
+    for (final m in _media) {
+      if (m.id == id) return m;
+    }
     for (final m in _all) {
       if (m.id == id) return m;
     }
@@ -69,9 +78,14 @@ class ChatMediaController extends ChangeNotifier {
     final s = b.toString();
     if (s == _sig) return;
     _sig = s;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
+    _media = msgs.where(isMedia).toList(growable: false);
+    if (WidgetsBinding.instance.schedulerPhase == SchedulerPhase.idle) {
       if (!_disposed) notifyListeners();
-    });
+    } else {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!_disposed) notifyListeners();
+      });
+    }
   }
 
   void react(ChatMessage m, String e) => onReact?.call(m, m.reaction == e ? '' : e);
@@ -233,8 +247,11 @@ class _MediaResolver {
 
   static void invalidate(ChatMessage m) {
     final key = '${m.id}|${m.mediaUrl}';
+    final oldPath = _memCache.remove(key);
     _futures.remove(key);
-    _memCache.remove(key);
+    if (oldPath != null && oldPath != m.mediaUrl) {
+      AttachmentCacheService.instance.invalidatePath(oldPath);
+    }
   }
 
   static Future<String?> _go(String chatId, ChatMessage m) async {
@@ -337,7 +354,7 @@ class _Glass extends StatelessWidget {
   Widget build(BuildContext context) => ClipRRect(
         borderRadius: BorderRadius.circular(radius),
         child: BackdropFilter(
-          filter: ui.ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+          filter: ui.ImageFilter.blur(sigmaX: 10, sigmaY: 10),
           child: Container(
             padding: padding,
             decoration: BoxDecoration(
@@ -481,10 +498,12 @@ class _ThumbState extends State<_Thumb> {
   late final bool _vid = _isVideoMsg(widget.msg);
   String? _path;
   bool _loading = true;
+  StreamSubscription<String>? _cacheSub;
 
   @override
   void initState() {
     super.initState();
+    _cacheSub = AttachmentCacheService.instance.updates.listen(_onCacheUpdate);
     final syncP = _MediaResolver.localSync(widget.msg);
     if (syncP != null) {
       _path = syncP;
@@ -492,6 +511,27 @@ class _ThumbState extends State<_Thumb> {
     } else {
       _load();
     }
+  }
+
+  void _onCacheUpdate(String updatedUrl) {
+    if (!mounted || _path != null) return;
+    final myUrl = widget.msg.mediaUrl ?? '';
+    if (myUrl.isEmpty || !AttachmentCacheService.matchesUrl(updatedUrl, myUrl)) {
+      return;
+    }
+    final syncP = _MediaResolver.localSync(widget.msg);
+    if (syncP != null) {
+      setState(() {
+        _path = syncP;
+        _loading = false;
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _cacheSub?.cancel();
+    super.dispose();
   }
 
   @override
@@ -555,8 +595,14 @@ class _ThumbState extends State<_Thumb> {
                 size: 12, color: Colors.white)),
       ]);
     }
-    return Image.file(File(p),
-        fit: BoxFit.cover, cacheWidth: 120, errorBuilder: (_, __, ___) => _empty);
+    return Image.file(
+      File(p),
+      fit: BoxFit.cover,
+      cacheWidth: 120,
+      filterQuality: FilterQuality.low,
+      gaplessPlayback: true,
+      errorBuilder: (_, _, _) => _empty,
+    );
   }
 }
 
@@ -685,12 +731,21 @@ class _MediaPagerViewerState extends State<MediaPagerViewer>
     with TickerProviderStateMixin {
   static const double _slot = 52;
   static const _speeds = [1.0, 1.5, 2.0, 0.5];
+  static const int _keepRadius = 3;
+  static const int _prefetchRadius = 2;
 
   late List<ChatMessage> _items;
+  late List<String> _itemKeys;
+  late Map<String, int> _idToIndex;
   late int _index;
   late String _curId;
   late final PageController _page;
   final ScrollController _thumbs = ScrollController();
+
+  final ViewerImagePinPool _pinPool = ViewerImagePinPool();
+  bool _depsReady = false;
+  bool _isScrolling = false;
+  bool _pendingSync = false;
 
   bool _chrome = true, _zoomed = false, _picker = false, _ended = false;
   double _dy = 0, _snapFrom = 0, _speed = 1;
@@ -712,19 +767,32 @@ class _MediaPagerViewerState extends State<MediaPagerViewer>
   void initState() {
     super.initState();
     _items = widget.ctl.media;
-    _index = math.max(0, _items.indexWhere((m) => m.id == widget.initialId));
+    _rebuildKeyIndex();
+    _index = _items.isEmpty
+        ? 0
+        : math.max(0, _items.indexWhere((m) => m.id == widget.initialId));
     _curId = _items.isEmpty ? '' : _items[_index].id;
     _page = PageController(initialPage: _index);
     widget.ctl.addListener(_sync);
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       if (_items.isEmpty) {
         Navigator.of(context).maybePop();
         return;
       }
       _centerThumb(animate: false);
       _activate();
-      widget.ctl.loadOlder();
+      if (_index < 6) widget.ctl.loadOlder();
     });
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_depsReady && _items.isNotEmpty) {
+      _depsReady = true;
+      _warmWindow(_index);
+    }
   }
 
   @override
@@ -736,35 +804,127 @@ class _MediaPagerViewerState extends State<MediaPagerViewer>
     _thumbs.dispose();
     _vc?.removeListener(_tick);
     _vc?.dispose();
+    _pinPool.dispose();
     super.dispose();
+  }
+
+  void _rebuildKeyIndex() {
+    final keys = List<String>.filled(_items.length, '');
+    final map = <String, int>{};
+    for (var idx = 0; idx < _items.length; idx++) {
+      final m = _items[idx];
+      final base = m.id.isNotEmpty
+          ? m.id
+          : '${m.timestamp.microsecondsSinceEpoch}|${m.mediaUrl}';
+      var key = base;
+      var dup = 1;
+      while (map.containsKey(key)) {
+        key = '$base#$dup';
+        dup++;
+      }
+      keys[idx] = key;
+      map[key] = idx;
+    }
+    _itemKeys = keys;
+    _idToIndex = map;
+  }
+
+  bool _sameItemList(List<ChatMessage> a, List<ChatMessage> b) {
+    if (identical(a, b)) return true;
+    if (a.length != b.length) return false;
+    for (var k = 0; k < a.length; k++) {
+      final x = a[k];
+      final y = b[k];
+      if (x.id != y.id ||
+          x.mediaUrl != y.mediaUrl ||
+          x.reaction != y.reaction ||
+          x.isSaved != y.isSaved ||
+          x.status != y.status) {
+        return false;
+      }
+    }
+    return true;
   }
 
   // ── data sync (reaction / star / delete / new messages) ──
   void _sync() {
     if (!mounted) return;
+    if (_isScrolling) {
+      _pendingSync = true;
+      return;
+    }
     final next = widget.ctl.media;
     if (next.isEmpty) {
       Navigator.of(context).maybePop();
       return;
     }
+    if (_sameItemList(_items, next)) {
+      setState(() {});
+      return;
+    }
     var i = next.indexWhere((m) => m.id == _curId);
     final removed = i < 0;
     if (removed) i = math.min(_index, next.length - 1);
-    setState(() => _items = next);
+
     if (i != _index || removed) {
-      _index = i;
-      _curId = next[i].id;
+      _items = next;
+      _rebuildKeyIndex();
+      // Keep the viewport locked to the same pixel page on the exact same
+      // build frame so prepended older messages never flash a wrong frame.
+      if (_page.hasClients &&
+          _page.position.hasPixels &&
+          _page.position.hasViewportDimension) {
+        _page.position.correctPixels(i * _page.position.viewportDimension);
+      }
+      setState(() {
+        _index = i;
+        _curId = next[i].id;
+        if (removed) _zoomed = false;
+      });
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (_page.hasClients) _page.jumpToPage(i);
+        if (!mounted) return;
         _centerThumb(animate: false);
       });
-      _activate();
+      if (removed) {
+        _activate();
+      }
+      _warmWindow(i);
+    } else {
+      setState(() {
+        _items = next;
+        _rebuildKeyIndex();
+      });
+      _warmWindow(i);
+    }
+  }
+
+  void _disposeVideoController() {
+    final old = _vc;
+    if (old == null && _vcId == null && _failedId == null && !_ended) {
+      return;
+    }
+    old?.removeListener(_tick);
+    setState(() {
+      _vc = null;
+      _vcId = null;
+      _failedId = null;
+      _ended = false;
+    });
+    if (old != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => old.dispose());
     }
   }
 
   // ── video (one controller, only for the visible page) ──
   Future<void> _activate() async {
     final gen = ++_gen;
+    final m = _msg;
+    if (!_isVideoMsg(m)) {
+      _disposeVideoController();
+      return;
+    }
+    if (_vcId == m.id && _vc != null) return;
+
     final old = _vc;
     old?.removeListener(_tick);
     setState(() {
@@ -773,10 +933,10 @@ class _MediaPagerViewerState extends State<MediaPagerViewer>
       _failedId = null;
       _ended = false;
     });
-    WidgetsBinding.instance.addPostFrameCallback((_) => old?.dispose());
+    if (old != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => old.dispose());
+    }
 
-    final m = _msg;
-    if (!_isVideoMsg(m)) return;
     final path = await _MediaResolver.resolve(widget.ctl.chatId, m);
     if (!mounted || gen != _gen) return;
     if (path == null) {
@@ -873,8 +1033,11 @@ class _MediaPagerViewerState extends State<MediaPagerViewer>
 
   // ── paging ──
   void _onPage(int i) {
-    if (i == _index) return;
+    if (i == _index || i < 0 || i >= _items.length) return;
     HapticFeedback.selectionClick();
+    if (_vc != null && _vcId != _items[i].id) {
+      unawaited(_vc!.pause());
+    }
     setState(() {
       _index = i;
       _curId = _items[i].id;
@@ -882,14 +1045,91 @@ class _MediaPagerViewerState extends State<MediaPagerViewer>
       _picker = false;
     });
     _centerThumb();
-    _activate();
-    if (i < 6 || i >= _items.length - 3) widget.ctl.loadOlder();
+    if (!_isScrolling) {
+      _warmWindow(i);
+      if (_isVideoMsg(_items[i])) {
+        _activate();
+      }
+    }
+    if (i < 6) widget.ctl.loadOlder();
+  }
+
+  void _onScrollSettled() {
+    if (!mounted) return;
+    if (_page.hasClients && _page.position.hasPixels && _page.position.hasViewportDimension) {
+      final p = _page.page;
+      if (p != null) {
+        final settled = p.round().clamp(0, _items.length - 1);
+        if (settled != _index) {
+          _onPage(settled);
+        }
+      }
+    }
+    if (_pendingSync) {
+      _pendingSync = false;
+      _sync();
+      if (!mounted) return;
+    }
+    if (_items.isNotEmpty) {
+      _warmWindow(_index);
+      final current = _msg;
+      if (!_isVideoMsg(current) && _vc != null) {
+        _disposeVideoController();
+      } else if (_isVideoMsg(current) && _vcId != current.id && _failedId != current.id) {
+        _activate();
+      }
+    }
+  }
+
+  /// Resolves and pre-decodes images in a sliding window around [center],
+  /// keeping decoded bitmaps pinned via [ViewerImagePinPool] so sliding
+  /// forward OR backward never drops frames or blinks.
+  void _warmWindow(int center) {
+    if (!mounted || _items.isEmpty) return;
+    final config = createLocalImageConfiguration(context);
+    final wantedPaths = <String>{};
+
+    const offsets = [0, 1, -1, 2, -2, 3, -3];
+    for (final off in offsets) {
+      final idx = center + off;
+      if (idx < 0 || idx >= _items.length) continue;
+      final it = _items[idx];
+      if (_isVideoMsg(it)) continue;
+
+      final syncP = _MediaResolver.localSync(it);
+      if (syncP != null) {
+        wantedPaths.add(syncP);
+        _pinPool.pinPath(syncP, config, isMounted: () => mounted);
+      } else if (off.abs() <= _prefetchRadius) {
+        final itemId = it.id;
+        _MediaResolver.resolve(widget.ctl.chatId, it).then((p) {
+          if (!mounted || p == null) return;
+          final currentIdx = _items.indexWhere((m) => m.id == itemId);
+          if (currentIdx < 0 || (currentIdx - _index).abs() > _keepRadius) {
+            return;
+          }
+          _pinPool.pinPath(
+            p,
+            createLocalImageConfiguration(context),
+            isMounted: () => mounted,
+          );
+        });
+      }
+    }
+
+    _pinPool.pruneExcept(wantedPaths);
   }
 
   void _goTo(int i) {
+    if (i < 0 || i >= _items.length) return;
     HapticFeedback.selectionClick();
+    _warmWindow(i);
     if ((i - _index).abs() > 2) {
       _page.jumpToPage(i);
+      _onPage(i);
+      if (_isVideoMsg(_items[i])) {
+        _activate();
+      }
     } else {
       _page.animateToPage(i,
           duration: const Duration(milliseconds: 280), curve: Curves.easeOutCubic);
@@ -945,35 +1185,64 @@ class _MediaPagerViewerState extends State<MediaPagerViewer>
             offset: Offset(0, _dy),
             child: Transform.scale(
               scale: 1 - p * 0.12,
-              child: PageView.builder(
-                controller: _page,
-                physics: _zoomed
-                    ? const NeverScrollableScrollPhysics()
-                    : const BouncingScrollPhysics(),
-                itemCount: _items.length,
-                onPageChanged: _onPage,
-                itemBuilder: (_, i) {
-                  final it = _items[i];
-                  if (_isVideoMsg(it)) {
-                    return _VideoPage(
-                      key: ValueKey(it.id),
+              child: NotificationListener<ScrollNotification>(
+                onNotification: (n) {
+                  if (n.depth != 0) return false;
+                  if (n is ScrollStartNotification) {
+                    _isScrolling = true;
+                  } else if (n is ScrollUpdateNotification) {
+                    if (n.metrics is PageMetrics) {
+                      final page = (n.metrics as PageMetrics).page;
+                      if (page != null && _items.isNotEmpty) {
+                        final rounded = page.round().clamp(0, _items.length - 1);
+                        if (rounded != _index) {
+                          _onPage(rounded);
+                        }
+                      }
+                    }
+                  } else if (n is ScrollEndNotification) {
+                    _isScrolling = false;
+                    _onScrollSettled();
+                  }
+                  return false;
+                },
+                child: PageView.builder(
+                  controller: _page,
+                  physics: _zoomed
+                      ? const NeverScrollableScrollPhysics()
+                      : const BouncingScrollPhysics(),
+                  allowImplicitScrolling: true,
+                  scrollCacheExtent: const ScrollCacheExtent.viewport(2.0),
+                  findChildIndexCallback: (Key key) =>
+                      key is ValueKey<String> ? _idToIndex[key.value] : null,
+                  itemCount: _items.length,
+                  onPageChanged: _onPage,
+                  itemBuilder: (_, i) {
+                    final it = _items[i];
+                    final pageKey = ValueKey<String>(_itemKeys[i]);
+                    if (_isVideoMsg(it)) {
+                      return _VideoPage(
+                        key: pageKey,
+                        msg: it,
+                        chatId: widget.ctl.chatId,
+                        controller: _vcId == it.id ? _vc : null,
+                        isActive: i == _index,
+                        failed: _failedId == it.id,
+                        onTogglePlay: _togglePlay,
+                        onSeek: _seek,
+                      );
+                    }
+                    return _ImagePage(
+                      key: pageKey,
                       msg: it,
                       chatId: widget.ctl.chatId,
-                      controller: _vcId == it.id ? _vc : null,
-                      failed: _failedId == it.id,
-                      onTogglePlay: _togglePlay,
-                      onSeek: _seek,
+                      pinPool: _pinPool,
+                      onZoom: (z) {
+                        if (z != _zoomed) setState(() => _zoomed = z);
+                      },
                     );
-                  }
-                  return _ImagePage(
-                    key: ValueKey(it.id),
-                    msg: it,
-                    chatId: widget.ctl.chatId,
-                    onZoom: (z) {
-                      if (z != _zoomed) setState(() => _zoomed = z);
-                    },
-                  );
-                },
+                  },
+                ),
               ),
             ),
           ),
@@ -1159,37 +1428,37 @@ class _MediaPagerViewerState extends State<MediaPagerViewer>
         child: Stack(
           children: [
             LayoutBuilder(
-              builder: (_, cs) => ListView.builder(
-                controller: _thumbs,
-                physics: const BouncingScrollPhysics(),
-                scrollDirection: Axis.horizontal,
-                itemExtent: _slot,
-                padding: EdgeInsets.symmetric(horizontal: math.max(0.0, (cs.maxWidth - _slot) / 2)),
-                itemCount: _items.length,
-                itemBuilder: (_, i) {
-                  final sel = i == _index;
-                  return GestureDetector(
-                    key: ValueKey(_items[i].id),
-                    onTap: () => _goTo(i),
-                    child: Center(
-                      child: AnimatedContainer(
-                        duration: const Duration(milliseconds: 180),
-                        curve: Curves.easeOut,
-                        width: sel ? 46 : 38,
-                        height: sel ? 58 : 46,
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(9),
-                          border: Border.all(
-                              color: sel ? Colors.white : Colors.transparent, width: 2),
-                        ),
-                        child: ClipRRect(
-                          borderRadius: BorderRadius.circular(7),
-                          child: _Thumb(_items[i], widget.ctl.chatId),
+              builder: (_, cs) => RepaintBoundary(
+                child: ListView.builder(
+                  controller: _thumbs,
+                  physics: const BouncingScrollPhysics(),
+                  scrollDirection: Axis.horizontal,
+                  itemExtent: _slot,
+                  padding: EdgeInsets.symmetric(horizontal: math.max(0.0, (cs.maxWidth - _slot) / 2)),
+                  itemCount: _items.length,
+                  itemBuilder: (_, i) {
+                    final sel = i == _index;
+                    return GestureDetector(
+                      key: ValueKey(_items[i].id),
+                      onTap: () => _goTo(i),
+                      child: Center(
+                        child: Container(
+                          width: sel ? 46 : 38,
+                          height: sel ? 58 : 46,
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(9),
+                            border: Border.all(
+                                color: sel ? Colors.white : Colors.transparent, width: 2),
+                          ),
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(7),
+                            child: _Thumb(_items[i], widget.ctl.chatId),
+                          ),
                         ),
                       ),
-                    ),
-                  );
-                },
+                    );
+                  },
+                ),
               ),
             ),
             if (widget.ctl.loadingOlder)
@@ -1210,40 +1479,58 @@ class _MediaPagerViewerState extends State<MediaPagerViewer>
 class _ImagePage extends StatefulWidget {
   final ChatMessage msg;
   final String chatId;
+  final ViewerImagePinPool pinPool;
   final ValueChanged<bool> onZoom;
-  const _ImagePage(
-      {super.key, required this.msg, required this.chatId, required this.onZoom});
+  const _ImagePage({
+    super.key,
+    required this.msg,
+    required this.chatId,
+    required this.pinPool,
+    required this.onZoom,
+  });
 
   @override
   State<_ImagePage> createState() => _ImagePageState();
 }
 
-class _ImagePageState extends State<_ImagePage> with SingleTickerProviderStateMixin {
-  final _tc = TransformationController();
-  late final AnimationController _anim =
-      AnimationController(vsync: this, duration: const Duration(milliseconds: 240));
-  Animation<Matrix4>? _mat;
+class _ImagePageState extends State<_ImagePage> {
   String? _path;
-  bool _loading = true;
-  Offset _tapAt = Offset.zero;
-  bool _zoom = false;
+  bool _loading = false;
+  int _loadGen = 0;
+  StreamSubscription<String>? _cacheSub;
 
   @override
   void initState() {
     super.initState();
-    _anim.addListener(() {
-      if (_mat != null) {
-        _tc.value = _mat!.value;
-        _check();
-      }
-    });
+    _cacheSub = AttachmentCacheService.instance.updates.listen(_onCacheUpdate);
     final syncP = _MediaResolver.localSync(widget.msg);
     if (syncP != null) {
       _path = syncP;
-      _loading = false;
     } else {
+      _loading = true;
       _load();
     }
+  }
+
+  void _onCacheUpdate(String updatedUrl) {
+    if (!mounted || _path != null) return;
+    final myUrl = widget.msg.mediaUrl ?? '';
+    if (myUrl.isEmpty || !AttachmentCacheService.matchesUrl(updatedUrl, myUrl)) {
+      return;
+    }
+    final syncP = _MediaResolver.localSync(widget.msg);
+    if (syncP != null) {
+      setState(() {
+        _path = syncP;
+        _loading = false;
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _cacheSub?.cancel();
+    super.dispose();
   }
 
   @override
@@ -1257,97 +1544,54 @@ class _ImagePageState extends State<_ImagePage> with SingleTickerProviderStateMi
           _loading = false;
         });
       } else {
-        _load();
+        _load(keepExistingPath: old.msg.id == widget.msg.id && _path != null);
       }
     }
   }
 
-  Future<void> _load({bool force = false}) async {
+  Future<void> _load({bool force = false, bool keepExistingPath = false}) async {
+    final gen = ++_loadGen;
     if (force) {
+      final oldPath = _path;
+      if (oldPath != null) {
+        widget.pinPool.evictPath(oldPath);
+        if (oldPath != widget.msg.mediaUrl) {
+          try {
+            final f = File(oldPath);
+            if (f.existsSync()) f.deleteSync();
+          } catch (_) {}
+        }
+      }
       _MediaResolver.invalidate(widget.msg);
+      if (mounted) {
+        setState(() {
+          _loading = true;
+          _path = null;
+        });
+      }
+    } else if (!keepExistingPath && !_loading) {
       setState(() => _loading = true);
     }
-    final p = await _MediaResolver.resolve(widget.chatId, widget.msg);
-    if (!mounted) return;
+
+    final resolved = await _MediaResolver.resolve(widget.chatId, widget.msg);
+    if (!mounted || gen != _loadGen) return;
     setState(() {
-      _path = p;
+      _path = resolved;
       _loading = false;
     });
   }
 
   @override
-  void dispose() {
-    _anim.dispose();
-    _tc.dispose();
-    super.dispose();
-  }
-
-  void _check() {
-    final z = _tc.value.getMaxScaleOnAxis() > 1.03;
-    if (z != _zoom) {
-      _zoom = z;
-      widget.onZoom(z);
-    }
-  }
-
-  void _doubleTap() {
-    HapticFeedback.selectionClick();
-    final begin = _tc.value;
-    final zoomed = begin.getMaxScaleOnAxis() > 1.03;
-    const s = 2.5;
-    final end = zoomed
-        ? Matrix4.identity()
-        : (Matrix4.translationValues(-_tapAt.dx * (s - 1), -_tapAt.dy * (s - 1), 0)
-          ..multiply(Matrix4.diagonal3Values(s, s, 1)));
-    _mat = Matrix4Tween(begin: begin, end: end)
-        .animate(CurvedAnimation(parent: _anim, curve: Curves.easeOutCubic));
-    _anim.forward(from: 0);
-  }
-
-  @override
   Widget build(BuildContext context) {
-    if (_loading) {
-      return const Center(
-          child: CupertinoActivityIndicator(color: Colors.white, radius: 14));
-    }
-    final p = _path;
-    if (p == null) return _error();
-    return GestureDetector(
-      onDoubleTapDown: (d) => _tapAt = d.localPosition,
-      onDoubleTap: _doubleTap,
-      child: InteractiveViewer(
-        transformationController: _tc,
-        minScale: 1,
-        maxScale: 5,
-        onInteractionUpdate: (_) => _check(),
-        onInteractionEnd: (_) => _check(),
-        child: Center(
-          child: Image.file(File(p),
-              fit: BoxFit.contain,
-              filterQuality: FilterQuality.medium,
-              gaplessPlayback: true,
-              errorBuilder: (_, __, ___) => _error()),
-        ),
-      ),
+    return SmoothZoomImage(
+      itemId: widget.msg.id,
+      localPath: _path,
+      isResolvingPath: _loading,
+      maxScale: 5.0,
+      onZoomChanged: widget.onZoom,
+      onRetry: () => _load(force: true),
     );
   }
-
-  Widget _error() => Center(
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
-          const Icon(Icons.broken_image_rounded, size: 48, color: Colors.white38),
-          const SizedBox(height: 10),
-          const Text('Could not load photo',
-              style: TextStyle(color: Colors.white70, fontSize: 14)),
-          const SizedBox(height: 10),
-          CupertinoButton(
-            color: Colors.white24,
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
-            borderRadius: BorderRadius.circular(20),
-            onPressed: () => _load(force: true),
-            child: const Text('Retry', style: TextStyle(color: Colors.white, fontSize: 13)),
-          ),
-        ]),
-      );
 }
 
 // ── video page (poster → video, big play button, double-tap ±10s) ──
@@ -1355,6 +1599,7 @@ class _VideoPage extends StatefulWidget {
   final ChatMessage msg;
   final String chatId;
   final VideoPlayerController? controller;
+  final bool isActive;
   final bool failed;
   final VoidCallback onTogglePlay;
   final ValueChanged<int> onSeek;
@@ -1363,6 +1608,7 @@ class _VideoPage extends StatefulWidget {
     required this.msg,
     required this.chatId,
     required this.controller,
+    required this.isActive,
     required this.failed,
     required this.onTogglePlay,
     required this.onSeek,
@@ -1373,31 +1619,79 @@ class _VideoPage extends StatefulWidget {
 }
 
 class _VideoPageState extends State<_VideoPage> {
-  late final Future<String?> _path = _MediaResolver.resolve(widget.chatId, widget.msg);
+  String? _path;
+  int _loadGen = 0;
   double _tapX = 0;
+  StreamSubscription<String>? _cacheSub;
+
+  @override
+  void initState() {
+    super.initState();
+    _cacheSub = AttachmentCacheService.instance.updates.listen(_onCacheUpdate);
+    final syncP = _MediaResolver.localSync(widget.msg);
+    if (syncP != null) {
+      _path = syncP;
+    } else {
+      _resolvePath();
+    }
+  }
+
+  @override
+  void didUpdateWidget(_VideoPage old) {
+    super.didUpdateWidget(old);
+    if (old.msg.id != widget.msg.id || old.msg.mediaUrl != widget.msg.mediaUrl) {
+      final syncP = _MediaResolver.localSync(widget.msg);
+      if (syncP != null) {
+        setState(() => _path = syncP);
+      } else {
+        _path = null;
+        _resolvePath();
+      }
+    }
+  }
+
+  void _onCacheUpdate(String updatedUrl) {
+    if (!mounted || _path != null) return;
+    final myUrl = widget.msg.mediaUrl ?? '';
+    if (myUrl.isEmpty || !AttachmentCacheService.matchesUrl(updatedUrl, myUrl)) {
+      return;
+    }
+    final syncP = _MediaResolver.localSync(widget.msg);
+    if (syncP != null) {
+      setState(() => _path = syncP);
+    }
+  }
+
+  Future<void> _resolvePath() async {
+    final gen = ++_loadGen;
+    final p = await _MediaResolver.resolve(widget.chatId, widget.msg);
+    if (!mounted || gen != _loadGen || p == null) return;
+    setState(() => _path = p);
+  }
+
+  @override
+  void dispose() {
+    _cacheSub?.cancel();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
     final c = widget.controller;
+    final p = _path;
     return LayoutBuilder(
       builder: (_, cs) => GestureDetector(
         behavior: HitTestBehavior.translucent,
         onDoubleTapDown: (d) => _tapX = d.localPosition.dx,
         onDoubleTap: c == null ? null : () => widget.onSeek(_tapX < cs.maxWidth / 2 ? -10 : 10),
         child: Stack(fit: StackFit.expand, children: [
-          FutureBuilder<String?>(
-            future: _path,
-            builder: (_, s) {
-              final p = s.data;
-              if (p == null) return const SizedBox.shrink();
-              return FutureBuilder<Uint8List?>(
-                future: _Poster.of(p),
-                builder: (_, ps) => ps.data == null
-                    ? const SizedBox.shrink()
-                    : Image.memory(ps.data!, fit: BoxFit.contain, gaplessPlayback: true),
-              );
-            },
-          ),
+          if (p != null)
+            FutureBuilder<Uint8List?>(
+              future: _Poster.of(p),
+              builder: (_, ps) => ps.data == null
+                  ? const SizedBox.shrink()
+                  : Image.memory(ps.data!, fit: BoxFit.contain, gaplessPlayback: true),
+            ),
           if (c != null)
             Center(
               child: AspectRatio(
@@ -1414,7 +1708,7 @@ class _VideoPageState extends State<_VideoPage> {
                     style: TextStyle(color: Colors.white, fontSize: 15)),
               ]),
             )
-          else
+          else if (widget.isActive)
             const Center(child: CupertinoActivityIndicator(color: Colors.white, radius: 14)),
           if (c != null)
             ValueListenableBuilder<VideoPlayerValue>(
@@ -1694,10 +1988,12 @@ class _AlbumTile extends StatefulWidget {
 class _AlbumTileState extends State<_AlbumTile> {
   String? _path;
   bool _loading = true;
+  StreamSubscription<String>? _cacheSub;
 
   @override
   void initState() {
     super.initState();
+    _cacheSub = AttachmentCacheService.instance.updates.listen(_onCacheUpdate);
     final syncP = _MediaResolver.localSync(widget.msg);
     if (syncP != null) {
       _path = syncP;
@@ -1705,6 +2001,27 @@ class _AlbumTileState extends State<_AlbumTile> {
     } else {
       _load();
     }
+  }
+
+  void _onCacheUpdate(String updatedUrl) {
+    if (!mounted || _path != null) return;
+    final myUrl = widget.msg.mediaUrl ?? '';
+    if (myUrl.isEmpty || !AttachmentCacheService.matchesUrl(updatedUrl, myUrl)) {
+      return;
+    }
+    final syncP = _MediaResolver.localSync(widget.msg);
+    if (syncP != null) {
+      setState(() {
+        _path = syncP;
+        _loading = false;
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _cacheSub?.cancel();
+    super.dispose();
   }
 
   @override
@@ -1791,16 +2108,23 @@ class _AlbumTileState extends State<_AlbumTile> {
                         width: double.infinity, fit: BoxFit.fitWidth, gaplessPlayback: true),
               );
             }
+            final dpr = MediaQuery.devicePixelRatioOf(context);
+            final cacheW =
+                (MediaQuery.sizeOf(context).width * dpr).round().clamp(360, 1440);
             return Image.file(
               File(p),
               width: double.infinity,
               fit: BoxFit.fitWidth,
-              cacheWidth: 1080,
-              frameBuilder: (_, child, frame, sync) => AnimatedOpacity(
-                opacity: (frame == null && !sync) ? 0 : 1,
-                duration: const Duration(milliseconds: 220),
-                child: child,
-              ),
+              cacheWidth: cacheW,
+              gaplessPlayback: true,
+              frameBuilder: (_, child, frame, sync) {
+                if (sync) return child;
+                return AnimatedOpacity(
+                  opacity: frame == null ? 0 : 1,
+                  duration: const Duration(milliseconds: 220),
+                  child: child,
+                );
+              },
               errorBuilder: (_, __, ___) => _ph(false),
             );
           }),

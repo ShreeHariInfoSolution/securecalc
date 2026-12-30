@@ -11,6 +11,7 @@ import 'package:flutter/services.dart';
 import 'package:securecalc/src/core/config/app_preferences.dart';
 import 'package:securecalc/src/core/theme/app_theme.dart';
 import 'package:securecalc/src/core/utils/app_toast.dart';
+import 'package:securecalc/src/core/widgets/app_bottom_sheet.dart';
 
 import '../../domain/entities/chat_conversation.dart';
 import '../../domain/entities/chat_message.dart';
@@ -582,27 +583,14 @@ class _ChatPeekPreviewDialogState extends State<ChatPeekPreviewDialog>
       return;
     }
 
-    final confirm = await showAdaptiveDialog<bool>(
-      context: targetCtx,
-      builder: (ctx) => AlertDialog.adaptive(
-        title: Text('Block ${widget.conversation.name}?'),
-        content: const Text(
+    final confirm = await AppBottomSheet.showConfirm(
+      targetCtx,
+      title: 'Block ${widget.conversation.name}?',
+      message:
           'Blocked contacts will no longer be able to call you or send you messages.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text(
-              'Block',
-              style: TextStyle(color: Color(0xFFFF453A)),
-            ),
-          ),
-        ],
-      ),
+      confirmLabel: 'Block',
+      icon: CupertinoIcons.hand_raised_fill,
+      tone: AppSheetTone.destructive,
     );
     if (confirm != true) return;
     final ok = await ServerChatManager.instance.blockUser(peerUserId);
@@ -615,27 +603,14 @@ class _ChatPeekPreviewDialogState extends State<ChatPeekPreviewDialog>
   Future<void> _confirmClear() async {
     final targetCtx = _dialogContext();
     if (targetCtx == null) return;
-    final ok = await showAdaptiveDialog<bool>(
-      context: targetCtx,
-      builder: (ctx) => AlertDialog.adaptive(
-        title: const Text('Clear chat?'),
-        content: Text(
+    final ok = await AppBottomSheet.showConfirm(
+      targetCtx,
+      title: 'Clear chat?',
+      message:
           'Remove all messages in this chat with ${widget.conversation.name}?',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text(
-              'Clear',
-              style: TextStyle(color: Color(0xFFFF453A)),
-            ),
-          ),
-        ],
-      ),
+      confirmLabel: 'Clear',
+      icon: CupertinoIcons.trash_fill,
+      tone: AppSheetTone.destructive,
     );
     if (ok != true) return;
 
@@ -666,25 +641,13 @@ class _ChatPeekPreviewDialogState extends State<ChatPeekPreviewDialog>
   Future<void> _confirmDelete() async {
     final targetCtx = _dialogContext();
     if (targetCtx == null) return;
-    final ok = await showAdaptiveDialog<bool>(
-      context: targetCtx,
-      builder: (ctx) => AlertDialog.adaptive(
-        title: const Text('Delete chat?'),
-        content: Text('Delete conversation with ${widget.conversation.name}?'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text(
-              'Delete',
-              style: TextStyle(color: Color(0xFFFF453A)),
-            ),
-          ),
-        ],
-      ),
+    final ok = await AppBottomSheet.showConfirm(
+      targetCtx,
+      title: 'Delete chat?',
+      message: 'Delete conversation with ${widget.conversation.name}?',
+      confirmLabel: 'Delete',
+      icon: CupertinoIcons.trash_fill,
+      tone: AppSheetTone.destructive,
     );
     if (ok != true) return;
     final id = int.tryParse(widget.conversation.id);

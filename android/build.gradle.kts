@@ -21,6 +21,16 @@ subprojects {
             languageVersion.set(JavaLanguageVersion.of(17))
         }
     }
+    plugins.withId("com.android.library") {
+        extensions.configure<com.android.build.api.variant.LibraryAndroidComponentsExtension> {
+            finalizeDsl { ext ->
+                val current = ext.compileSdk ?: 0
+                if (current < 36) {
+                    ext.compileSdk = 36
+                }
+            }
+        }
+    }
 }
 
 subprojects {

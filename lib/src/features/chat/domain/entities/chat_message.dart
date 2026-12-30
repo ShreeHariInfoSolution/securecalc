@@ -25,12 +25,15 @@ class ChatMessage {
   final DateTime? updatedAt;
   final String? reaction;
   final int? replyToId;
+  final String? replySender;
+  final String? replyPreview;
   final String? msgType;
   final int? callId;
   final String? callType;
   final String? callStatus;
   final int? callDuration;
   final String? bundleId;
+  final double? mediaAspectRatio;
 
   MessageStatus get messageStatus {
     final s = status.toLowerCase().trim();
@@ -50,7 +53,7 @@ class ChatMessage {
   bool get hasMedia {
     if (isSystemMessage) return false;
     final t = type.toLowerCase().trim();
-    if (t == 'text' || t == 'text/plain' || t == 'call') return false;
+    if (t == 'text' || t == 'call') return false;
     return mediaUrl != null && mediaUrl!.trim().isNotEmpty;
   }
 
@@ -162,6 +165,14 @@ class ChatMessage {
       return '$prefix📄 $docName';
     }
 
+    if (attachmentType == 'sticker' || cleanContent.startsWith('stk_')) {
+      return '$prefix🎭 Sticker';
+    }
+
+    if (attachmentType == 'gif' || attachmentType == 'image/gif') {
+      return '${prefix}GIF';
+    }
+
     if (hasCustomText) {
       return '$prefix$content';
     }
@@ -193,12 +204,15 @@ class ChatMessage {
     this.updatedAt,
     this.reaction,
     this.replyToId,
+    this.replySender,
+    this.replyPreview,
     this.msgType,
     this.callId,
     this.callType,
     this.callStatus,
     this.callDuration,
     this.bundleId,
+    this.mediaAspectRatio,
   });
 
   ChatMessage copyWith({
@@ -224,13 +238,17 @@ class ChatMessage {
     DateTime? expiresAt,
     DateTime? updatedAt,
     String? reaction,
+    bool clearReaction = false,
     int? replyToId,
+    String? replySender,
+    String? replyPreview,
     String? msgType,
     int? callId,
     String? callType,
     String? callStatus,
     int? callDuration,
     String? bundleId,
+    double? mediaAspectRatio,
   }) {
     // Status can only move forward: sending (0) -> sent (1) -> delivered (2) -> read (3)
     // Special case: 'failed' can supersede 'sending' when local upload/send fails.
@@ -293,14 +311,17 @@ class ChatMessage {
       disappearType: disappearType ?? this.disappearType,
       expiresAt: expiresAt ?? this.expiresAt,
       updatedAt: updatedAt ?? this.updatedAt,
-      reaction: reaction ?? this.reaction,
+      reaction: clearReaction ? null : (reaction ?? this.reaction),
       replyToId: replyToId ?? this.replyToId,
+      replySender: replySender ?? this.replySender,
+      replyPreview: replyPreview ?? this.replyPreview,
       msgType: msgType ?? this.msgType,
       callId: callId ?? this.callId,
       callType: callType ?? this.callType,
       callStatus: callStatus ?? this.callStatus,
       callDuration: callDuration ?? this.callDuration,
       bundleId: bundleId ?? this.bundleId,
+      mediaAspectRatio: mediaAspectRatio ?? this.mediaAspectRatio,
     );
   }
 
@@ -373,7 +394,11 @@ class ChatMessage {
       allDelivered: mergedAllDelivered,
       isSaved: incoming.isSaved || isSaved,
       isForwarded: incoming.isForwarded || isForwarded,
+      replyToId: incoming.replyToId ?? replyToId,
+      replySender: incoming.replySender ?? replySender,
+      replyPreview: incoming.replyPreview ?? replyPreview,
       bundleId: effectiveBundleId,
+      mediaAspectRatio: incoming.mediaAspectRatio ?? mediaAspectRatio,
     );
   }
 
@@ -401,12 +426,15 @@ class ChatMessage {
         'updatedAt': updatedAt?.toIso8601String(),
         'reaction': reaction,
         'replyToId': replyToId,
+        if (replySender != null) 'replySender': replySender,
+        if (replyPreview != null) 'replyPreview': replyPreview,
         'msgType': msgType,
         'callId': callId,
         'callType': callType,
         'callStatus': callStatus,
         'callDuration': callDuration,
         'bundleId': bundleId,
+        if (mediaAspectRatio != null) 'mediaAspectRatio': mediaAspectRatio,
       };
 
   static int _effectiveRank(ChatMessage m) {

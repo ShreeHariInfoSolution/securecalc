@@ -1,5 +1,7 @@
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import '../../../../core/theme/app_theme.dart';
+import '../../../../core/widgets/app_bottom_sheet.dart';
 import '../../../../core/widgets/compact_settings_header.dart';
 import '../../../../core/widgets/ios_avatar.dart';
 import '../../../../core/widgets/shake_panic_wrapper.dart';
@@ -50,22 +52,14 @@ class _BlockedUsersPageState extends State<BlockedUsersPage> {
   }
 
   Future<void> _unblockUser(UserModel user) async {
-    final confirm = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Unblock User'),
-        content: Text('Are you sure you want to unblock ${user.name.isNotEmpty ? user.name : "User #${user.id}"}?'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('Unblock', style: TextStyle(color: AppTheme.primaryColor)),
-          ),
-        ],
-      ),
+    final displayName = user.name.isNotEmpty ? user.name : 'User #${user.id}';
+    final confirm = await AppBottomSheet.showConfirm(
+      context,
+      title: 'Unblock User',
+      message: 'Are you sure you want to unblock $displayName?',
+      confirmLabel: 'Unblock',
+      icon: CupertinoIcons.person_badge_plus_fill,
+      tone: AppSheetTone.primary,
     );
 
     if (confirm != true) return;

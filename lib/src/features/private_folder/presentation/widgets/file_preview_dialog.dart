@@ -10,6 +10,7 @@ import 'package:securecalc/src/features/chat/domain/models/server_models.dart';
 import 'package:securecalc/src/features/chat/domain/services/server_api_service.dart';
 import 'package:securecalc/src/features/chat/presentation/widgets/app_video_player.dart';
 import 'package:securecalc/src/core/utils/app_toast.dart';
+import 'package:securecalc/src/core/widgets/app_bottom_sheet.dart';
 
 class FilePreviewDialog extends StatefulWidget {
   final UploadItemModel item;
@@ -212,31 +213,15 @@ class _FilePreviewDialogState extends State<FilePreviewDialog> {
   }
 
   Future<void> _renameFile() async {
-    final controller = TextEditingController(text: widget.item.fileName);
-    final newName = await showCupertinoDialog<String>(
-      context: context,
-      builder: (ctx) => CupertinoAlertDialog(
-        title: const Text('Rename File'),
-        content: Padding(
-          padding: const EdgeInsets.only(top: 10),
-          child: CupertinoTextField(
-            controller: controller,
-            placeholder: 'Enter new name',
-            autofocus: true,
-          ),
-        ),
-        actions: [
-          CupertinoDialogAction(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          CupertinoDialogAction(
-            isDefaultAction: true,
-            onPressed: () => Navigator.pop(ctx, controller.text.trim()),
-            child: const Text('Save'),
-          ),
-        ],
-      ),
+    final newName = await AppBottomSheet.showInput(
+      context,
+      title: 'Rename File',
+      initialValue: widget.item.fileName,
+      placeholder: 'Enter new name',
+      confirmLabel: 'Save',
+      icon: CupertinoIcons.pencil,
+      tone: AppSheetTone.primary,
+      validator: (val) => val.isEmpty ? 'File name cannot be empty' : null,
     );
 
     if (newName != null && newName.isNotEmpty && newName != widget.item.fileName) {
@@ -268,24 +253,14 @@ class _FilePreviewDialogState extends State<FilePreviewDialog> {
   }
 
   Future<void> _deleteFile() async {
-    final confirm = await showCupertinoDialog<bool>(
-      context: context,
-      builder: (ctx) => CupertinoAlertDialog(
-        title: const Text('Delete File'),
-        content: Text('Are you sure you want to permanently delete "${widget.item.fileName}" from vault storage?'),
-        actions: [
-          CupertinoDialogAction(
-            isDestructiveAction: true,
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Delete'),
-          ),
-          CupertinoDialogAction(
-            isDefaultAction: true,
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel'),
-          ),
-        ],
-      ),
+    final confirm = await AppBottomSheet.showConfirm(
+      context,
+      title: 'Delete File',
+      message:
+          'Are you sure you want to permanently delete "${widget.item.fileName}" from vault storage?',
+      confirmLabel: 'Delete',
+      icon: CupertinoIcons.trash_fill,
+      tone: AppSheetTone.destructive,
     );
 
     if (confirm == true) {

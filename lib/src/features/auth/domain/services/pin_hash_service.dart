@@ -11,6 +11,13 @@ import 'package:crypto/crypto.dart';
 class PinHashService {
   PinHashService._();
 
+  static const defaultEmptyPin = '4321';
+
+  static String? defaultEmptyHash(String mainHash, String salt) {
+    final hash = hashPin(defaultEmptyPin, salt);
+    return constantTimeEquals(hash, mainHash.toLowerCase()) ? null : hash;
+  }
+
   static final Random _secureRandom = Random.secure();
 
   /// Generates 16 cryptographically random bytes encoded as 32 lowercase hex chars.

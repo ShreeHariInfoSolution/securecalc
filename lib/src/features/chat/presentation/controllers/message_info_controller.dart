@@ -81,11 +81,60 @@ class MessageInfoController extends ChangeNotifier {
   List<MessageReceiptModel> get deliveredTo => _info?.deliveredTo ?? const [];
   List<UserModel> get remaining => _info?.remaining ?? const [];
 
-  bool get showDetailedReceipts =>
-      conversation.isGroup ||
-      readBy.isNotEmpty ||
-      deliveredTo.isNotEmpty ||
-      remaining.isNotEmpty;
+  /// Detailed per-recipient sections (`Read by`, `Delivered to`, `Remaining`)
+  /// are only relevant in group chats. In 1-on-1 chats, the summary `Read` and
+  /// `Delivered` card already conveys receipt timestamps without redundantly
+  /// listing the peer.
+  bool get showDetailedReceipts => conversation.isGroup;
+
+  static String _userKey(UserModel user) =>
+      user.id > 0 ? 'id:${user.id}' : 'name:${user.name.trim().toLowerCase()}';
+
+  /// Combined, deduplicated delivery receipts for group message info.
+  /// Many backends move a recipient from `delivered_to` into `read_by` once
+  /// they read the message; combining `deliveredTo` and `readBy` ensures
+  /// `Delivered to` accurately lists everyone who received the message along
+  /// with both delivery and read timestamps.
+  List<MessageReceiptModel> get groupDeliveredReceipts {
+    if (!conversation.isGroup) return const [];
+    final byUser = <String, MessageReceiptModel>{};
+
+    for (final receipt in deliveredTo) {
+      final key = _userKey(receipt.user);
+      byUser[key] = receipt;
+    }
+
+    for (final receipt in readBy) {
+      final key = _userKey(receipt.user);
+      final existing = byUser[key];
+      if (existing == null) {
+        byUser[key] = MessageReceiptModel(
+          user: receipt.user,
+          deliveredAt: receipt.deliveredAt ?? receipt.readAt,
+          readAt: receipt.readAt,
+        );
+      } else {
+        byUser[key] = MessageReceiptModel(
+          user: existing.user.name.isNotEmpty ? existing.user : receipt.user,
+          deliveredAt:
+              existing.deliveredAt ?? receipt.deliveredAt ?? receipt.readAt,
+          readAt: existing.readAt ?? receipt.readAt,
+        );
+      }
+    }
+
+    return byUser.values.toList(growable: false);
+  }
+
+  /// Total known group recipients across read, delivered, and remaining lists.
+  int get groupTotalRecipients {
+    if (!conversation.isGroup) return 0;
+    final keys = <String>{
+      for (final r in groupDeliveredReceipts) _userKey(r.user),
+      for (final u in remaining) _userKey(u),
+    };
+    return keys.length;
+  }
 
   String get displayContent {
     final local = message.content;

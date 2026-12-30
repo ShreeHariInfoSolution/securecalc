@@ -14,8 +14,7 @@ import '../pages/locked_chats_page.dart';
 
 /// Orchestrates all Locked Chat PIN flows:
 /// - Check status (`GET /users/me/lock-pin/status`)
-/// - First-time Set PIN (`PUT /users/me/lock-pin` with `current_pin: '1234'`)
-/// - Change PIN (`PUT /users/me/lock-pin` with `current_pin` & `new_pin`)
+/// - Setup and change with salted credentials when supported
 /// - Verify / Lock / Unlock / Open Locked Chats with inline error & 429 handling
 /// - Forgot PIN reset via Vault Passcode (`AppPreferences.verifyPin` + `POST /users/me/lock-pin/reset`)
 class LockedChatPinFlow {
@@ -44,6 +43,24 @@ class LockedChatPinFlow {
     required int chatId,
     String? chatName,
   }) async {
+    final api = ServerApiService.instance;
+    final cached = api.cachedLockPin;
+    if (cached != null && cached.hasCustomPin) {
+      try {
+        final ok = await ServerChatManager.instance.lockChat(chatId);
+        if (ok) AppToast.show('Chat locked');
+        return ok;
+      } on ApiException catch (e) {
+        if (api.cachedLockPin?.isDefault != true) {
+          AppToast.show(e.message, isError: true);
+          return false;
+        }
+      } catch (e) {
+        AppToast.show(AppToast.userFriendlyMessage(e), isError: true);
+        return false;
+      }
+    }
+    if (!context.mounted) return false;
     final sessionPin = ServerChatManager.instance.sessionLockPin;
     if (sessionPin != null && sessionPin.isNotEmpty) {
       final result = await _tryLockWithPin(context, chatId, sessionPin);
@@ -64,6 +81,14 @@ class LockedChatPinFlow {
       () => ServerApiService.instance.getLockPinStatus(),
     );
     if (status == null || !context.mounted) return false;
+
+    if (status.supportsTokenOnly && status.hasCustomPin) {
+      final ok = await _runWithLoading<bool>(
+        context, () => ServerChatManager.instance.lockChat(chatId),
+      );
+      if (ok == true) AppToast.show('Chat locked');
+      return ok == true;
+    }
 
     if (status.isLockedOut) {
       AppToast.show(
@@ -222,17 +247,19 @@ class LockedChatPinFlow {
 
     final candidatePin =
         prefilledPin ?? ServerChatManager.instance.sessionLockPin;
-    if (candidatePin != null &&
-        candidatePin.isNotEmpty &&
-        preloadedPage != null) {
-      ServerChatManager.instance.setSessionLockPin(candidatePin);
+    if (candidatePin != null && candidatePin.isNotEmpty &&
+        ServerApiService.instance.cachedLockPin?.canVerifyLocally == true) {
+      try {
+        await ServerApiService.instance.verifyLockPin(candidatePin);
+      } on ApiException catch (e) {
+        ServerChatManager.instance.clearSessionLockPin();
+        AppToast.show(e.message, isError: true);
+        return;
+      }
       if (!context.mounted) return;
       await Navigator.of(context).push(
         MaterialPageRoute(
-          builder: (_) => LockedChatsPage(
-            lockPin: candidatePin,
-            initialPage: preloadedPage,
-          ),
+          builder: (_) => LockedChatsPage(lockPin: candidatePin, initialPage: preloadedPage),
         ),
       );
       return;

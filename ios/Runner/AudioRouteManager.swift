@@ -325,9 +325,11 @@ final class AudioRouteManager: NSObject, RTCAudioSessionDelegate, CXCallObserver
         self.cancelReassertions()
         self.cancelSpeakerReassertions()
         self.rtc.lockForConfiguration()
+        self.rtc.isAudioEnabled = false
         try? self.rtc.overrideOutputAudioPort(.none)
         try? self.session.overrideOutputAudioPort(.none)
         try? self.session.setPreferredInput(nil)
+        try? self.session.setActive(false, options: .notifyOthersOnDeactivation)
         self.rtc.unlockForConfiguration()
         UIDevice.current.isProximityMonitoringEnabled = false
         result(self.state())

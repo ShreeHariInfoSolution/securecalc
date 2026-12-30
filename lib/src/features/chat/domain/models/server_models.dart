@@ -1,7 +1,9 @@
 import 'dart:convert';
+import '../../../../core/config/shared_chat_theme.dart';
 
 import '../services/e2e_crypto_service.dart';
 import '../services/server_api_service.dart';
+import '../utils/emoji_normalizer.dart';
 import '../utils/forward_marker.dart';
 import '../../../subscription/domain/models/subscription_plan.dart';
 
@@ -18,17 +20,32 @@ String? cleanAvatarField(dynamic val) {
 /// string (for example, `"\"👍\""`). Convert it back to the emoji for UI.
 String? normalizeChatReaction(dynamic value) {
   if (value == null) return null;
+  if (value is Map) {
+    final nested = value['chat_react'] ?? value['reaction'] ?? value['emoji'];
+    return normalizeChatReaction(nested);
+  }
   var reaction = value.toString();
-  for (var i = 0; i < 2; i++) {
+  for (var i = 0; i < 3; i++) {
+    final trimmed = reaction.trim();
+    if (trimmed.isEmpty) return null;
     try {
-      final decoded = jsonDecode(reaction);
+      final decoded = jsonDecode(trimmed);
+      if (decoded == null) return null;
+      if (decoded is Map) {
+        return normalizeChatReaction(decoded);
+      }
       if (decoded is! String) break;
       reaction = decoded;
     } on FormatException {
       break;
     }
   }
-  return reaction.isEmpty ? null : reaction;
+  final clean = reaction.trim();
+  if (clean.isEmpty) return null;
+  final lower = clean.toLowerCase();
+  if (lower == 'null' || lower == 'undefined') return null;
+  if (clean == 'star') return 'star';
+  return normalizeEmojiText(clean);
 }
 
 String? inferAttachmentType({
@@ -971,6 +988,7 @@ class ServerChatModel {
   final int mediaTotal;
   final List<ServerChatMediaItemModel> media;
   final String? backgroundUrl;
+  final SharedChatTheme sharedTheme;
   final bool isBlocked;
   final bool isLocked;
 
@@ -1019,9 +1037,21 @@ class ServerChatModel {
     this.mediaTotal = 0,
     this.media = const [],
     this.backgroundUrl,
+    this.sharedTheme = SharedChatTheme.empty,
     this.isBlocked = false,
     this.isLocked = false,
   });
+
+  static String? parseBackground(Map<String, dynamic> json) {
+    for (final key in const ['background_image', 'backgroundImage', 'background_url', 'backgroundUrl']) {
+      final value = json[key];
+      final path = value is Map ? value['url'] ?? value['path'] : value;
+      if (path is String && path.trim().isNotEmpty && path.trim() != 'null') {
+        return path.trim();
+      }
+    }
+    return null;
+  }
 
   factory ServerChatModel.fromJson(Map<String, dynamic> json) {
     List<UserModel> membersList = [];
@@ -1473,8 +1503,8 @@ class ServerChatModel {
             ),
       mediaTotal: mediaTotalVal,
       media: mediaList,
-      backgroundUrl: (json['background_url'] ?? json['backgroundUrl'])
-          ?.toString(),
+      backgroundUrl: parseBackground(json),
+      sharedTheme: SharedChatTheme.fromJson(json),
       isBlocked: isBlockedVal,
       isLocked: isLockedVal,
     );
@@ -1665,6 +1695,29 @@ class ServerMessageModel {
     this.daysLeft,
   });
 
+  static int? _parseReplyToId(Map<String, dynamic> json) {
+    final direct = json['reply_to_id'] ?? json['replyToId'];
+    if (direct is int) return direct > 0 ? direct : null;
+    if (direct != null) {
+      final parsed = int.tryParse(direct.toString().trim());
+      if (parsed != null && parsed > 0) return parsed;
+    }
+    final nested = json['reply_to'] ?? json['replyTo'];
+    if (nested is int) return nested > 0 ? nested : null;
+    if (nested is Map) {
+      final idVal = nested['id'] ?? nested['message_id'] ?? nested['messageId'];
+      if (idVal is int) return idVal > 0 ? idVal : null;
+      if (idVal != null) {
+        final parsed = int.tryParse(idVal.toString().trim());
+        if (parsed != null && parsed > 0) return parsed;
+      }
+    } else if (nested != null) {
+      final parsed = int.tryParse(nested.toString().trim());
+      if (parsed != null && parsed > 0) return parsed;
+    }
+    return null;
+  }
+
   factory ServerMessageModel.fromJson(Map<String, dynamic> json) {
     // 1. Unwrap API/Socket response envelopes (e.g. { "status": 200, "message": { "id": 8431, ... } })
     Map<String, dynamic> targetJson = json;
@@ -1850,9 +1903,7 @@ class ServerMessageModel {
       filePath: (targetJson['file_path'] ?? targetJson['filePath'])?.toString(),
       fileType: (targetJson['file_type'] ?? targetJson['fileType'])?.toString(),
       fileName: (targetJson['file_name'] ?? targetJson['fileName'])?.toString(),
-      replyToId: targetJson['reply_to_id'] is int
-          ? targetJson['reply_to_id']
-          : int.tryParse(targetJson['reply_to_id']?.toString() ?? ''),
+      replyToId: _parseReplyToId(targetJson),
       chatReact: normalizeChatReaction(targetJson['chat_react']),
       isRead: isReadVal,
       isDelivered: isDeliveredVal,
@@ -1915,6 +1966,10 @@ class ServerMessageModel {
   /// Persisted media bundle ID encoded inside the ciphertext (zero-backend).
   String? bundleId(String secretKey) =>
       msgType == 'system' ? null : extractBundleMarker(_decryptRaw(secretKey));
+
+  /// Optional encoded media aspect ratio (`width / height`) inside ciphertext.
+  double? mediaAspect(String secretKey) =>
+      msgType == 'system' ? null : extractMediaAspect(_decryptRaw(secretKey));
 
   String decryptedContent(String secretKey) => msgType == 'system'
       ? _decryptRaw(secretKey)
@@ -2616,6 +2671,14 @@ class CallHistoryPaginatedResponse {
 
 /// Response model for `GET /users/me/lock-pin/status`.
 class LockPinStatusModel {
+  final bool supportsTokenOnly;
+  final bool needsOnlineVerify;
+  bool get canVerifyLocally => !isDefault && !needsOnlineVerify &&
+      RegExp(r'^[a-fA-F0-9]{64}$').hasMatch(hash ?? '') &&
+      RegExp(r'^[a-fA-F0-9]{32}$').hasMatch(salt ?? '');
+
+  final String? hash;
+  final String? salt;
   final bool isDefault;
   final bool isLockedOut;
   final int failedAttempts;
@@ -2623,6 +2686,10 @@ class LockPinStatusModel {
   final int? retryAfterSeconds;
 
   const LockPinStatusModel({
+    this.supportsTokenOnly = false,
+    this.needsOnlineVerify = false,
+    this.hash,
+    this.salt,
     required this.isDefault,
     this.isLockedOut = false,
     this.failedAttempts = 0,
@@ -2633,7 +2700,7 @@ class LockPinStatusModel {
   bool get hasCustomPin => !isDefault;
 
   factory LockPinStatusModel.fromJson(Map<String, dynamic> json) {
-    final data = json['data'] is Map<String, dynamic>
+    final outer = json['data'] is Map<String, dynamic>
         ? json['data'] as Map<String, dynamic>
         : (json['data'] is Map
             ? Map<String, dynamic>.from(json['data'] as Map)
@@ -2656,8 +2723,11 @@ class LockPinStatusModel {
       return int.tryParse(v?.toString() ?? '') ?? fallback;
     }
 
+    final data = outer['lock_pin'] is Map
+        ? Map<String, dynamic>.from(outer['lock_pin'])
+        : outer;
     final rawIsDefault = data['is_default'] ?? data['isDefault'];
-    final rawHasCustom = data['has_custom_pin'] ??
+    final rawHasCustom = data['is_lock_pin_set'] ?? data['has_custom_pin'] ??
         data['hasCustomPin'] ??
         data['is_set'] ??
         data['isSet'];
@@ -2668,6 +2738,10 @@ class LockPinStatusModel {
             : true);
 
     return LockPinStatusModel(
+      supportsTokenOnly: data.containsKey('is_lock_pin_set') || data.containsKey('needs_online_verify') || data.containsKey('lock_pin_salt'),
+      needsOnlineVerify: parseBool(data['needs_online_verify']),
+      hash: data['lock_pin_hash']?.toString(),
+      salt: data['lock_pin_salt']?.toString(),
       isDefault: isDefault,
       isLockedOut: parseBool(data['is_locked_out'] ?? data['isLockedOut']),
       failedAttempts:

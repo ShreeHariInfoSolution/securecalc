@@ -191,10 +191,10 @@ class InviteFeatureCard extends StatelessWidget {
                                 const SizedBox(width: 10),
                                 Expanded(
                                   child: _PlatformQrTile(
-                                    url: AppInviteConfig.iosTestFlightUrl,
+                                    url: AppInviteConfig.iosAppStoreUrl,
                                     qrSize: qrSize,
                                     platformLabel: 'iOS',
-                                    storeLabel: 'TestFlight Beta',
+                                    storeLabel: 'App Store',
                                     icon: Icons.apple_rounded,
                                     accentColor: const Color(0xFF0F172A),
                                     eyeColor: theme.gradient.first,

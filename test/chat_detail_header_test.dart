@@ -172,18 +172,26 @@ void main() {
       expect(blocked, isTrue);
       expect(clearedChat, isTrue);
 
-      // Progressive top-to-bottom blur & gradient scrim renders behind UiKitView
+      // Lightweight top-to-bottom gradient scrim renders behind UiKitView without
+      // ShaderMask + BackdropFilter saveLayer/blur overhead during scrolling.
       expect(
         find.descendant(
           of: headerFinder,
           matching: find.byType(BackdropFilter),
         ),
-        findsOneWidget,
+        findsNothing,
       );
       expect(
         find.descendant(
           of: headerFinder,
           matching: find.byType(ShaderMask),
+        ),
+        findsNothing,
+      );
+      expect(
+        find.descendant(
+          of: headerFinder,
+          matching: find.byType(DecoratedBox),
         ),
         findsOneWidget,
       );

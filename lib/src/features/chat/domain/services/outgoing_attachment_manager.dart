@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
@@ -373,6 +374,8 @@ class OutgoingAttachmentManager {
 
     Future<_Up> upload() async {
       var send = j.file;
+      int? mediaW;
+      int? mediaH;
       final ticker = Timer.periodic(const Duration(seconds: 10), (_) => kick());
       late final Uint8List enc;
       try {
@@ -383,6 +386,18 @@ class OutgoingAttachmentManager {
             isHd: j.isHd,
             onProgress: (_) => kick(),
           );
+        }
+        if (mc.isImage(send.path)) {
+          try {
+            final buf = await ui.ImmutableBuffer.fromFilePath(send.path);
+            final desc = await ui.ImageDescriptor.encoded(buf);
+            if (desc.width > 0 && desc.height > 0) {
+              mediaW = desc.width;
+              mediaH = desc.height;
+            }
+            desc.dispose();
+            buf.dispose();
+          } catch (_) {}
         }
         if (stale()) throw StateError('cancelled');
         svc.updateProgress(j.localId, 0, await send.length());
@@ -417,7 +432,12 @@ class OutgoingAttachmentManager {
           final sm = await ServerApiService.instance.sendMessageREST(
             chatId: int.tryParse(j.chatId) ?? 0,
             message: E2eCryptoService.instance.encryptText(
-              encodeMessageMarkers(j.messageText, bundleId: j.bundleId),
+              encodeMessageMarkers(
+                j.messageText,
+                bundleId: j.bundleId,
+                mediaWidth: mediaW,
+                mediaHeight: mediaH,
+              ),
               j.secretKey,
             ),
             file: tmp,

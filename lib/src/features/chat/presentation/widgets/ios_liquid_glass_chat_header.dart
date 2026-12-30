@@ -1,11 +1,12 @@
 import 'dart:async';
-import 'dart:ui';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
+
+import 'chat_theme/chat_theme_models.dart';
 
 class IosLiquidGlassChatHeaderMenuItem {
   final String id;
@@ -55,6 +56,7 @@ class IosLiquidGlassChatHeader extends StatefulWidget {
   final String statusKind; // 'typing', 'online', 'offline', 'none'
   final int unreadCount;
   final bool isDark;
+  final ChatThemeChromeColors? themeChrome;
   final bool showVideoCall;
   final bool showVoiceCall;
   final double topInset;
@@ -73,6 +75,7 @@ class IosLiquidGlassChatHeader extends StatefulWidget {
     this.statusKind = 'none',
     this.unreadCount = 0,
     required this.isDark,
+    this.themeChrome,
     this.showVideoCall = true,
     this.showVoiceCall = true,
     this.topInset = 0,
@@ -93,7 +96,12 @@ class _IosLiquidGlassChatHeaderState extends State<IosLiquidGlassChatHeader> {
 
   MethodChannel? _channel;
 
+  ChatThemeChromeColors get _effectiveChrome =>
+      widget.themeChrome ??
+      ChatThemeChromeColors.resolve(isDark: widget.isDark);
+
   Map<String, dynamic> _buildStateParams() {
+    final chrome = _effectiveChrome;
     return <String, dynamic>{
       'chatName': widget.chatName,
       'avatarPath': widget.avatarPath ?? '',
@@ -102,6 +110,12 @@ class _IosLiquidGlassChatHeaderState extends State<IosLiquidGlassChatHeader> {
       'statusKind': widget.statusKind,
       'unreadCount': widget.unreadCount,
       'isDark': widget.isDark,
+      'useDarkChrome': chrome.useDarkChrome,
+      'accentColor': chrome.readableAccent.toARGB32(),
+      'badgeColor': chrome.bubbleColor.toARGB32(),
+      'badgeForegroundColor': chrome.bubbleForeground.toARGB32(),
+      'glassTintColor': chrome.iosHeaderGlassTint.toARGB32(),
+      'overlayCardTintColor': chrome.iosOverlayCardTint.toARGB32(),
       'showVideoCall': widget.showVideoCall,
       'showVoiceCall': widget.showVoiceCall,
       'topInset': widget.topInset,
@@ -144,6 +158,7 @@ class _IosLiquidGlassChatHeaderState extends State<IosLiquidGlassChatHeader> {
         oldWidget.statusKind != widget.statusKind ||
         oldWidget.unreadCount != widget.unreadCount ||
         oldWidget.isDark != widget.isDark ||
+        oldWidget.themeChrome != widget.themeChrome ||
         oldWidget.showVideoCall != widget.showVideoCall ||
         oldWidget.showVoiceCall != widget.showVoiceCall ||
         oldWidget.topInset != widget.topInset ||
@@ -165,6 +180,7 @@ class _IosLiquidGlassChatHeaderState extends State<IosLiquidGlassChatHeader> {
   Widget build(BuildContext context) {
     final headerHeight = widget.topInset + 56.0;
     final fadeHeight = headerHeight + 24.0;
+    final chrome = _effectiveChrome;
 
     return SizedBox(
       height: headerHeight,
@@ -172,51 +188,22 @@ class _IosLiquidGlassChatHeaderState extends State<IosLiquidGlassChatHeader> {
       child: Stack(
         clipBehavior: Clip.none,
         children: [
-          // Top-to-bottom progressive frosted blur + gradient scrim (high at top -> 0 at bottom)
+          // Top-to-bottom theme-adaptive gradient scrim behind native Liquid Glass pills.
+          // Avoids ShaderMask + BackdropFilter saveLayer/blur over the scrolling ListView
+          // and UiKitView on every frame (major iOS scroll stutter source).
           Positioned(
             top: 0,
             left: 0,
             right: 0,
             height: fadeHeight,
             child: IgnorePointer(
-              child: ShaderMask(
-                blendMode: BlendMode.dstIn,
-                shaderCallback: (bounds) => const LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: [
-                    Colors.black,
-                    Colors.black,
-                    Color(0x99000000),
-                    Colors.transparent,
-                  ],
-                  stops: [0.0, 0.44, 0.76, 1.0],
-                ).createShader(bounds),
-                child: ClipRect(
-                  child: BackdropFilter(
-                    filter: ImageFilter.blur(sigmaX: 20, sigmaY: 20),
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        gradient: LinearGradient(
-                          begin: Alignment.topCenter,
-                          end: Alignment.bottomCenter,
-                          stops: const [0.0, 0.42, 0.78, 1.0],
-                          colors: widget.isDark
-                              ? [
-                                  const Color(0xFF0A0A0C).withValues(alpha: 0.92),
-                                  const Color(0xFF101012).withValues(alpha: 0.76),
-                                  const Color(0xFF121214).withValues(alpha: 0.36),
-                                  const Color(0xFF121214).withValues(alpha: 0.0),
-                                ]
-                              : [
-                                  const Color(0xFFF6F6F9).withValues(alpha: 0.94),
-                                  const Color(0xFFF4F4F8).withValues(alpha: 0.78),
-                                  const Color(0xFFF2F2F7).withValues(alpha: 0.38),
-                                  const Color(0xFFF2F2F7).withValues(alpha: 0.0),
-                                ],
-                        ),
-                      ),
-                    ),
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    stops: const [0.0, 0.42, 0.78, 1.0],
+                    colors: chrome.iosHeaderScrimColors,
                   ),
                 ),
               ),

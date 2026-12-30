@@ -11,6 +11,15 @@ import '../../../../core/widgets/ios_avatar.dart';
 import '../../../subscription/presentation/widgets/call_quota_countdown_pill.dart';
 import '../../domain/services/call_service.dart';
 
+/// Subtle FaceTime-style warm tone boost for video call previews.
+/// Gently lifts dim indoor skin tones without washing out highlights.
+const ColorFilter faceTimeVideoToneFilter = ColorFilter.matrix(<double>[
+  1.055, 0.0, 0.0, 0.0, 7.0,
+  0.0, 1.04, 0.0, 0.0, 5.5,
+  0.0, 0.0, 1.015, 0.0, 2.5,
+  0.0, 0.0, 0.0, 1.0, 0.0,
+]);
+
 class VideoCallPage extends StatefulWidget {
   const VideoCallPage({super.key});
 
@@ -25,7 +34,7 @@ class _VideoCallPageState extends State<VideoCallPage> {
   bool _isPinnedLeft = false;
   bool _isPinnedRight = false;
   bool _showAudioRoutePopup = false;
-  bool _showControls = true;
+  bool _showControls = false;
   String? _toastMessage;
   String? _switchingToDeviceId; // ID of device currently being switched to
 
@@ -118,16 +127,16 @@ class _VideoCallPageState extends State<VideoCallPage> {
 
   Widget _buildQualityPill() {
     final onHold = _callService.isOnHold;
+    final isReconnecting = _callService.isReconnecting;
     final quality = _callService.networkQuality;
     final isPoor = quality == CallNetworkQuality.poor;
-    final isGood = quality == CallNetworkQuality.good;
 
-    final badgeColor = onHold
-        ? const Color(0xFFFF9F0A)
-        : (isPoor
-            ? const Color(0xFFFF9F0A)
-            : (isGood ? const Color(0xFF30D158) : const Color(0xFF64D2FF)));
-    final badgeText = onHold ? 'ON HOLD' : (isPoor ? 'Weak Net' : 'HD');
+    const badgeColor = Color(0xFFFF9F0A);
+    final badgeText = onHold
+        ? 'ON HOLD'
+        : (isReconnecting
+            ? 'Reconnecting…'
+            : (isPoor ? 'Weak Net' : null));
 
     final duration = _callService.duration;
     final m = duration.inMinutes.remainder(60).toString().padLeft(2, '0');
@@ -136,57 +145,53 @@ class _VideoCallPageState extends State<VideoCallPage> {
         ? '${duration.inHours.toString().padLeft(2, '0')}:$m:$s'
         : '$m:$s';
 
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(30),
-      child: BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: 24, sigmaY: 24),
-        child: Container(
-          height: 50,
-          padding: const EdgeInsets.symmetric(horizontal: 14),
-          decoration: BoxDecoration(
-            color: const Color(0x60404040),
-            borderRadius: BorderRadius.circular(30),
-            border: Border.all(
-              color: Colors.white.withValues(alpha: 0.24),
-              width: 1,
+    return Container(
+      height: 50,
+      padding: const EdgeInsets.symmetric(horizontal: 14),
+      decoration: BoxDecoration(
+        color: const Color(0xCC232328),
+        borderRadius: BorderRadius.circular(30),
+        border: Border.all(
+          color: Colors.white.withValues(alpha: 0.24),
+          width: 1,
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (badgeText != null) ...[
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+              decoration: BoxDecoration(
+                color: badgeColor.withValues(alpha: 0.22),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(
+                  color: badgeColor.withValues(alpha: 0.7),
+                  width: 0.8,
+                ),
+              ),
+              child: Text(
+                badgeText,
+                style: TextStyle(
+                  color: badgeColor,
+                  fontSize: 10,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: 0.5,
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+          ],
+          Text(
+            timeStr,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 14,
+              fontWeight: FontWeight.w600,
+              fontFeatures: [FontFeature.tabularFigures()],
             ),
           ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                decoration: BoxDecoration(
-                  color: badgeColor.withValues(alpha: 0.22),
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(
-                    color: badgeColor.withValues(alpha: 0.7),
-                    width: 0.8,
-                  ),
-                ),
-                child: Text(
-                  badgeText,
-                  style: TextStyle(
-                    color: badgeColor,
-                    fontSize: 10,
-                    fontWeight: FontWeight.w800,
-                    letterSpacing: 0.5,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              Text(
-                timeStr,
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 14,
-                  fontWeight: FontWeight.w600,
-                  fontFeatures: [FontFeature.tabularFigures()],
-                ),
-              ),
-            ],
-          ),
-        ),
+        ],
       ),
     );
   }
@@ -195,7 +200,7 @@ class _VideoCallPageState extends State<VideoCallPage> {
     if (!_callService.remoteVideoOn ||
         _callService.state != CallState.active ||
         _callService.remoteRenderer.srcObject == null ||
-        !_callService.hasFirstRemoteFrame) {
+        !_callService.hasRemoteVideoFrame) {
       return Container(
         color: const Color(0xFF17191D),
         child: Center(
@@ -219,11 +224,13 @@ class _VideoCallPageState extends State<VideoCallPage> {
               ),
               const SizedBox(height: 6),
               Text(
-                _callService.state == CallState.active
-                    ? 'Camera Off'
-                    : (_callService.state == CallState.outgoingRinging
-                        ? 'Ringing…'
-                        : 'Connecting…'),
+                _callService.isReconnecting
+                    ? 'Reconnecting…'
+                    : (_callService.state == CallState.active
+                        ? 'Camera Off'
+                        : (_callService.state == CallState.outgoingRinging
+                            ? 'Ringing…'
+                            : 'Connecting…')),
                 style: const TextStyle(
                   color: Colors.white60,
                   fontSize: 14,
@@ -234,18 +241,21 @@ class _VideoCallPageState extends State<VideoCallPage> {
         ),
       );
     }
-    return RTCVideoView(
-      _callService.remoteRenderer,
-      key: ValueKey('remote_${_callService.callId}_${_callService.remoteRenderer.srcObject?.id}'),
-      mirror: false,
-      objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+    return ColorFiltered(
+      colorFilter: faceTimeVideoToneFilter,
+      child: RTCVideoView(
+        _callService.remoteRenderer,
+        key: ValueKey('remote_${_callService.callId}_${_callService.remoteRenderer.srcObject?.id}'),
+        mirror: false,
+        objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+      ),
     );
   }
 
   Widget _buildLocalVideoWidget() {
     if (!_callService.camOn ||
         _callService.localRenderer.srcObject == null ||
-        !_callService.hasFirstLocalFrame) {
+        !_callService.hasLocalVideoFrame) {
       return Container(
         color: const Color(0xFF22282C),
         child: const Center(
@@ -267,11 +277,14 @@ class _VideoCallPageState extends State<VideoCallPage> {
         ),
       );
     }
-    return RTCVideoView(
-      _callService.localRenderer,
-      key: ValueKey('local_${_callService.callId}_${_callService.isFrontCamera}_${_callService.localRenderer.srcObject?.id}'),
-      mirror: _callService.isFrontCamera,
-      objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+    return ColorFiltered(
+      colorFilter: faceTimeVideoToneFilter,
+      child: RTCVideoView(
+        _callService.localRenderer,
+        key: ValueKey('local_${_callService.callId}_${_callService.isFrontCamera}_${_callService.localRenderer.srcObject?.id}'),
+        mirror: _callService.isFrontCamera,
+        objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+      ),
     );
   }
 
@@ -551,48 +564,42 @@ class _VideoCallPageState extends State<VideoCallPage> {
                     GestureDetector(
                       onTap: _minimize,
                       behavior: HitTestBehavior.opaque,
-                      child: ClipRRect(
-                        borderRadius: BorderRadius.circular(30),
-                        child: BackdropFilter(
-                          filter: ImageFilter.blur(sigmaX: 24, sigmaY: 24),
-                          child: Container(
-                            height: 50,
-                            padding: const EdgeInsets.only(left: 6, right: 14),
-                            decoration: BoxDecoration(
-                              color: const Color(0x60404040),
-                              borderRadius: BorderRadius.circular(30),
-                              border: Border.all(
-                                color: Colors.white.withValues(alpha: 0.24),
-                                width: 1,
+                      child: Container(
+                        height: 50,
+                        padding: const EdgeInsets.only(left: 6, right: 14),
+                        decoration: BoxDecoration(
+                          color: const Color(0xCC232328),
+                          borderRadius: BorderRadius.circular(30),
+                          border: Border.all(
+                            color: Colors.white.withValues(alpha: 0.24),
+                            width: 1,
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            IosAvatar(
+                              name: _callService.peerName,
+                              imagePath: _callService.peerAvatar,
+                              size: 38,
+                              showOnline: false,
+                            ),
+                            const SizedBox(width: 10),
+                            Text(
+                              _callService.peerName,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 16,
+                                fontWeight: FontWeight.w600,
                               ),
                             ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                IosAvatar(
-                                  name: _callService.peerName,
-                                  imagePath: _callService.peerAvatar,
-                                  size: 38,
-                                  showOnline: false,
-                                ),
-                                const SizedBox(width: 10),
-                                Text(
-                                  _callService.peerName,
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 16,
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
-                                const SizedBox(width: 6),
-                                const Icon(
-                                  CupertinoIcons.chevron_down,
-                                  color: Colors.white70,
-                                  size: 16,
-                                ),
-                              ],
+                            const SizedBox(width: 6),
+                            const Icon(
+                              CupertinoIcons.chevron_down,
+                              color: Colors.white70,
+                              size: 16,
                             ),
-                          ),
+                          ],
                         ),
                       ),
                     ),
@@ -627,8 +634,64 @@ class _VideoCallPageState extends State<VideoCallPage> {
                 top: topPadding + 74,
                 left: 24,
                 right: 24,
-                child: Center(
-                  child: CallQuotaWarningBanner(callService: _callService),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    CallQuotaWarningBanner(callService: _callService),
+                    if (!_callService.isOnHold &&
+                        !_callService.isRemoteOnHold &&
+                        _callService.isReconnecting) ...[
+                      const SizedBox(height: 8),
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(22),
+                        child: BackdropFilter(
+                          filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 16,
+                              vertical: 9,
+                            ),
+                            decoration: BoxDecoration(
+                              color: const Color(0xCC1E1E22),
+                              borderRadius: BorderRadius.circular(22),
+                              border: Border.all(
+                                color: const Color(0xFFFF9F0A)
+                                    .withValues(alpha: 0.55),
+                              ),
+                            ),
+                            child: const Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                SizedBox(
+                                  width: 14,
+                                  height: 14,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    valueColor: AlwaysStoppedAnimation<Color>(
+                                      Color(0xFFFF9F0A),
+                                    ),
+                                  ),
+                                ),
+                                SizedBox(width: 9),
+                                Flexible(
+                                  child: Text(
+                                    'Reconnecting video & audio…',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
                 ),
               ),
 
@@ -766,28 +829,29 @@ class _VideoCallPageState extends State<VideoCallPage> {
                 left: 0,
                 right: 0,
                 child: Center(
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(25),
-                    child: BackdropFilter(
-                      filter: ImageFilter.blur(sigmaX: 20, sigmaY: 20),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
-                        decoration: BoxDecoration(
-                          color: const Color(0xDC232326),
-                          borderRadius: BorderRadius.circular(25),
-                          border: Border.all(
-                            color: Colors.white.withValues(alpha: 0.25),
-                            width: 1,
-                          ),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
+                    decoration: BoxDecoration(
+                      color: const Color(0xEC232326),
+                      borderRadius: BorderRadius.circular(25),
+                      border: Border.all(
+                        color: Colors.white.withValues(alpha: 0.25),
+                        width: 1,
+                      ),
+                      boxShadow: const [
+                        BoxShadow(
+                          color: Colors.black45,
+                          blurRadius: 12,
+                          offset: Offset(0, 4),
                         ),
-                        child: Text(
-                          _toastMessage!,
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
+                      ],
+                    ),
+                    child: Text(
+                      _toastMessage!,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
                       ),
                     ),
                   ),
@@ -1208,7 +1272,7 @@ class _LiquidGlassButton extends StatelessWidget {
         ),
       ];
     } else {
-      bg = const Color(0x60404040);
+      bg = const Color(0xDC2B2B30);
       border = Colors.white.withValues(alpha: 0.24);
       iconColor = Colors.white;
     }
@@ -1216,23 +1280,17 @@ class _LiquidGlassButton extends StatelessWidget {
     return GestureDetector(
       onTap: onTap,
       behavior: HitTestBehavior.opaque,
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(30),
-        child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 20, sigmaY: 20),
-          child: Container(
-            width: 60,
-            height: 60,
-            decoration: BoxDecoration(
-              color: bg,
-              shape: BoxShape.circle,
-              border: Border.all(color: border, width: 1),
-              boxShadow: shadows,
-            ),
-            child: Center(
-              child: Icon(icon, color: iconColor, size: 26),
-            ),
-          ),
+      child: Container(
+        width: 60,
+        height: 60,
+        decoration: BoxDecoration(
+          color: bg,
+          shape: BoxShape.circle,
+          border: Border.all(color: border, width: 1),
+          boxShadow: shadows,
+        ),
+        child: Center(
+          child: Icon(icon, color: iconColor, size: 26),
         ),
       ),
     );

@@ -85,6 +85,10 @@ class _VoiceCallPageState extends State<VoiceCallPage>
     if (reason != null && reason.isNotEmpty) return reason;
     if (_callService.isOnHold) return 'On Hold';
     if (_callService.isRemoteOnHold) return '${_callService.peerName} placed call on hold';
+    if (_callService.isReconnecting) {
+      final duration = _formatDuration(_callService.duration);
+      return '$duration • Reconnecting…';
+    }
     switch (_callService.state) {
       case CallState.outgoingRinging:
         return 'Calling…';
@@ -317,11 +321,19 @@ class _VoiceCallPageState extends State<VoiceCallPage>
                   ),
                   child: Text(
                     _statusText(),
-                    key: ValueKey(_isActive ? 'timer' : _statusText()),
+                    key: ValueKey(
+                      _callService.isReconnecting
+                          ? 'reconnecting'
+                          : (_isActive ? 'timer' : _statusText()),
+                    ),
                     style: TextStyle(
                       color: ended
                           ? const Color(0xFFFF5A52)
-                          : ((_callService.isOnHold || _callService.isRemoteOnHold || _callService.networkQuality == CallNetworkQuality.poor)
+                          : ((_callService.isOnHold ||
+                                  _callService.isRemoteOnHold ||
+                                  _callService.isReconnecting ||
+                                  _callService.networkQuality ==
+                                      CallNetworkQuality.poor)
                               ? const Color(0xFFFF9F0A)
                               : Colors.white.withValues(alpha: 0.7)),
                       fontSize: 15,

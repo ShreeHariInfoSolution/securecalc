@@ -1,4 +1,5 @@
 import 'dart:async';
+import '../../../../core/config/shared_chat_theme.dart';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -337,7 +338,7 @@ class ServerChatManager {
           pin: activeLockPin,
           limit: 100,
         );
-        fetchedLockedChats = true;
+        fetchedLockedChats = !lockedPage.hasMore;
         for (final lc in lockedPage.chats) {
           lockedChatIds.add(lc.id.toString());
           if (!allServerChats.any((sc) => sc.id == lc.id)) {
@@ -763,7 +764,9 @@ class ServerChatManager {
         isBlocked: sc.isBlocked,
         isProfileHidden: isProfileHidden,
         isLocked: isLocked,
-        backgroundUrl: sc.backgroundUrl,
+        backgroundUrl: sc.sharedTheme.fields.containsKey('background_url')
+            ? sc.sharedTheme.backgroundUrl
+            : sc.backgroundUrl ?? liveLocal?.backgroundUrl,
         lastOutgoingDeliveredAt: mergedDelivWatermark,
         lastOutgoingReadAt: mergedReadWatermark,
         hasUndeliveredIncoming: sc.hasUndeliveredIncoming,
@@ -846,6 +849,9 @@ class ServerChatManager {
     int limit = 20,
     int chatDisappearType = 0,
     bool keepReadSessionMessages = false,
+    bool persistToCache = true,
+    List<ChatMessage>? cachedMessagesOverride,
+    bool rethrowOnError = false,
   }) async {
     final requestUserId = ServerApiService.instance.currentUserId;
     final requestToken = ServerApiService.instance.authToken;
@@ -888,11 +894,12 @@ class ServerChatManager {
         );
       }
 
-      final cachedMessages = await LocalChatStorage.instance.loadMessages(
-        chatId,
-        chatDisappearType: chatDisappearType,
-        keepReadSessionMessages: keepReadSessionMessages,
-      );
+      final cachedMessages = cachedMessagesOverride ??
+          await LocalChatStorage.instance.loadMessages(
+            chatId,
+            chatDisappearType: chatDisappearType,
+            keepReadSessionMessages: keepReadSessionMessages,
+          );
       final cachedById = {
         for (final message in cachedMessages) message.id: message,
       };
@@ -907,7 +914,9 @@ class ServerChatManager {
         try {
           ts = DateTime.parse(sm.createdAt).toLocal();
         } catch (_) {
-          ts = DateTime.now();
+          ts = DateTime.tryParse(sm.updatedAt ?? '')?.toLocal() ??
+              cachedById[sm.id.toString()]?.timestamp ??
+              DateTime.now();
         }
 
         if (clearedAtMs != null && ts.millisecondsSinceEpoch <= clearedAtMs) {
@@ -1048,7 +1057,9 @@ class ServerChatManager {
           expiresAt: DateTime.tryParse(sm.expiresAt ?? ''),
           updatedAt: DateTime.tryParse(sm.updatedAt ?? ''),
           reaction: sm.chatReact,
-          replyToId: sm.replyToId,
+          replyToId: sm.replyToId ?? cachedMessage?.replyToId,
+          replySender: cachedMessage?.replySender,
+          replyPreview: cachedMessage?.replyPreview,
           msgType: sm.msgType ?? (isSmCall ? 'call' : null),
           callId: sm.callId,
           callType: sm.callType,
@@ -1058,6 +1069,8 @@ class ServerChatManager {
               (cachedMessage?.isForwarded ?? false),
           bundleId:
               sm.bundleId('chat_key_$targetChatId') ?? cachedMessage?.bundleId,
+          mediaAspectRatio: sm.mediaAspect('chat_key_$targetChatId') ??
+              cachedMessage?.mediaAspectRatio,
         );
 
         if (!isMessageExpired(
@@ -1119,23 +1132,51 @@ class ServerChatManager {
         mergedById[message.id] =
             existing != null ? existing.mergeOneWay(message) : message;
       }
-      final mergedAll =
-          mergedById.values
-              .where(
-                (m) => !isMessageExpired(
-                  m,
-                  chatDisappearType: chatDisappearType,
-                  keepReadSessionMessages: keepReadSessionMessages,
-                ),
-              )
-              .toList()
-            ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
-      await LocalChatStorage.instance.cacheMessages(
-        chatId,
-        mergedAll,
-        chatDisappearType: chatDisappearType,
-        keepReadSessionMessages: keepReadSessionMessages,
-      );
+      if (persistToCache) {
+        final mergedAll =
+            mergedById.values
+                .where(
+                  (m) => !isMessageExpired(
+                    m,
+                    chatDisappearType: chatDisappearType,
+                    keepReadSessionMessages: keepReadSessionMessages,
+                  ),
+                )
+                .toList()
+              ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
+
+        // Enrich replies with a persisted preview snapshot while the target is in memory
+        final senderLabel = LocalChatStorage.instance.getConversationSync(chatId)?.name;
+        for (var i = 0; i < mergedAll.length; i++) {
+          final m = mergedAll[i];
+          if (m.replyToId != null &&
+              (m.replyPreview == null || m.replyPreview!.isEmpty)) {
+            final target = mergedById[m.replyToId.toString()];
+            if (target != null) {
+              final enriched = m.copyWith(
+                replySender: m.replySender ??
+                    (target.senderId == 'user'
+                        ? 'You'
+                        : (senderLabel != null && senderLabel.isNotEmpty
+                            ? senderLabel
+                            : null)),
+                replyPreview: target.isDeleted
+                    ? 'This message was deleted'
+                    : target.previewText,
+              );
+              mergedAll[i] = enriched;
+              mergedById[m.id] = enriched;
+            }
+          }
+        }
+
+        await LocalChatStorage.instance.cacheMessages(
+          chatId,
+          mergedAll,
+          chatDisappearType: chatDisappearType,
+          keepReadSessionMessages: keepReadSessionMessages,
+        );
+      }
 
       final returnedMessages = messages
           .map((m) => mergedById[m.id] ?? m)
@@ -1151,11 +1192,13 @@ class ServerChatManager {
       );
     } catch (e) {
       debugPrint('[ServerChatManager] Page $page load failed for $chatId: $e');
-      final cached = await LocalChatStorage.instance.loadMessages(
-        chatId,
-        chatDisappearType: chatDisappearType,
-        keepReadSessionMessages: keepReadSessionMessages,
-      );
+      if (rethrowOnError) rethrow;
+      final cached = cachedMessagesOverride ??
+          await LocalChatStorage.instance.loadMessages(
+            chatId,
+            chatDisappearType: chatDisappearType,
+            keepReadSessionMessages: keepReadSessionMessages,
+          );
       return PaginatedMessagesResult(
         messages: cached,
         page: page,
@@ -1170,6 +1213,213 @@ class ServerChatManager {
   Future<List<ChatMessage>> loadMessages(String chatId) async {
     final res = await loadMessagesPage(chatId, page: 1, limit: 20);
     return res.messages;
+  }
+
+  /// Fetches a single message by ID even if it's deep in history. Because the
+  /// backend has no dedicated `GET /messages/:id`, this pages through history
+  /// independently (its own counter/limit/loop) so a reply to an old image can
+  /// always resolve its original message without depending on the shared, raced
+  /// `_isLoadingMore`/`_currentPage` page state used for normal scrolling.
+  Future<ChatMessage?> getMessage(
+    String chatId, {
+    required int messageId,
+    int chatDisappearType = 0,
+  }) async {
+    final targetId = messageId.toString();
+    final cachedMessages = await LocalChatStorage.instance.loadMessages(
+      chatId,
+      chatDisappearType: chatDisappearType,
+      keepReadSessionMessages: true,
+    );
+
+    // Page 1 first (most recent) — cheap common case for "tag from the top".
+    PaginatedMessagesResult result;
+    try {
+      result = await loadMessagesPage(
+        chatId,
+        page: 1,
+        limit: 50,
+        chatDisappearType: chatDisappearType,
+        keepReadSessionMessages: true,
+        persistToCache: false,
+        cachedMessagesOverride: cachedMessages,
+        rethrowOnError: true,
+      );
+    } catch (e) {
+      debugPrint('[ChatManager] getMessage page 1 error: $e');
+      return null;
+    }
+    for (final m in result.messages) {
+      if (m.id == targetId) return m;
+    }
+
+    // Page forward in parallel batches through older history (newest-first).
+    const batchSize = 4;
+    var page = result.page;
+    var totalPages = result.totalPages;
+    var hasMore = result.hasMore;
+    var guard = 0;
+
+    while (hasMore && guard < 80) {
+      final start = page + 1;
+      final remainingByTotal =
+          totalPages >= start ? (totalPages - start + 1) : batchSize;
+      final count = remainingByTotal.clamp(1, batchSize).clamp(1, 80 - guard);
+      final batchResults = await Future.wait(
+        List.generate(count, (i) async {
+          final p = start + i;
+          try {
+            return await loadMessagesPage(
+              chatId,
+              page: p,
+              limit: 50,
+              chatDisappearType: chatDisappearType,
+              keepReadSessionMessages: true,
+              persistToCache: false,
+              cachedMessagesOverride: cachedMessages,
+              rethrowOnError: true,
+            );
+          } catch (e) {
+            debugPrint('[ChatManager] getMessage page $p error: $e');
+            return null;
+          }
+        }),
+      );
+      guard += count;
+
+      for (final res in batchResults) {
+        if (res == null) return null;
+        for (final m in res.messages) {
+          if (m.id == targetId) return m;
+        }
+        page = res.page;
+        if (res.totalPages > totalPages) totalPages = res.totalPages;
+        hasMore = res.hasMore;
+        if (!hasMore || res.messages.isEmpty) return null;
+      }
+    }
+    return null;
+  }
+
+  /// Loads contiguous pages from [startPage] (same [limit] as normal scroll
+  /// pagination) until [messageId] is found or history ends, fetching in
+  /// parallel batches with a single cache read so jumping to an older reply
+  /// never creates sparse gaps or stalls on sequential round-trips.
+  Future<({
+    List<ChatMessage> messages,
+    int page,
+    int totalPages,
+    bool hasMore,
+    bool found,
+  })> loadMessagesThroughMessage(
+    String chatId, {
+    required int messageId,
+    int startPage = 1,
+    int limit = 20,
+    int chatDisappearType = 0,
+    int maxPages = 40,
+    int batchSize = 5,
+    int? knownTotalPages,
+    bool persistAtEnd = true,
+  }) async {
+    final targetId = messageId.toString();
+    final collected = <ChatMessage>[];
+    final cachedMessages = await LocalChatStorage.instance.loadMessages(
+      chatId,
+      chatDisappearType: chatDisappearType,
+      keepReadSessionMessages: true,
+    );
+    var nextPage = startPage < 1 ? 1 : startPage;
+    var lastPage = nextPage > 1 ? nextPage - 1 : 0;
+    var totalPages =
+        (knownTotalPages != null && knownTotalPages >= nextPage)
+            ? knownTotalPages
+            : 0;
+    var hasMore = true;
+    var found = false;
+    var loaded = 0;
+    final safeBatchSize = batchSize.clamp(1, 8);
+
+    while (hasMore && loaded < maxPages) {
+      final remainingCap = maxPages - loaded;
+      final remainingByTotal =
+          totalPages >= nextPage ? (totalPages - nextPage + 1) : safeBatchSize;
+      final count = remainingByTotal
+          .clamp(1, safeBatchSize)
+          .clamp(1, remainingCap);
+
+      final batchResults = await Future.wait(
+        List.generate(count, (i) async {
+          final p = nextPage + i;
+          try {
+            return await loadMessagesPage(
+              chatId,
+              page: p,
+              limit: limit,
+              chatDisappearType: chatDisappearType,
+              keepReadSessionMessages: true,
+              persistToCache: false,
+              cachedMessagesOverride: cachedMessages,
+              rethrowOnError: true,
+            );
+          } catch (e) {
+            debugPrint('[ServerChatManager] Batch page $p load failed for $chatId: $e');
+            return null;
+          }
+        }),
+      );
+      loaded += count;
+
+      var stopBatch = false;
+      for (final res in batchResults) {
+        if (res == null) {
+          stopBatch = true;
+          break;
+        }
+        collected.addAll(res.messages);
+        lastPage = res.page;
+        if (res.totalPages > totalPages) {
+          totalPages = res.totalPages;
+        }
+        hasMore = res.hasMore;
+        if (res.messages.any((m) => m.id == targetId)) {
+          found = true;
+          stopBatch = true;
+          break;
+        }
+        if (!hasMore || res.messages.isEmpty) {
+          stopBatch = true;
+          break;
+        }
+      }
+
+      if (stopBatch) break;
+      nextPage = lastPage + 1;
+    }
+
+    if (persistAtEnd && collected.isNotEmpty) {
+      final mergedById = {for (final m in cachedMessages) m.id: m};
+      for (final m in collected) {
+        final prev = mergedById[m.id];
+        mergedById[m.id] = prev != null ? prev.mergeOneWay(m) : m;
+      }
+      final mergedAll = mergedById.values.toList()
+        ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
+      await LocalChatStorage.instance.cacheMessages(
+        chatId,
+        mergedAll,
+        chatDisappearType: chatDisappearType,
+        keepReadSessionMessages: true,
+      );
+    }
+
+    return (
+      messages: collected,
+      page: lastPage < 1 ? 1 : lastPage,
+      totalPages: totalPages < lastPage ? lastPage : totalPages,
+      hasMore: hasMore,
+      found: found,
+    );
   }
 
   /// Sends a new message via REST API and returns a detailed result.
@@ -1328,6 +1578,7 @@ class ServerChatManager {
       replyToId: serverMessage.replyToId ?? replyToId,
       isForwarded: forwarded,
       bundleId: serverMessage.bundleId(chatKey) ?? bundleId,
+      mediaAspectRatio: serverMessage.mediaAspect(chatKey),
     );
 
     await LocalChatStorage.instance.saveMessage(
@@ -1439,10 +1690,10 @@ class ServerChatManager {
   }
 
   /// Locks a chat by ID using [pin] and updates local conversation state immediately.
-  Future<bool> lockChat(int chatId, {required String pin}) async {
+  Future<bool> lockChat(int chatId, {String pin = ''}) async {
     final success = await ServerApiService.instance.lockChat(chatId, pin: pin);
     if (!success) return false;
-    _sessionLockPin = pin;
+    if (pin.isNotEmpty) _sessionLockPin = pin;
     final chatIdStr = chatId.toString();
     final conversations = List<ChatConversation>.from(
       LocalChatStorage.instance.conversationsNotifier.value,
@@ -1644,10 +1895,12 @@ class ServerChatManager {
                 data['chatHeadId'] ??
                 data['chatId'])
             ?.toString();
+    final hasReactionField =
+        data.containsKey('chat_react') || data.containsKey('reaction');
     final reaction = normalizeChatReaction(
       data['chat_react'] ?? data['reaction'],
     );
-    if (messageId == null || chatId == null || reaction == null) return;
+    if (messageId == null || chatId == null || !hasReactionField) return;
 
     final messages = await LocalChatStorage.instance.loadMessages(chatId);
     final index = messages.indexWhere((message) => message.id == messageId);
@@ -1655,7 +1908,10 @@ class ServerChatManager {
     await LocalChatStorage.instance.saveMessage(
       deviceId: chatId,
       peerName: 'Chat #$chatId',
-      message: messages[index].copyWith(reaction: reaction),
+      message: messages[index].copyWith(
+        reaction: reaction,
+        clearReaction: reaction == null,
+      ),
       markUnread: false,
     );
   }
@@ -1984,6 +2240,7 @@ class ServerChatManager {
           callDuration: sm.callDuration,
           isForwarded: sm.forwardedFlag('chat_key_${sm.chatHeadId}'),
           bundleId: sm.bundleId('chat_key_${sm.chatHeadId}'),
+          mediaAspectRatio: sm.mediaAspect('chat_key_${sm.chatHeadId}'),
         );
 
         final conversations =
@@ -2379,6 +2636,11 @@ class ServerChatManager {
     _socketSubscriptions.add(
       SocketChatService.instance.onChatUpdated.listen((event) {
         if (generation != _socketGeneration) return;
+        final changeType = event['change_type'] ?? event['changeType'] ?? event['type'];
+        if (changeType == 'theme' || event.containsKey('bubble_color') || event.containsKey('bubbleColor')) {
+          SharedChatThemes.active.applyEvent(event);
+          if (changeType == 'theme') return;
+        }
         _groupUpdatedController.add(event);
         unawaited(syncChats());
       }),

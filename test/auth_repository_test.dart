@@ -21,6 +21,7 @@ class _FakeAuthGateway implements AuthGateway {
   int registerDeviceCalls = 0;
   int updatePinCalls = 0;
   int updateDuressPinCalls = 0;
+  String? submittedDuressHash;
   int deleteAccountCalls = 0;
 
   Future<DeviceCheckResult> Function(String deviceKey)? onCheckDevice;
@@ -50,6 +51,9 @@ class _FakeAuthGateway implements AuthGateway {
 
   @override
   String? get cachedPinHash => pinHash;
+
+  @override
+  String? get cachedDuressHash => duressPinHash;
 
   @override
   String? get cachedPinSalt => pinSalt;
@@ -102,8 +106,10 @@ class _FakeAuthGateway implements AuthGateway {
     String? currentPinHash,
     required String newPinHash,
     required String newPinSalt,
+    String? newDuressPinHash,
   }) async {
     updatePinCalls++;
+    submittedDuressHash = newDuressPinHash;
     if (onUpdatePin != null) {
       return onUpdatePin!(currentPinHash, newPinHash, newPinSalt);
     }
@@ -177,6 +183,31 @@ void main() {
     SecureStorageService.instance.enableInMemoryTestMode();
     gateway = _FakeAuthGateway();
     repo = AuthRepository(gateway: gateway);
+  });
+
+  test('empty vault default survives a main PIN change', () async {
+    await repo.completePinSetup(pin: '2580', mode: PinSetupMode.newDevice);
+    expect(gateway.duressPinHash, PinHashService.hashPin('4321', gateway.pinSalt!));
+    await repo.changePin(currentPin: '2580', newPin: '7744');
+    expect(gateway.duressPinHash, PinHashService.hashPin('4321', gateway.pinSalt!));
+    expect(gateway.submittedDuressHash, gateway.duressPinHash);
+  });
+
+  test('existing main PIN collision keeps the real vault accessible', () async {
+    gateway.pinSalt = PinHashService.generateSalt();
+    gateway.pinHash = PinHashService.hashPin('4321', gateway.pinSalt!);
+    await repo.resolveLaunchState();
+    expect(gateway.duressPinHash, isNull);
+    await expectLater(repo.completePinSetup(pin: '4321', mode: PinSetupMode.newDevice), throwsException);
+  });
+
+  test('custom empty PIN must be verified before rotating the salt', () async {
+    gateway.pinSalt = PinHashService.generateSalt();
+    gateway.pinHash = PinHashService.hashPin('2580', gateway.pinSalt!);
+    gateway.duressPinHash = PinHashService.hashPin('1357', gateway.pinSalt!);
+    await expectLater(repo.changePin(currentPin: '2580', newPin: '7744',
+        currentDuressPin: '5555'), throwsException);
+    expect(gateway.updatePinCalls, 0);
   });
 
   test('Offline normal launch: local pin_hash exists -> Calculator with 0 API calls', () async {
@@ -336,7 +367,7 @@ void main() {
     };
 
     await expectLater(
-      repo.changePin(currentPin: '2468', newPin: '9999'),
+      repo.changePin(currentPin: '2468', newPin: '9999', currentDuressPin: '1357'),
       throwsA(isA<ApiException>()),
     );
     expect(gateway.pinHash, oldHash);
@@ -349,7 +380,8 @@ void main() {
       currentDuressPin: '1357',
     );
     expect(gateway.pinHash, isNot(equals(oldHash)));
-    expect(gateway.updateDuressPinCalls, 1);
+    expect(gateway.updateDuressPinCalls, 0);
+    expect(gateway.submittedDuressHash, gateway.duressPinHash);
     expect(
       PinHashService.verifyPin(
         '9999',

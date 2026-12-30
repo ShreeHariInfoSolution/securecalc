@@ -11,6 +11,7 @@ class SceneDelegate: FlutterSceneDelegate {
     if let controller = window?.rootViewController as? FlutterViewController {
       AppDelegate.setupSecurityChannel(with: controller.binaryMessenger)
       AppDelegate.setupAudioChannel(with: controller.binaryMessenger)
+      AppDelegate.setupCameraChannel(with: controller.binaryMessenger)
     }
   }
 }

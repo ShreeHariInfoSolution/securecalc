@@ -73,6 +73,8 @@ class ChatConversation {
     required this.messages,
   });
 
+  bool get canEditTheme => !isBlocked && (!isGroup || isGroupAdmin);
+
   bool get isGroupAdmin =>
       isGroup && (isCreator || myRole?.toLowerCase() == 'admin');
 

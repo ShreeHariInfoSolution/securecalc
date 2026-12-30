@@ -44,7 +44,7 @@ class PinSettingsController extends ChangeNotifier {
     if (cleanDuress != null &&
         cleanDuress.isNotEmpty &&
         !RegExp(r'^\d+$').hasMatch(cleanDuress)) {
-      return 'Decoy passcode must contain numbers only.';
+      return 'Fake PIN must contain numbers only.';
     }
 
     _isUpdatingPin = true;
@@ -86,10 +86,10 @@ class PinSettingsController extends ChangeNotifier {
       return 'Please enter your current real passcode.';
     }
     if (cleanDuress.length < 4 || cleanDuress.length > 8) {
-      return 'Decoy passcode must be between 4 and 8 digits.';
+      return 'Fake PIN must be between 4 and 8 digits.';
     }
     if (!RegExp(r'^\d+$').hasMatch(cleanDuress)) {
-      return 'Decoy passcode must contain numbers only.';
+      return 'Fake PIN must contain numbers only.';
     }
 
     _isUpdatingDuress = true;

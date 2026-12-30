@@ -55,6 +55,12 @@ class PinSetupController extends ChangeNotifier {
       return null;
     }
 
+    if (cleanPin == '4321') {
+      _errorMessage = '4321 is reserved for the fake PIN that opens an empty chat list.';
+      notifyListeners();
+      return null;
+    }
+
     if (cleanPin != cleanConfirm) {
       _errorMessage = 'PIN and Confirm PIN do not match.';
       notifyListeners();

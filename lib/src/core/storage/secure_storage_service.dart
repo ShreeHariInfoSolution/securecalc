@@ -20,6 +20,7 @@ class SecureStorageService {
   static const String keyPinHash = 'pin_hash';
   static const String keyPinSalt = 'pin_salt';
   static const String keyDuressPinHash = 'duress_pin_hash';
+  static const String keyChatPin = 'chat_pin_state';
   static const String keyToken = 'token';
   static const String keyCachedUser = 'cached_user';
   static const String keyFailedAttempts = 'pin_failed_attempts';
@@ -28,6 +29,7 @@ class SecureStorageService {
 
   static const List<String> _allTrackedKeys = [
     keyDeviceKey,
+    keyChatPin,
     keyPinHash,
     keyPinSalt,
     keyDuressPinHash,
@@ -39,6 +41,7 @@ class SecureStorageService {
   ];
 
   static const List<String> _wipeOnDeleteKeys = [
+    keyChatPin,
     keyPinHash,
     keyPinSalt,
     keyDuressPinHash,
